@@ -7,6 +7,8 @@ export const GEX_DIR = path.join(DATA_ROOT, 'GEX');
 export const CANDLES_DIR = path.join(DATA_ROOT, 'Candles');
 export const SPOT_DAILY_DIR = path.join(DATA_ROOT, 'Spot_Daily');
 export const BACKTESTS_DIR = path.join(DATA_ROOT, 'Backtests');
+export const GREEKS_EXPORT_DIR = path.join(DATA_ROOT, 'Greeks_All');
+export const DOM_DIR = path.join(DATA_ROOT, 'DOM');
 export const CONFIG_DIR = path.join(DATA_ROOT, 'Config');
 export const LEGACY_STATE_DIR = path.join(process.cwd(), '.state');
 
@@ -16,7 +18,16 @@ let didMigrate = false;
 export function ensureDataDirs() {
   if (!dirsEnsured) {
     dirsEnsured = true;
-    for (const d of [DATA_ROOT, GEX_DIR, CANDLES_DIR, SPOT_DAILY_DIR, BACKTESTS_DIR, CONFIG_DIR]) {
+    for (const d of [
+      DATA_ROOT,
+      GEX_DIR,
+      GREEKS_EXPORT_DIR,
+      DOM_DIR,
+      CANDLES_DIR,
+      SPOT_DAILY_DIR,
+      BACKTESTS_DIR,
+      CONFIG_DIR,
+    ]) {
       fs.mkdirSync(d, { recursive: true });
     }
   }
@@ -159,6 +170,14 @@ export function getBacktestDir(ticker: string): string {
   return path.join(BACKTESTS_DIR, sanitizeToken(ticker) || 'OTHER');
 }
 
+export function getGreeksExportDir(ticker: string): string {
+  return path.join(GREEKS_EXPORT_DIR, sanitizeToken(ticker) || 'OTHER');
+}
+
+export function getDomExportDir(ticker: string): string {
+  return path.join(DOM_DIR, sanitizeToken(ticker) || 'OTHER');
+}
+
 export function getConfigFilePath(): string {
   return path.join(CONFIG_DIR, 'cme_feed_config.json');
 }
@@ -296,6 +315,8 @@ All stored data is organized automatically into ticker subfolders with date-rang
 - \`Candles/<TICKER>/ticks/\` — Live tick footprint buffers
 - \`Candles/<TICKER>/binance_1m/\` — Cached Binance Vision monthly 1m archives
 - \`Candles/<TICKER>/agg_trades/\` — Cached Binance Vision daily aggTrades (rolling 6-day cache)
+- \`Greeks_All/<MARKET>/\` — Full Greeks exports (GEX, DEX, Vanna, Charm, Speed, Gamma, Delta, Vega, Theta, IV, OI, confidence) in \`.csv\` & \`.json.gz\`
+- \`DOM/<MARKET>/\` — Recorded live L2 DOM depth ladders & frames (up to 200 levels/side) in \`.csv\` & \`.json.gz\`
 - \`Spot_Daily/\` — Multi-decade daily spot series (\`NQ\`, \`ES\`, \`GC\`, \`BTC\`, \`ETH\`) and Cboe \`VIX\`/\`VXN\`/\`VVIX\`
 - \`Backtests/<TICKER>/\` — Cached backtest session bundles and historical Greek timelines
 - \`Config/\` — Feed adapter configuration

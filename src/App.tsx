@@ -11,6 +11,8 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Settings,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -110,7 +112,7 @@ const PINNED_GAMMA_STORAGE_KEY = 'deepgex_pinned_gamma_strikes_v1';
 
 type MainTabId = 'realtime' | 'greeks' | 'multiscreen' | 'papertrade' | 'backtesting' | 'settings';
 type RealtimeSubTab = 'superchart' | 'gex_greeks';
-type SettingsSubTab = 'health' | 'files' | 'memory';
+type SettingsSubTab = 'health' | 'files' | 'ai' | 'memory';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -158,6 +160,45 @@ function DeepGexTerminalApp() {
   const [realtimeSubTab, setRealtimeSubTab] = useState<RealtimeSubTab>('superchart');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('health');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NQ');
+  const [aiStatus, setAiStatus] = useState<{
+    anyConfigured: boolean;
+    defaultProvider: string | null;
+    configured: { gemini: boolean; openai: boolean; anthropic: boolean };
+    models?: { gemini: string; openai: string; anthropic: string };
+    envGuide?: Array<{
+      id: string;
+      label: string;
+      envVar: string;
+      modelEnvVar: string;
+      defaultModel: string;
+      configured: boolean;
+    }>;
+  } | null>(null);
+  const [aiPreferredProvider, setAiPreferredProvider] = useState<string>(() => {
+    try {
+      return localStorage.getItem('deepgex_ai_provider_v1') || 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
+  const refreshAiStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai/providers-status');
+      if (res.ok) {
+        setAiStatus(await res.json());
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+  useEffect(() => {
+    void refreshAiStatus();
+  }, [refreshAiStatus]);
+  useEffect(() => {
+    if (activeTab === 'settings' && settingsSubTab === 'ai') {
+      void refreshAiStatus();
+    }
+  }, [activeTab, settingsSubTab, refreshAiStatus]);
 
   useEffect(() => {
     if (!MARKET_CATALOG.some((m) => m.id === selectedSymbol)) {
@@ -1337,8 +1378,20 @@ function DeepGexTerminalApp() {
         )}
 
         {cloudError && (
-          <div className="border border-amber-500/40 bg-amber-500/10 rounded-lg px-4 py-2 text-xs text-amber-300 flex items-center justify-between gap-4">
-            <span>Cloud sync notice: {cloudError}</span>
+          <div className="border border-amber-500/40 bg-amber-500/10 rounded-lg px-4 py-2 text-xs text-amber-300 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>Cloud sync notice: {cloudError}</span>
+              {cloudError.toLowerCase().includes('authorized') && (
+                <a
+                  href="https://console.firebase.google.com/project/gen-lang-client-0685288972/authentication/settings"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline font-semibold text-amber-200 hover:text-white whitespace-nowrap"
+                >
+                  Open Firebase Authorized Domains →
+                </a>
+              )}
+            </div>
             <button type="button" onClick={() => setCloudError('')} className="underline">
               Dismiss
             </button>
@@ -1759,6 +1812,11 @@ function DeepGexTerminalApp() {
         {activeTab === 'backtesting' && (
           <BacktestingWorkspace
             symbol={selectedSymbol}
+            onSymbolChange={setSelectedSymbol}
+            onOpenAiSettings={() => {
+              setActiveTab('settings');
+              setSettingsSubTab('ai');
+            }}
             timezone={timezone}
             onTimezoneChange={setTimezone}
             cloudRuns={cloudBacktestRuns}
@@ -1780,6 +1838,7 @@ function DeepGexTerminalApp() {
                 {[
                   { id: 'health' as const, label: 'Feed Health & 1Y Archive' },
                   { id: 'files' as const, label: 'Data Files & Downloads' },
+                  { id: 'ai' as const, label: 'AI Providers' },
                   { id: 'memory' as const, label: 'Cloud Sync & Local Storage' },
                 ].map((sub) => (
                   <button
@@ -2091,6 +2150,136 @@ function DeepGexTerminalApp() {
             )}
 
             {settingsSubTab === 'files' && <DataFilesPanel />}
+
+            {settingsSubTab === 'ai' && (
+              <div className="space-y-4">
+                <section className="dc-panel p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--dc-border)] pb-3">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-sky-400" />
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          AI Strategy &amp; Review Providers
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Choose which AI model powers PineScript strategy creation and post-backtest trade coaching. Keys are loaded securely on the server via environment variables.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void refreshAiStatus()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-300 hover:text-white"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Re-check Status</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="text-xs font-medium text-slate-400 flex items-center gap-1.5">
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>Preferred Active Provider</span>
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      {[
+                        { id: 'auto', label: 'Auto (first configured)' },
+                        { id: 'gemini', label: 'Google Gemini' },
+                        { id: 'openai', label: 'OpenAI (GPT)' },
+                        { id: 'anthropic', label: 'Anthropic (Claude)' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setAiPreferredProvider(opt.id);
+                            try {
+                              localStorage.setItem('deepgex_ai_provider_v1', opt.id);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className={`px-3 py-1.5 rounded border text-xs font-medium transition-colors ${
+                            aiPreferredProvider === opt.id
+                              ? 'border-sky-500 bg-sky-600 text-white'
+                              : 'border-[var(--dc-border)] dc-subpanel text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {(aiStatus?.envGuide || [
+                      {
+                        id: 'gemini',
+                        label: 'Google Gemini',
+                        envVar: 'GEMINI_API_KEY',
+                        modelEnvVar: 'GEMINI_MODEL',
+                        defaultModel: 'gemini-2.5-flash',
+                        configured: Boolean(aiStatus?.configured?.gemini),
+                      },
+                      {
+                        id: 'openai',
+                        label: 'OpenAI (GPT)',
+                        envVar: 'OPENAI_API_KEY',
+                        modelEnvVar: 'OPENAI_MODEL',
+                        defaultModel: 'gpt-4o-mini',
+                        configured: Boolean(aiStatus?.configured?.openai),
+                      },
+                      {
+                        id: 'anthropic',
+                        label: 'Anthropic (Claude)',
+                        envVar: 'ANTHROPIC_API_KEY',
+                        modelEnvVar: 'ANTHROPIC_MODEL',
+                        defaultModel: 'claude-3-5-sonnet-latest',
+                        configured: Boolean(aiStatus?.configured?.anthropic),
+                      },
+                    ]).map((p) => (
+                      <div key={p.id} className="dc-subpanel rounded-lg p-3.5 space-y-2 border border-[var(--dc-border)]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-100">{p.label}</span>
+                          <span
+                            className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded ${
+                              p.configured
+                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/40'
+                                : 'bg-amber-500/15 text-amber-300 border border-amber-500/40'
+                            }`}
+                          >
+                            {p.configured ? 'CONFIGURED' : 'NOT SET'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 space-y-0.5">
+                          <div>Key var: <span className="text-sky-400">{p.envVar}</span></div>
+                          <div>Model var: <span className="text-slate-300">{p.modelEnvVar}</span></div>
+                          <div>Default: {p.defaultModel}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="dc-subpanel rounded-lg p-4 border border-[var(--dc-border)] space-y-2 text-xs">
+                    <div className="font-semibold text-slate-200">
+                      How to add an AI API key securely (local PC or cloud Secrets)
+                    </div>
+                    <p className="text-slate-400">
+                      For security, API keys are never typed or stored in the browser. Add any one (or all three) to your local <span className="font-mono text-slate-200">.env</span> file (then restart the server) or to your hosting Secrets panel:
+                    </p>
+                    <pre className="p-3 rounded bg-slate-950/80 border border-[var(--dc-border)] font-mono text-[11px] text-emerald-300 overflow-x-auto">{`# Pick one or more providers:
+GEMINI_API_KEY="your_gemini_key"
+OPENAI_API_KEY="your_openai_key"
+ANTHROPIC_API_KEY="your_anthropic_key"
+
+# Optional model overrides:
+GEMINI_MODEL="gemini-2.5-flash"
+OPENAI_MODEL="gpt-4o-mini"
+ANTHROPIC_MODEL="claude-3-5-sonnet-latest"`}</pre>
+                  </div>
+                </section>
+              </div>
+            )}
 
             {settingsSubTab === 'memory' && (
               <div className="space-y-4">

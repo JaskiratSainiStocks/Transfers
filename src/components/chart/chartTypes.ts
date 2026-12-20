@@ -67,7 +67,6 @@ export type IndicatorPanelView =
   | 'delta_flip'
   | 'poor_hl'
   | 'orb'
-  | 'heatmap'
   | 'levels'
   | 'gex'
   | 'bubbles'
@@ -218,18 +217,10 @@ export interface DomDepthCfg {
   visible: boolean;
   labelMinSize: number;
   maxWidthPx: number;
+  maxLevels: number;
+  minSizeFilter: number;
   showPullStack: boolean;
   showSpoofAlerts: boolean;
-}
-
-export interface HeatmapCfg {
-  enabled: boolean;
-  visible: boolean;
-  opacity: number;
-  contrastPct: number;
-  windowMinutes: number;
-  minSizePercentile: number;
-  palette: 'teal_rose' | 'amber_blue' | 'violet_emerald';
 }
 
 export interface SessionLevelsCfg {

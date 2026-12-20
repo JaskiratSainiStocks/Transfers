@@ -20,9 +20,10 @@ export interface VerticalDomLadderProps {
   onPlaceLimitOrder?: (side: 'BUY' | 'SELL', price: number) => void;
   onCancelOrder?: (id: string) => void;
   onHoverPriceChange?: (price: number | null) => void;
+  defaultDepthCount?: number;
 }
 
-const MIN_RESTING_SIZE = 50;
+const DOM_PREFS_KEY = 'deepgex_dom_ladder_prefs_v2';
 
 function fmtLadderPrice(px: number): string {
   if (!Number.isFinite(px) || px <= 0) return '—';
@@ -70,9 +71,41 @@ export function VerticalDomLadder({
   onPlaceLimitOrder,
   onCancelOrder,
   onHoverPriceChange,
+  defaultDepthCount = 100,
 }: VerticalDomLadderProps) {
-  const [depthCount, setDepthCount] = useState<25 | 40 | 60>(40);
+  const [depthCount, setDepthCount] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(DOM_PREFS_KEY) || '{}');
+      return typeof saved.depthCount === 'number' ? Math.max(10, Math.min(250, saved.depthCount)) : defaultDepthCount;
+    } catch {
+      return defaultDepthCount;
+    }
+  });
+  const [minSize, setMinSize] = useState<number>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(DOM_PREFS_KEY) || '{}');
+      return typeof saved.minSize === 'number' ? Math.max(0, saved.minSize) : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [compactRows, setCompactRows] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(DOM_PREFS_KEY) || '{}');
+      return typeof saved.compactRows === 'boolean' ? saved.compactRows : true;
+    } catch {
+      return true;
+    }
+  });
   const [oneClickTrade, setOneClickTrade] = useState<boolean>(Boolean(onPlaceLimitOrder));
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DOM_PREFS_KEY, JSON.stringify({ depthCount, minSize, compactRows }));
+    } catch {
+      // ignore storage errors
+    }
+  }, [depthCount, minSize, compactRows]);
 
   // #21 Pull / Stack Size Delta Tracking & #24 Pulled-Wall Spoof Flag
   const prevBidMapRef = useRef<Map<number, number>>(new Map());
@@ -167,7 +200,7 @@ export function VerticalDomLadder({
 
   const askLadder = useMemo(() => {
     const sortedAsc = [...asks]
-      .filter((a) => a.price > 0 && a.size >= MIN_RESTING_SIZE)
+      .filter((a) => a.price > 0 && a.size >= minSize)
       .sort((a, b) => a.price - b.price)
       .slice(0, depthCount);
     let cum = 0;
@@ -176,11 +209,11 @@ export function VerticalDomLadder({
       return { ...a, cumSize: cum };
     });
     return withCum.reverse();
-  }, [asks, depthCount]);
+  }, [asks, depthCount, minSize]);
 
   const bidLadder = useMemo(() => {
     const sortedDesc = [...bids]
-      .filter((b) => b.price > 0 && b.size >= MIN_RESTING_SIZE)
+      .filter((b) => b.price > 0 && b.size >= minSize)
       .sort((a, b) => b.price - a.price)
       .slice(0, depthCount);
     let cum = 0;
@@ -188,7 +221,7 @@ export function VerticalDomLadder({
       cum += b.size;
       return { ...b, cumSize: cum };
     });
-  }, [bids, depthCount]);
+  }, [bids, depthCount, minSize]);
 
   const { maxRowSize, totalBidDepth, totalAskDepth, bidRatioPct } = useMemo(() => {
     let maxSz = 1e-6;
@@ -258,24 +291,24 @@ export function VerticalDomLadder({
 
   return (
     <div className="dc-panel flex flex-col overflow-hidden h-full">
-      {/* Enlarged Header */}
-      <div className="px-3.5 py-2.5 border-b border-[var(--dc-border)] flex items-center justify-between gap-2">
+      {/* Customizable Deep DOM Header */}
+      <div className="px-3 py-2 border-b border-[var(--dc-border)] flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            DOM Depth (≥50)
+            Live DOM Ladder
           </h3>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-            {symbol} · {askLadder.length}A / {bidLadder.length}B · Min ≥50
+            {symbol} · {askLadder.length}A / {bidLadder.length}B · Min {minSize === 0 ? 'All' : `≥${minSize}`}
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 shrink-0">
           {onPlaceLimitOrder && (
             <button
               type="button"
               onClick={() => setOneClickTrade((v) => !v)}
               title="Toggle 1-click limit orders on DOM rows"
-              className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors whitespace-nowrap ${
+              className={`px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors whitespace-nowrap ${
                 oneClickTrade
                   ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400 font-semibold'
                   : 'border-[var(--dc-border)] text-slate-500 hover:text-slate-200'
@@ -284,13 +317,35 @@ export function VerticalDomLadder({
               1-Clk
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setCompactRows((v) => !v)}
+            title="Toggle compact or standard row height"
+            className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-[var(--dc-border)] text-slate-400 hover:text-slate-100 whitespace-nowrap"
+          >
+            {compactRows ? 'Dense' : 'Std'}
+          </button>
+          <select
+            value={minSize}
+            onChange={(e) => setMinSize(Number(e.target.value) || 0)}
+            title="Minimum resting size filter"
+            className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-[var(--dc-border)] bg-white dark:bg-[#0b0e14] text-slate-300"
+          >
+            <option value={0}>Min: All</option>
+            <option value={1}>≥1</option>
+            <option value={5}>≥5</option>
+            <option value={10}>≥10</option>
+            <option value={25}>≥25</option>
+            <option value={50}>≥50</option>
+            <option value={100}>≥100</option>
+          </select>
           <div className="flex items-center gap-0.5 p-0.5 dc-subpanel">
-            {([25, 40, 60] as const).map((cnt) => (
+            {([25, 50, 100, 200] as const).map((cnt) => (
               <button
                 key={cnt}
                 type="button"
                 onClick={() => setDepthCount(cnt)}
-                className={`px-2 py-1 text-[11px] font-mono rounded transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors whitespace-nowrap shrink-0 ${
                   depthCount === cnt
                     ? 'bg-sky-600 text-white font-semibold'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -299,6 +354,15 @@ export function VerticalDomLadder({
                 {cnt}L
               </button>
             ))}
+            <input
+              type="number"
+              min={10}
+              max={250}
+              value={depthCount}
+              onChange={(e) => setDepthCount(Math.max(10, Math.min(250, Number(e.target.value) || 100)))}
+              title="Custom levels per side (10–250)"
+              className="w-11 px-1 py-0.5 text-[10px] font-mono rounded bg-white dark:bg-[#0b0e14] border border-[var(--dc-border)] text-slate-200 text-right"
+            />
           </div>
         </div>
       </div>
@@ -334,7 +398,7 @@ export function VerticalDomLadder({
         <div className="flex items-center justify-between text-xs font-mono tabular-nums mb-1">
           <span className="text-emerald-500 font-semibold">Bid {bidRatioPct.toFixed(0)}%</span>
           <span className="text-slate-500 dark:text-slate-400 text-[11px]">
-            {oneClickTrade && onPlaceLimitOrder ? 'Click row = LMT' : 'Resting ≥ 50'}
+            {oneClickTrade && onPlaceLimitOrder ? 'Click row = LMT' : `Min ${minSize === 0 ? 'All' : `≥${minSize}`}`}
           </span>
           <span className="text-rose-500 font-semibold">Ask {(100 - bidRatioPct).toFixed(0)}%</span>
         </div>
@@ -348,18 +412,18 @@ export function VerticalDomLadder({
 
       {/* Column Headers */}
       <div className="grid grid-cols-[1fr_104px_1fr] px-3 py-1.5 border-b border-[var(--dc-border)] bg-slate-100/70 dark:bg-[#131823] text-xs font-semibold text-slate-500 dark:text-slate-300">
-        <span>Bid ≥50</span>
+        <span>Bid {minSize === 0 ? 'Sz' : `≥${minSize}`}</span>
         <span className="text-center">Price</span>
-        <span className="text-right">Ask ≥50</span>
+        <span className="text-right">Ask {minSize === 0 ? 'Sz' : `≥${minSize}`}</span>
       </div>
 
       {/* Enlarged Vertical Price Ladder */}
-      <div className="flex-1 overflow-y-auto flex flex-col justify-between font-mono tabular-nums text-xs leading-snug">
-        {/* Top Stack: Resting Asks (≥ 50) */}
+      <div className={`flex-1 overflow-y-auto flex flex-col justify-between font-mono tabular-nums ${compactRows ? 'text-[11px] leading-tight' : 'text-xs leading-snug'}`}>
+        {/* Top Stack: Resting Asks */}
         <div className="divide-y divide-slate-200/30 dark:divide-[#1a2232]/60">
           {askLadder.length === 0 ? (
             <div className="py-6 px-3 text-center font-sans text-xs text-slate-400">
-              No resting asks ≥ 50 in L2 depth
+              No resting asks {minSize > 0 ? `≥ ${minSize}` : ''} in L2 depth
             </div>
           ) : (
             askLadder.map((a, idx) => {
@@ -395,7 +459,7 @@ export function VerticalDomLadder({
                         ? `Click to place SELL LMT @ ${fmtLadderPrice(a.price)}`
                         : anom?.detail || undefined
                   }
-                  className={`relative grid grid-cols-[1fr_104px_1fr] items-center px-3 py-1.5 transition-colors cursor-pointer ${
+                  className={`relative grid grid-cols-[1fr_104px_1fr] items-center px-3 ${compactRows ? 'py-0.5' : 'py-1.5'} transition-colors cursor-pointer ${
                     isHoverMatch
                       ? 'bg-sky-500/20 ring-1 ring-inset ring-sky-400/70'
                       : isPulledSpoof || anom?.kind === 'SPOOF'
@@ -474,7 +538,7 @@ export function VerticalDomLadder({
         <div className="divide-y divide-slate-200/30 dark:divide-[#1a2232]/60">
           {bidLadder.length === 0 ? (
             <div className="py-6 px-3 text-center font-sans text-xs text-slate-400">
-              No resting bids ≥ 50 in L2 depth
+              No resting bids {minSize > 0 ? `≥ ${minSize}` : ''} in L2 depth
             </div>
           ) : (
             bidLadder.map((b, idx) => {
@@ -513,7 +577,7 @@ export function VerticalDomLadder({
                         ? `Click to place BUY LMT @ ${fmtLadderPrice(b.price)}`
                         : anom?.detail || undefined
                   }
-                  className={`relative grid grid-cols-[1fr_104px_1fr] items-center px-3 py-1.5 transition-colors cursor-pointer ${
+                  className={`relative grid grid-cols-[1fr_104px_1fr] items-center px-3 ${compactRows ? 'py-0.5' : 'py-1.5'} transition-colors cursor-pointer ${
                     isHoverMatch
                       ? 'bg-sky-500/20 ring-1 ring-inset ring-sky-400/70'
                       : isPulledSpoof || anom?.kind === 'SPOOF'

@@ -736,7 +736,7 @@ export class HyperliquidInstrumentFeed {
           const bids = depthRes.value.bids.map((b: any) => ({ px: b[0], sz: b[1] }));
           const asks = depthRes.value.asks.map((a: any) => ({ px: a[0], sz: a[1] }));
           this.applyL2Book([bids, asks], 'deep');
-          this.applyL2Book([bids.slice(0, 40), asks.slice(0, 40)], 'fine');
+          this.applyL2Book([bids.slice(0, 120), asks.slice(0, 120)], 'fine');
         }
         if (tradesRes.status === 'fulfilled' && Array.isArray(tradesRes.value)) {
           const sorted = [...tradesRes.value]
@@ -1321,8 +1321,8 @@ export class HyperliquidInstrumentFeed {
 
   private applyL2Book(levels: any[], explicitTier?: 'fine' | 'mid' | 'deep') {
     const [rawBids, rawAsks] = levels;
-    let rawBidList = (rawBids || []).slice(0, 120).map((lv: any) => ({ price: Number(lv.px), size: Number(lv.sz) }));
-    let rawAskList = (rawAsks || []).slice(0, 120).map((lv: any) => ({ price: Number(lv.px), size: Number(lv.sz) }));
+    let rawBidList = (rawBids || []).slice(0, 200).map((lv: any) => ({ price: Number(lv.px), size: Number(lv.sz) }));
+    let rawAskList = (rawAsks || []).slice(0, 200).map((lv: any) => ({ price: Number(lv.px), size: Number(lv.sz) }));
 
     // For CME-primary futures (NQ/ES/GC), rebase Hyperliquid xyz:* L2 book using steady carry basis offset
     // so resting DOM depth and live trades stay aligned tick-for-tick without jumping on delayed Yahoo polls.
@@ -1439,8 +1439,8 @@ export class HyperliquidInstrumentFeed {
 
     this.fullDomBids = mergedBids;
     this.fullDomAsks = mergedAsks;
-    this.domTopBids = mergedBids.slice(0, 120);
-    this.domTopAsks = mergedAsks.slice(0, 120);
+    this.domTopBids = mergedBids.slice(0, 200);
+    this.domTopAsks = mergedAsks.slice(0, 200);
 
     // Update BBO / spot cleanly from rebased fine book for non-CME OR active zero-key CME HL bridge
     const canDriveSpotFromBook = !this.isCmePrimary || this.isCmeHlBridgeActive(now);
@@ -1518,8 +1518,8 @@ export class HyperliquidInstrumentFeed {
       this.lastDepthSnapshotMs = now;
       this.depthHistory.push({
         t: now,
-        bids: mergedBids.slice(0, 26).map((b) => [Number(b.price.toFixed(4)), Number(b.size.toFixed(3))]),
-        asks: mergedAsks.slice(0, 26).map((a) => [Number(a.price.toFixed(4)), Number(a.size.toFixed(3))]),
+        bids: mergedBids.slice(0, 80).map((b) => [Number(b.price.toFixed(4)), Number(b.size.toFixed(3))]),
+        asks: mergedAsks.slice(0, 80).map((a) => [Number(a.price.toFixed(4)), Number(a.size.toFixed(3))]),
       });
       if (this.depthHistory.length > 480) {
         this.depthHistory.splice(0, this.depthHistory.length - 480);

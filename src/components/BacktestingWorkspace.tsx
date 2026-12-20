@@ -19,6 +19,7 @@ import {
   Printer,
   RotateCcw,
   Send,
+  Settings,
   ShieldAlert,
   SkipBack,
   SkipForward,
@@ -49,6 +50,7 @@ import {
   type OrderflowTimeframe,
   type TradeSnapshotContext,
 } from '../lib/quantMath';
+import { MARKET_CATALOG } from '../lib/marketCatalog';
 import { formatZoneStamp, getEtParts, getFuturesSessionDayKey, getTimezoneSuffix } from './chart/chartTimeAndSession';
 import { runMonteCarloAsync, type MonteCarloSummary } from '../lib/quantWorkerClient';
 import { TradeAnalyticsPanel } from './TradeAnalyticsPanel';
@@ -402,6 +404,8 @@ export type BacktestSubTab = 'manual' | 'ai_pine' | 'auto_pine' | 'results' | 'm
 
 interface BacktestingWorkspaceProps {
   symbol: string;
+  onSymbolChange?: (symbol: string) => void;
+  onOpenAiSettings?: () => void;
   cloudRuns?: BacktestRunResult[];
   onSaveRunToCloud?: (run: BacktestRunResult) => void;
   onDeleteRunFromCloud?: (runId: string) => void;
@@ -507,6 +511,8 @@ function fmtSignedDollars(v: number): string {
 
 export function BacktestingWorkspace({
   symbol,
+  onSymbolChange,
+  onOpenAiSettings,
   cloudRuns,
   onSaveRunToCloud,
   onDeleteRunFromCloud,
@@ -519,6 +525,31 @@ export function BacktestingWorkspace({
   onTimezoneChange,
 }: BacktestingWorkspaceProps) {
   const [subTab, setSubTab] = useState<BacktestSubTab>('manual');
+  const [aiProvidersStatus, setAiProvidersStatus] = useState<{
+    anyConfigured: boolean;
+    defaultProvider: string | null;
+    configured: { gemini: boolean; openai: boolean; anthropic: boolean };
+  } | null>(null);
+  const [aiNeedsKeyAlert, setAiNeedsKeyAlert] = useState<boolean>(false);
+  const getPreferredAiProvider = () => {
+    try {
+      return localStorage.getItem('deepgex_ai_provider_v1') || 'auto';
+    } catch {
+      return 'auto';
+    }
+  };
+  useEffect(() => {
+    let active = true;
+    fetch('/api/ai/providers-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data) setAiProvidersStatus(data);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [subTab]);
 
   // Availability & Session State
   const [availability, setAvailability] = useState<BacktestAvailabilityResponse | null>(null);
@@ -1542,10 +1573,15 @@ export function BacktestingWorkspace({
           messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
           symbol,
           timeframe,
+          provider: getPreferredAiProvider(),
         }),
       });
-      const data: AiPineResponse & { error?: string } = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      const data: AiPineResponse & { error?: string; needsAiKey?: boolean } = await res.json();
+      if (!res.ok) {
+        if (data.needsAiKey || res.status === 503) setAiNeedsKeyAlert(true);
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setAiNeedsKeyAlert(false);
 
       const assistantMsg: AiChatMessage = {
         id: `a_${Date.now()}`,
@@ -1895,10 +1931,14 @@ export function BacktestingWorkspace({
       const res = await fetch('/api/ai/analyze-trades', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run: activeRun }),
+        body: JSON.stringify({ run: activeRun, provider: getPreferredAiProvider() }),
       });
-      const data: (AiRunReview & { error?: string }) | undefined = await res.json();
-      if (!res.ok || !data) throw new Error(data?.error || `HTTP ${res.status}`);
+      const data: (AiRunReview & { error?: string; needsAiKey?: boolean }) | undefined = await res.json();
+      if (!res.ok || !data) {
+        if (data?.needsAiKey || res.status === 503) setAiNeedsKeyAlert(true);
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setAiNeedsKeyAlert(false);
       const updatedRun: BacktestRunResult = { ...activeRun, aiReview: data };
       setRuns((prev) => prev.map((r) => (r.id === activeRun.id ? updatedRun : r)));
       onSaveRunToCloud?.(updatedRun);
@@ -2294,97 +2334,216 @@ export function BacktestingWorkspace({
               )}
             </div>
 
-            {(pickerOpen || !session) && (
-              <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4 pt-2 border-t border-[var(--dc-border)]">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">Start Day</span>
-                    <select
-                      value={startDate}
-                      onChange={(e) => setStartDate(e.target.value)}
-                      disabled={availLoading || !scopedAvailableDays.length}
-                      className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono text-slate-900 dark:text-slate-100"
-                    >
-                      {scopedAvailableDays
-                        .slice(-400)
-                        .reverse()
-                        .map((d) => (
-                          <option key={d} value={d}>
-                            {d}
-                            {availability?.vault_days.includes(d) ? ' ★ Vault' : ''}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
+            {(pickerOpen || !session) && (() => {
+              const greeksDays = availability?.greeks_days || [];
+              const volumeDays = availability?.volume_days || [];
+              const orderflowDays = availability?.orderflow_days || [];
+              const matchedDays = availability?.matched_days || [];
+              const matchedSet = new Set(matchedDays);
+              const greeksSet = new Set(greeksDays);
+              const ofSet = new Set(orderflowDays);
+              const applyMatchedPreset = (mode: 'latest' | 'full' | '30d' | '90d' | '1y' | 'all') => {
+                const base = matchedDays.length > 0 ? matchedDays : scopedAvailableDays;
+                if (!base.length) return;
+                if (mode === 'all') {
+                  if (!scopedAvailableDays.length) return;
+                  setStartDate(scopedAvailableDays[0]);
+                  setEndDate(scopedAvailableDays[scopedAvailableDays.length - 1]);
+                  return;
+                }
+                const last = base[base.length - 1];
+                if (mode === 'full') {
+                  setStartDate(base[0]);
+                  setEndDate(last);
+                  return;
+                }
+                const span = mode === 'latest' ? 10 : mode === '30d' ? 22 : mode === '90d' ? 64 : 252;
+                setStartDate(base[Math.max(0, base.length - span)]);
+                setEndDate(last);
+              };
 
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">End Day</span>
-                    <select
-                      value={endDate}
-                      onChange={(e) => setEndDate(e.target.value)}
-                      disabled={availLoading || !scopedAvailableDays.length}
-                      className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono text-slate-900 dark:text-slate-100"
-                    >
-                      {scopedAvailableDays
-                        .slice(-400)
-                        .reverse()
-                        .map((d) => (
-                          <option key={d} value={d}>
-                            {d}
-                            {availability?.vault_days.includes(d) ? ' ★ Vault' : ''}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">Timeframe</span>
-                    <select
-                      value={timeframe}
-                      onChange={(e) => void handleTimeframeChange(e.target.value as OrderflowTimeframe)}
-                      disabled={sessionLoading}
-                      className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono text-slate-900 dark:text-slate-100"
-                    >
-                      {BT_TIMEFRAMES.map((tf) => (
-                        <option key={tf} value={tf}>
-                          {tf}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                <div className="flex flex-wrap items-end justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1">
-                    {[
-                      { label: '5D', days: 5 },
-                      { label: '14D', days: 14 },
-                      { label: '1M', days: 22 },
-                      { label: '3M', days: 64 },
-                      { label: '1Y', days: 252 },
-                    ].map((q) => (
-                      <button
-                        key={q.label}
-                        type="button"
-                        onClick={() => applyQuickWindow(q.days)}
-                        className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-[11px] font-mono text-slate-700 dark:text-slate-300 hover:text-sky-400"
+              return (
+                <div className="space-y-3 pt-2 border-t border-[var(--dc-border)]">
+                  {/* Step 1: Ticker + Coverage Summary */}
+                  <div className="grid grid-cols-1 xl:grid-cols-[200px_1fr] gap-3 items-stretch">
+                    <label className="flex flex-col gap-1 text-xs">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">1. Ticker</span>
+                      <select
+                        value={symbol}
+                        onChange={(e) => onSymbolChange?.(e.target.value)}
+                        disabled={!onSymbolChange}
+                        className="px-2.5 py-2 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono font-semibold text-slate-900 dark:text-slate-100"
                       >
-                        {q.label}
-                      </button>
-                    ))}
+                        {MARKET_CATALOG.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.id} — {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
+                      <div className="dc-subpanel px-2.5 py-1.5 rounded border border-emerald-500/25">
+                        <div className="text-[10px] text-emerald-400 font-sans font-semibold">Matched (GEX+Vol)</div>
+                        <div className="text-sm font-bold text-slate-100">{(availability?.matched_count ?? matchedDays.length).toLocaleString()} d</div>
+                        <div className="text-[9px] text-slate-400">{matchedDays[0] || '—'} → {matchedDays[matchedDays.length - 1] || '—'}</div>
+                      </div>
+                      <div className="dc-subpanel px-2.5 py-1.5 rounded border border-sky-500/25">
+                        <div className="text-[10px] text-sky-400 font-sans font-semibold">Greeks / GEX Days</div>
+                        <div className="text-sm font-bold text-slate-100">{greeksDays.length.toLocaleString()} d</div>
+                        <div className="text-[9px] text-slate-400">From {availability?.greeks_earliest_date || greeksDays[0] || '—'}</div>
+                      </div>
+                      <div className="dc-subpanel px-2.5 py-1.5 rounded border border-amber-500/25">
+                        <div className="text-[10px] text-amber-400 font-sans font-semibold">Volume / OHLCV</div>
+                        <div className="text-sm font-bold text-slate-100">{volumeDays.length.toLocaleString()} d</div>
+                        <div className="text-[9px] text-slate-400">From {availability?.volume_earliest_date || volumeDays[0] || '—'}</div>
+                      </div>
+                      <div className="dc-subpanel px-2.5 py-1.5 rounded border border-violet-500/25">
+                        <div className="text-[10px] text-violet-400 font-sans font-semibold">Orderflow / Footprint</div>
+                        <div className="text-sm font-bold text-slate-100">{orderflowDays.length.toLocaleString()} d</div>
+                        <div className="text-[9px] text-slate-400">From {availability?.orderflow_earliest_date || orderflowDays[0] || '—'}</div>
+                      </div>
+                    </div>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={sessionLoading || availLoading || !startDate || !endDate}
-                    onClick={() => void loadBacktestSession()}
-                    className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    {sessionLoading ? 'Loading History...' : session ? 'Reload Range' : 'Start Replay Session'}
-                  </button>
+                  {/* Step 2: Start/End Day & Timeframe */}
+                  <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">2. Start Day</span>
+                        <select
+                          value={startDate}
+                          onChange={(e) => setStartDate(e.target.value)}
+                          disabled={availLoading || !scopedAvailableDays.length}
+                          className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono text-slate-900 dark:text-slate-100"
+                        >
+                          {scopedAvailableDays
+                            .slice(-800)
+                            .reverse()
+                            .map((d) => {
+                              const tag = availability?.vault_days.includes(d)
+                                ? ' ★ Vault'
+                                : matchedSet.has(d) && ofSet.has(d)
+                                  ? ' ● GEX+OF'
+                                  : matchedSet.has(d)
+                                    ? ' ✓ Matched'
+                                    : greeksSet.has(d)
+                                      ? ' GEX'
+                                      : '';
+                              return (
+                                <option key={d} value={d}>
+                                  {d}{tag}
+                                </option>
+                              );
+                            })}
+                        </select>
+                      </label>
+
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">End Day</span>
+                        <select
+                          value={endDate}
+                          onChange={(e) => setEndDate(e.target.value)}
+                          disabled={availLoading || !scopedAvailableDays.length}
+                          className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono text-slate-900 dark:text-slate-100"
+                        >
+                          {scopedAvailableDays
+                            .slice(-800)
+                            .reverse()
+                            .map((d) => {
+                              const tag = availability?.vault_days.includes(d)
+                                ? ' ★ Vault'
+                                : matchedSet.has(d) && ofSet.has(d)
+                                  ? ' ● GEX+OF'
+                                  : matchedSet.has(d)
+                                    ? ' ✓ Matched'
+                                    : greeksSet.has(d)
+                                      ? ' GEX'
+                                      : '';
+                              return (
+                                <option key={d} value={d}>
+                                  {d}{tag}
+                                </option>
+                              );
+                            })}
+                        </select>
+                      </label>
+
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">Timeframe</span>
+                        <select
+                          value={timeframe}
+                          onChange={(e) => void handleTimeframeChange(e.target.value as OrderflowTimeframe)}
+                          disabled={sessionLoading}
+                          className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] font-mono text-slate-900 dark:text-slate-100"
+                        >
+                          {BT_TIMEFRAMES.map((tf) => (
+                            <option key={tf} value={tf}>
+                              {tf}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-end justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => applyMatchedPreset('latest')}
+                          className="px-2 py-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-[11px] font-mono text-emerald-300 hover:bg-emerald-500/20"
+                        >
+                          Latest Matched
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyMatchedPreset('full')}
+                          className="px-2 py-1.5 rounded border border-sky-500/40 bg-sky-500/10 text-[11px] font-mono text-sky-300 hover:bg-sky-500/20"
+                        >
+                          Full Matched
+                        </button>
+                        {[
+                          { label: '30d', days: 22 },
+                          { label: '90d', days: 64 },
+                          { label: '1Y', days: 252 },
+                        ].map((q) => (
+                          <button
+                            key={q.label}
+                            type="button"
+                            onClick={() => applyQuickWindow(q.days)}
+                            className="px-2 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-[11px] font-mono text-slate-700 dark:text-slate-300 hover:text-sky-400"
+                          >
+                            {q.label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => applyMatchedPreset('all')}
+                          className="px-2 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-[11px] font-mono text-slate-400 hover:text-white"
+                        >
+                          All
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={sessionLoading || availLoading || !startDate || !endDate}
+                        onClick={() => void loadBacktestSession()}
+                        className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {sessionLoading ? 'Loading History...' : session ? 'Reload Range' : 'Start Replay Session'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {availability?.free_data_note && (
+                    <div className="text-[11px] text-slate-400 bg-slate-900/40 border border-[var(--dc-border)] rounded px-3 py-1.5">
+                      {availability.free_data_note}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </section>
 
           {session && currentReplayBar && (
@@ -3098,7 +3257,31 @@ export function BacktestingWorkspace({
 
       {/* ==================== 2. SMART MULTI-TURN AI PINESCRIPT CREATOR ==================== */}
       {subTab === 'ai_pine' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-stretch">
+        <div className="space-y-4">
+          {((aiProvidersStatus && !aiProvidersStatus.anyConfigured) || aiNeedsKeyAlert) && (
+            <div className="border border-amber-500/50 bg-amber-500/10 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-1">
+                <div className="font-semibold text-amber-200 flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4 text-amber-400" />
+                  <span>AI API Key Required for Strategy Creator</span>
+                </div>
+                <p className="text-amber-300/90">
+                  Connect any supported provider — Google Gemini, OpenAI (GPT), or Anthropic (Claude) — via your server .env file or Secrets to generate strategies.
+                </p>
+              </div>
+              {onOpenAiSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenAiSettings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold whitespace-nowrap shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Go to Settings → AI Providers</span>
+                </button>
+              )}
+            </div>
+          )}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-stretch">
           {/* Conversational Parameter Architect */}
           <section className="dc-panel p-5 flex flex-col justify-between gap-4 min-h-[480px]">
             <div className="space-y-3 flex-1 flex flex-col min-h-0">
@@ -3328,6 +3511,7 @@ export function BacktestingWorkspace({
               </div>
             )}
           </section>
+          </div>
         </div>
       )}
 
@@ -3338,11 +3522,18 @@ export function BacktestingWorkspace({
             <section className="dc-panel p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    PineScript v5 Code Runner
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      PineScript v5 Auto Backtest ({symbol} · {timeframe})
+                    </h3>
+                    {availability && (
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                        {(availability.matched_count ?? availability.matched_days?.length ?? 0).toLocaleString()} GEX+Vol matched days
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[11px] text-slate-400">
-                    Paste your PineScript strategy below (or send code from the AI Creator) and run it directly.
+                    Runs directly over your matched GEX, DEX, Greeks, Orderflow, and Volume history ({startDate || '—'} → {endDate || '—'}).
                   </p>
                 </div>
 
@@ -4319,8 +4510,18 @@ export function BacktestingWorkspace({
               </div>
 
               {aiReviewError && (
-                <div className="border border-rose-500/40 bg-rose-500/10 rounded-lg px-4 py-2.5 text-xs text-rose-400">
-                  AI Trade Review error: {aiReviewError}
+                <div className="border border-rose-500/40 bg-rose-500/10 rounded-lg px-4 py-2.5 text-xs text-rose-400 flex flex-wrap items-center justify-between gap-3">
+                  <span>AI Trade Review error: {aiReviewError}</span>
+                  {(aiNeedsKeyAlert || (aiProvidersStatus && !aiProvidersStatus.anyConfigured)) && onOpenAiSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenAiSettings}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold whitespace-nowrap shrink-0"
+                    >
+                      <Settings className="w-3 h-3" />
+                      <span>Go to Settings → AI Providers</span>
+                    </button>
+                  )}
                 </div>
               )}
 

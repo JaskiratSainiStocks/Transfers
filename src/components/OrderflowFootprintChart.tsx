@@ -87,7 +87,6 @@ import {
   type FootprintDisplayMode,
   type GexDisplayMode,
   type GexTrailCfg,
-  type HeatmapCfg,
   type HvnIndicatorCfg,
   type IndicatorPanelView,
   type OrbCfg,
@@ -636,8 +635,10 @@ export function OrderflowFootprintChart({
     return {
       enabled: typeof savedPrefs.showDomCol === 'boolean' ? savedPrefs.showDomCol : raw?.enabled ?? true,
       visible: raw?.visible ?? true,
-      labelMinSize: typeof raw?.labelMinSize === 'number' ? raw.labelMinSize : 50,
-      maxWidthPx: typeof raw?.maxWidthPx === 'number' ? raw.maxWidthPx : 136,
+      labelMinSize: typeof raw?.labelMinSize === 'number' ? raw.labelMinSize : 25,
+      maxWidthPx: typeof raw?.maxWidthPx === 'number' ? raw.maxWidthPx : 148,
+      maxLevels: typeof raw?.maxLevels === 'number' ? Math.max(10, Math.min(200, raw.maxLevels)) : 120,
+      minSizeFilter: typeof raw?.minSizeFilter === 'number' ? Math.max(0, raw.minSizeFilter) : 0,
       showPullStack: raw?.showPullStack ?? true,
       showSpoofAlerts: raw?.showSpoofAlerts ?? true,
     };
@@ -890,19 +891,6 @@ export function OrderflowFootprintChart({
       return Math.max(0, Math.min(7300, Math.round(savedPrefs.gexHistoricDays)));
     }
     return 1095;
-  });
-
-  const [heatmapCfg, setHeatmapCfg] = useState<HeatmapCfg>(() => {
-    const raw = savedPrefs.heatmapCfg as Partial<HeatmapCfg> | undefined;
-    return {
-      enabled: raw?.enabled ?? true,
-      visible: raw?.visible ?? true,
-      opacity: typeof raw?.opacity === 'number' ? Math.max(0.15, Math.min(1, raw.opacity)) : 0.72,
-      contrastPct: typeof raw?.contrastPct === 'number' ? Math.max(20, Math.min(100, raw.contrastPct)) : 75,
-      windowMinutes: typeof raw?.windowMinutes === 'number' ? raw.windowMinutes : 180,
-      minSizePercentile: typeof raw?.minSizePercentile === 'number' ? raw.minSizePercentile : 10,
-      palette: raw?.palette ?? 'teal_rose',
-    };
   });
 
   const [sessionLevelsCfg, setSessionLevelsCfg] = useState<SessionLevelsCfg>(() => {
@@ -1591,7 +1579,6 @@ export function OrderflowFootprintChart({
       gexDisplayMode,
       gexLevelFilter,
       gexHistoricDays,
-      heatmapCfg,
       sessionLevelsCfg,
       showFootprint: effectiveShowFootprint,
       showWallLines,
@@ -1646,7 +1633,6 @@ export function OrderflowFootprintChart({
     gexDisplayMode,
     gexLevelFilter,
     gexHistoricDays,
-    heatmapCfg,
     sessionLevelsCfg,
     effectiveShowFootprint,
     showWallLines,
@@ -4335,78 +4321,6 @@ export function OrderflowFootprintChart({
             prevKind = curKind;
           }
         }
-      }
-    }
-
-    // 1.8 #3 / #27 / #32 Customizable Orderbook Heatmap (L2 + IndexedDB Compressed History)
-    if (heatmapCfg.enabled && heatmapCfg.visible && vis.length > 0) {
-      const lastVisT = vis[vis.length - 1].T || vis[vis.length - 1].t;
-      const visMinT = Math.max(
-        vis[0].t - barStepMs,
-        lastVisT - Math.max(5, heatmapCfg.windowMinutes || 180) * 60_000,
-      );
-      const visMaxT = lastVisT + barStepMs;
-      const rawFrames = replayActive && replayDepthFramesRef.current.length > 0
-        ? replayDepthFramesRef.current
-        : depthFrames.length > 0
-          ? depthFrames
-          : liveDepthFramesRef.current.length > 0
-            ? liveDepthFramesRef.current
-            : compressedDepthRef.current;
-      const framesToDraw = rawFrames.filter((fr) => fr.t >= visMinT && fr.t <= visMaxT && (!replayActive || fr.t <= (activeCandles[activeCandles.length - 1]?.T || Infinity)));
-      if (framesToDraw.length > 0) {
-        const stride = Math.max(1, Math.ceil(framesToDraw.length / 110));
-        const sampled: DepthHistoryFrame[] = [];
-        for (let fi = 0; fi < framesToDraw.length; fi += stride) sampled.push(framesToDraw[fi]);
-        let maxHeatSz = 1;
-        const allSizes: number[] = [];
-        for (const fr of sampled) {
-          for (const b of fr.bids) if (b.price >= chartStats.minP && b.price <= chartStats.maxP && b.size > 0) { allSizes.push(b.size); if (b.size > maxHeatSz) maxHeatSz = b.size; }
-          for (const a of fr.asks) if (a.price >= chartStats.minP && a.price <= chartStats.maxP && a.size > 0) { allSizes.push(a.size); if (a.size > maxHeatSz) maxHeatSz = a.size; }
-        }
-        allSizes.sort((a, b) => a - b);
-        const pctIdx = Math.min(allSizes.length - 1, Math.max(0, Math.floor(allSizes.length * ((heatmapCfg.minSizePercentile || 0) / 100))));
-        const minSizeFloor = allSizes.length > 0 ? allSizes[pctIdx] : 0;
-        const contrastFloor = Math.max(0.15, (100 - heatmapCfg.contrastPct) / 100);
-        const effMax = Math.max(1, maxHeatSz * contrastFloor);
-        const bandPx = Math.max(2.2, Math.min(7, plotH / Math.max(sideProfiles.binCount * 0.9, 36)));
-
-        const heatCols =
-          heatmapCfg.palette === 'amber_blue'
-            ? { bHi: '56, 189, 248', bLo: '14, 165, 233', aHi: '251, 191, 36', aLo: '245, 158, 11' }
-            : heatmapCfg.palette === 'violet_emerald'
-              ? { bHi: '52, 211, 153', bLo: '16, 185, 129', aHi: '192, 132, 252', aLo: '139, 92, 246' }
-              : { bHi: '45, 212, 191', bLo: '16, 185, 129', aHi: '251, 146, 60', aLo: '244, 63, 94' };
-
-        ctx.save();
-        for (let si = 0; si < sampled.length; si++) {
-          const fr = sampled[si];
-          const fx0 = Math.max(candleLeft, tsToX(fr.t) - Math.max(colW * 0.35, 3));
-          const nextT = si + 1 < sampled.length ? sampled[si + 1].t : fr.t + barStepMs * stride;
-          const fx1 = Math.min(rayRightX, Math.max(fx0 + 3, tsToX(nextT)));
-          const fw = fx1 - fx0;
-          if (fw <= 0) continue;
-
-          for (const b of fr.bids) {
-            if (b.price < chartStats.minP || b.price > chartStats.maxP || b.size < minSizeFloor || b.size <= 0) continue;
-            const norm = Math.min(1, b.size / effMax);
-            if (norm < 0.08) continue;
-            const by = priceToY(b.price) - bandPx * 0.5;
-            const alpha = Math.min(0.68, norm * 0.54 * heatmapCfg.opacity);
-            ctx.fillStyle = `rgba(${norm > 0.72 ? heatCols.bHi : heatCols.bLo}, ${alpha.toFixed(3)})`;
-            ctx.fillRect(fx0, by, fw, bandPx);
-          }
-          for (const a of fr.asks) {
-            if (a.price < chartStats.minP || a.price > chartStats.maxP || a.size < minSizeFloor || a.size <= 0) continue;
-            const norm = Math.min(1, a.size / effMax);
-            if (norm < 0.08) continue;
-            const ay = priceToY(a.price) - bandPx * 0.5;
-            const alpha = Math.min(0.68, norm * 0.54 * heatmapCfg.opacity);
-            ctx.fillStyle = `rgba(${norm > 0.72 ? heatCols.aHi : heatCols.aLo}, ${alpha.toFixed(3)})`;
-            ctx.fillRect(fx0, ay, fw, bandPx);
-          }
-        }
-        ctx.restore();
       }
     }
 
@@ -8066,7 +7980,9 @@ export function OrderflowFootprintChart({
     // 6c. Right-Edge Resting Orders (Green Buyers / Red Sellers flush left of Price Axis; read live from domBookRef to keep 1ms sweeps zero-overhead)
     if (effectiveDomActive && domEdgeW > 0) {
       const domMaxBarW = Math.max(28, domEdgeW - 4);
-      const labelThreshold = Math.max(1, domCfg.labelMinSize);
+      const labelThreshold = Math.max(0.1, domCfg.labelMinSize);
+      const minDomSize = Math.max(0, domCfg.minSizeFilter || 0);
+      const maxDomLevels = Math.max(10, Math.min(200, domCfg.maxLevels || 120));
       const spotDomBasis =
         !replayActive && liveSpot > 0
           ? liveSpot
@@ -8078,32 +7994,41 @@ export function OrderflowFootprintChart({
       const liveAskList: Array<{ price: number; size: number }> = [];
 
       for (const b of domBookRef.current.bids.values()) {
+        if (b.size < minDomSize) continue;
         if (spotDomBasis > 0 && b.price >= spotDomBasis - 1e-6) continue;
         if (b.price >= chartStats.minP && b.price <= chartStats.maxP) {
           liveBidList.push(b);
-          const dy = priceToY(b.price);
-          if (dy >= padTop + 2 && dy <= padTop + plotH - 2) {
-            rawDomItems.push({ price: b.price, size: b.size, isBid: true, dy });
-          }
         }
       }
       for (const a of domBookRef.current.asks.values()) {
+        if (a.size < minDomSize) continue;
         if (spotDomBasis > 0 && a.price <= spotDomBasis + 1e-6) continue;
         if (a.price >= chartStats.minP && a.price <= chartStats.maxP) {
           liveAskList.push(a);
-          const dy = priceToY(a.price);
-          if (dy >= padTop + 2 && dy <= padTop + plotH - 2) {
-            rawDomItems.push({ price: a.price, size: a.size, isBid: false, dy });
-          }
         }
       }
       liveBidList.sort((a, b) => b.price - a.price);
       liveAskList.sort((a, b) => a.price - b.price);
 
-      // Deduplicate only ultra-dense sub-1.8px rows keeping largest actual level so sizes are never inflated
+      const shownBids = liveBidList.slice(0, maxDomLevels);
+      const shownAsks = liveAskList.slice(0, maxDomLevels);
+      for (const b of shownBids) {
+        const dy = priceToY(b.price);
+        if (dy >= padTop + 2 && dy <= padTop + plotH - 2) {
+          rawDomItems.push({ price: b.price, size: b.size, isBid: true, dy });
+        }
+      }
+      for (const a of shownAsks) {
+        const dy = priceToY(a.price);
+        if (dy >= padTop + 2 && dy <= padTop + plotH - 2) {
+          rawDomItems.push({ price: a.price, size: a.size, isBid: false, dy });
+        }
+      }
+
+      // Deduplicate only ultra-dense sub-1.2px rows keeping largest actual level so deep books show far more levels
       const slotMap = new Map<string, DomDrawItem>();
       for (const item of rawDomItems) {
-        const slot = Math.round(item.dy / 1.8);
+        const slot = Math.round(item.dy / 1.2);
         const k = `${item.isBid ? 'B' : 'A'}:${slot}`;
         const prev = slotMap.get(k);
         if (!prev || item.size > prev.size) {
@@ -9014,7 +8939,6 @@ export function OrderflowFootprintChart({
     domRedrawTick,
     depthFrames,
     overlaySeries,
-    heatmapCfg,
     sessionLevelsCfg,
     computedSessionLevels,
     showWallLines,
@@ -10286,7 +10210,6 @@ export function OrderflowFootprintChart({
                 (deltaFlipCfg.enabled && deltaFlipCfg.visible ? 1 : 0) +
                 (poorHlCfg.enabled && poorHlCfg.visible ? 1 : 0) +
                 (orbCfg.enabled && orbCfg.visible ? 1 : 0) +
-                (heatmapCfg.enabled && heatmapCfg.visible ? 1 : 0) +
                 (sessionLevelsCfg.enabled && sessionLevelsCfg.visible ? 1 : 0) +
                 (gexVisible ? 1 : 0) +
                 (bubblesCfg.enabled && bubblesCfg.visible ? 1 : 0) +
@@ -10459,16 +10382,6 @@ export function OrderflowFootprintChart({
                             onVis: () => setOrbCfg((p) => ({ ...p, visible: !p.visible })),
                           },
                           {
-                            id: 'heatmap' as const,
-                            title: 'Orderbook Liquidity Heatmap',
-                            subtitle: `${heatmapCfg.windowMinutes}m L2 · ${Math.round(heatmapCfg.opacity * 100)}% Opacity`,
-                            enabled: heatmapCfg.enabled,
-                            visible: heatmapCfg.visible,
-                            accent: 'text-teal-300',
-                            onToggle: (v: boolean) => setHeatmapCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setHeatmapCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
                             id: 'levels' as const,
                             title: 'Session Key Levels (nPOC / IB / ON / PD)',
                             subtitle: computedSessionLevels.summaryText,
@@ -10491,7 +10404,7 @@ export function OrderflowFootprintChart({
                           {
                             id: 'dom' as const,
                             title: 'Right-Edge Resting DOM Orders',
-                            subtitle: `Actual-Size Bars · Labels ≥ ${domCfg.labelMinSize} · 65ms`,
+                            subtitle: `${domCfg.maxLevels}L/side · Min ${domCfg.minSizeFilter} · Labels ≥ ${domCfg.labelMinSize}`,
                             enabled: showDomCol && domCfg.enabled,
                             visible: domCfg.visible,
                             accent: 'text-cyan-300',
@@ -11586,99 +11499,6 @@ export function OrderflowFootprintChart({
                   </div>
                 )}
 
-                {/* #3 Orderbook Heatmap Settings */}
-                {indicatorsTab === 'heatmap' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-teal-300">Orderbook Liquidity Heatmap</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={heatmapCfg.enabled}
-                          onChange={(e) => setHeatmapCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-teal-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <p className="text-[10px] text-slate-400 leading-relaxed font-sans">
-                      Shades historical resting bid/ask depth frames behind candlesticks with IndexedDB quantized fallback history.
-                    </p>
-                    <label className="block space-y-1">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>Layer Opacity</span>
-                        <span className="text-slate-200">{Math.round(heatmapCfg.opacity * 100)}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.2}
-                        max={1}
-                        step={0.05}
-                        value={heatmapCfg.opacity}
-                        onChange={(e) => setHeatmapCfg((p) => ({ ...p, opacity: Number(e.target.value) }))}
-                        className="w-full accent-teal-500"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>Wall Contrast Filter</span>
-                        <span className="text-slate-200">{heatmapCfg.contrastPct}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={10}
-                        max={90}
-                        step={5}
-                        value={heatmapCfg.contrastPct}
-                        onChange={(e) => setHeatmapCfg((p) => ({ ...p, contrastPct: Number(e.target.value) }))}
-                        className="w-full accent-teal-500"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>Min Size Filter Percentile</span>
-                        <span className="text-slate-200">{heatmapCfg.minSizePercentile}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={90}
-                        step={5}
-                        value={heatmapCfg.minSizePercentile}
-                        onChange={(e) => setHeatmapCfg((p) => ({ ...p, minSizePercentile: Number(e.target.value) }))}
-                        className="w-full accent-teal-500"
-                      />
-                    </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">History Window (min)</span>
-                        <select
-                          value={heatmapCfg.windowMinutes}
-                          onChange={(e) => setHeatmapCfg((p) => ({ ...p, windowMinutes: Number(e.target.value) || 180 }))}
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value={30}>30m</option>
-                          <option value={60}>60m</option>
-                          <option value={180}>3h</option>
-                          <option value={360}>6h</option>
-                        </select>
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Heatmap Palette</span>
-                        <select
-                          value={heatmapCfg.palette}
-                          onChange={(e) => setHeatmapCfg((p) => ({ ...p, palette: e.target.value as HeatmapCfg['palette'] }))}
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value="teal_rose">Teal / Rose</option>
-                          <option value="amber_blue">Amber / Blue</option>
-                          <option value="violet_emerald">Violet / Emerald</option>
-                        </select>
-                      </label>
-                    </div>
-                  </div>
-                )}
-
                 {/* #4 Session Levels Settings */}
                 {indicatorsTab === 'levels' && (
                   <div className="space-y-3 font-mono text-[11px]">
@@ -12309,6 +12129,35 @@ export function OrderflowFootprintChart({
                     </p>
                     <div className="grid grid-cols-2 gap-2">
                       <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Levels Per Side (10–200)</span>
+                        <input
+                          type="number"
+                          min={10}
+                          max={200}
+                          value={domCfg.maxLevels}
+                          onChange={(e) =>
+                            setDomCfg((p) => ({
+                              ...p,
+                              maxLevels: Math.max(10, Math.min(200, Number(e.target.value) || 120)),
+                            }))
+                          }
+                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Min Resting Size (0 = All)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={5000}
+                          value={domCfg.minSizeFilter}
+                          onChange={(e) =>
+                            setDomCfg((p) => ({ ...p, minSizeFilter: Math.max(0, Number(e.target.value) || 0) }))
+                          }
+                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
+                        />
+                      </label>
+                      <label className="space-y-1">
                         <span className="block text-[10px] text-slate-400">Size Label Threshold</span>
                         <input
                           type="number"
@@ -12316,7 +12165,7 @@ export function OrderflowFootprintChart({
                           max={5000}
                           value={domCfg.labelMinSize}
                           onChange={(e) =>
-                            setDomCfg((p) => ({ ...p, labelMinSize: Math.max(1, Number(e.target.value) || 50) }))
+                            setDomCfg((p) => ({ ...p, labelMinSize: Math.max(1, Number(e.target.value) || 25) }))
                           }
                           className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
                         />
@@ -12326,14 +12175,44 @@ export function OrderflowFootprintChart({
                         <input
                           type="number"
                           min={48}
-                          max={200}
+                          max={240}
                           value={domCfg.maxWidthPx}
                           onChange={(e) =>
-                            setDomCfg((p) => ({ ...p, maxWidthPx: Math.max(48, Math.min(200, Number(e.target.value) || 136)) }))
+                            setDomCfg((p) => ({ ...p, maxWidthPx: Math.max(48, Math.min(240, Number(e.target.value) || 148)) }))
                           }
                           className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
                         />
                       </label>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 pt-1">
+                      {[30, 60, 120, 200].map((lv) => (
+                        <button
+                          key={lv}
+                          type="button"
+                          onClick={() => setDomCfg((p) => ({ ...p, maxLevels: lv }))}
+                          className={`px-2 py-0.5 rounded border text-[10px] ${
+                            domCfg.maxLevels === lv
+                              ? 'border-cyan-500 bg-cyan-500/20 text-cyan-200 font-semibold'
+                              : 'border-[#1e2736] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {lv}L
+                        </button>
+                      ))}
+                      {[0, 5, 25, 50].map((ms) => (
+                        <button
+                          key={`ms-${ms}`}
+                          type="button"
+                          onClick={() => setDomCfg((p) => ({ ...p, minSizeFilter: ms }))}
+                          className={`px-2 py-0.5 rounded border text-[10px] ${
+                            domCfg.minSizeFilter === ms
+                              ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200 font-semibold'
+                              : 'border-[#1e2736] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {ms === 0 ? 'All Sz' : `≥${ms}`}
+                        </button>
+                      ))}
                     </div>
                     <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
                       <label className="flex items-center justify-between cursor-pointer text-slate-200">
@@ -13486,17 +13365,6 @@ export function OrderflowFootprintChart({
                       colorClass: 'text-sky-300',
                       onEye: () => setOrbCfg((p) => ({ ...p, visible: !p.visible })),
                       onRemove: () => setOrbCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                heatmapCfg.enabled
-                  ? {
-                      id: 'heatmap' as const,
-                      label: 'Book Heatmap',
-                      value: `${Math.round(heatmapCfg.opacity * 100)}%`,
-                      visible: heatmapCfg.visible,
-                      colorClass: 'text-teal-300',
-                      onEye: () => setHeatmapCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setHeatmapCfg((p) => ({ ...p, enabled: false })),
                     }
                   : null,
                 sessionLevelsCfg.enabled

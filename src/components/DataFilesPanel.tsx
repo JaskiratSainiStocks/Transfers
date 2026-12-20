@@ -58,7 +58,11 @@ export const DataFilesPanel: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['GEX', 'Candles', 'Spot_Daily', 'Backtests']));
+  const [exporting, setExporting] = useState(false);
+  const [exportNote, setExportNote] = useState('');
+  const [expanded, setExpanded] = useState<Set<string>>(
+    () => new Set(['Greeks_All', 'DOM', 'GEX', 'Candles', 'Spot_Daily', 'Backtests']),
+  );
 
   const fetchTree = useCallback(async () => {
     setLoading(true);
@@ -77,6 +81,25 @@ export const DataFilesPanel: React.FC = () => {
 
   useEffect(() => {
     void fetchTree();
+  }, [fetchTree]);
+
+  const handleExportAll = useCallback(async () => {
+    setExporting(true);
+    setExportNote('');
+    setError('');
+    try {
+      const res = await fetch('/api/data-files/export-now', { method: 'POST' });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+      setExportNote(
+        `Exported ${json.greeksFiles ?? 0} Greek file(s) & ${json.domFiles ?? 0} DOM file(s)`,
+      );
+      await fetchTree();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to export Greeks/DOM snapshots');
+    } finally {
+      setExporting(false);
+    }
   }, [fetchTree]);
 
   const toggleDir = (relPath: string) => {
@@ -202,16 +225,28 @@ export const DataFilesPanel: React.FC = () => {
             Stored Data Files &amp; Downloads
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Browse your sorted <span className="font-mono">data/</span> folders (<span className="font-mono">GEX</span>, <span className="font-mono">Candles</span>, <span className="font-mono">Spot_Daily</span>, <span className="font-mono">Backtests</span>) and download any file or folder as a ZIP.
+            Download sorted <span className="font-mono">data/</span> archives: <span className="font-mono">Greeks_All</span> (GEX, DEX, Vanna, Charm, Speed, Gamma, Delta, Vega, Theta, IV), <span className="font-mono">DOM</span> (up to 200L/side), <span className="font-mono">GEX</span>, <span className="font-mono">Candles</span>, <span className="font-mono">Spot_Daily</span>, and <span className="font-mono">Backtests</span>.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {exportNote && (
+            <span className="text-[11px] font-mono text-emerald-400">{exportNote}</span>
+          )}
           {data && (
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
               {data.totalFiles.toLocaleString()} files · {fmtSize(data.totalBytes)}
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => void handleExportAll()}
+            disabled={exporting}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-semibold disabled:opacity-50"
+          >
+            <Download className={`w-3.5 h-3.5 ${exporting ? 'animate-pulse' : ''}`} />
+            <span>{exporting ? 'Exporting...' : 'Save Greeks + DEX + DOM'}</span>
+          </button>
           <button
             type="button"
             onClick={() => void fetchTree()}

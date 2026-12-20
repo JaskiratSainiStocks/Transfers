@@ -148,6 +148,10 @@ export function formatCloudSyncError(err: unknown): string {
   if (lower.includes('popup-blocked')) {
     return 'Browser blocked the Google sign-in popup. Allow popups and try again.';
   }
+  if (lower.includes('unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+    return `Domain "${host}" is not authorized in Firebase Auth. Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized domains (project ${firebaseConfig.projectId}).`;
+  }
   if (detail.length > 160) {
     return `${op ? `Sync ${op} failed: ` : ''}${detail.slice(0, 157)}...`;
   }

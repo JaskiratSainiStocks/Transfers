@@ -46,7 +46,7 @@ import {
   recordGexVaultSnapshot,
   recordGexZoneFrame,
 } from './server/historicalArchive.ts';
-import { startBackgroundFreeGexWarmup } from './server/freeGexBackfill.ts';
+import { loadArchivedGexDays, startBackgroundFreeGexWarmup } from './server/freeGexBackfill.ts';
 import {
   fetchAlpaca5mRange,
   getAlpacaFeedMode,
@@ -57,7 +57,11 @@ import {
   DATA_ROOT,
   ensureDataDirs,
   getBacktestDir,
+  getDomExportDir,
+  getGreeksExportDir,
   migrateLegacyStateToData,
+  replaceDatedFile,
+  tsToIsoDate,
 } from './server/dataPaths.ts';
 import { buildZipBufferFromFiles, collectFilesForZip } from './server/zipBuilder.ts';
 
@@ -894,8 +898,8 @@ function buildSsePayload(
 ): Record<string, unknown> {
   const compactOrderflow = {
     ...snapshot.orderflow,
-    dom_top_bids: snapshot.orderflow.dom_top_bids.slice(0, 14),
-    dom_top_asks: snapshot.orderflow.dom_top_asks.slice(0, 14),
+    dom_top_bids: snapshot.orderflow.dom_top_bids.slice(0, 200),
+    dom_top_asks: snapshot.orderflow.dom_top_asks.slice(0, 200),
     recent_trades: snapshot.orderflow.recent_trades.slice(0, 16),
   };
   if (includeSlowChains) {
@@ -2739,8 +2743,8 @@ async function startServer() {
           gex_levels_top: snapshot.gex_levels_top.slice(0, 36),
           orderflow: {
             ...snapshot.orderflow,
-            dom_top_bids: snapshot.orderflow.dom_top_bids.slice(0, 14),
-            dom_top_asks: snapshot.orderflow.dom_top_asks.slice(0, 14),
+            dom_top_bids: snapshot.orderflow.dom_top_bids.slice(0, 200),
+            dom_top_asks: snapshot.orderflow.dom_top_asks.slice(0, 200),
             recent_trades: snapshot.orderflow.recent_trades.slice(0, 16),
           },
         });
@@ -3349,20 +3353,213 @@ async function startServer() {
     }
   });
 
-  // Server-Side Gemini AI Backtest PineScript v5 Creator (Smart Natural-Language Strategy Architect)
+  type AiProviderId = 'gemini' | 'openai' | 'anthropic';
+
+  const getAiProviderKeys = () => {
+    const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+    const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
+    const anthropicKey = (process.env.ANTHROPIC_API_KEY || '').trim();
+    return {
+      gemini: geminiKey && geminiKey !== 'MY_GEMINI_API_KEY' ? geminiKey : '',
+      openai: openaiKey && openaiKey !== 'MY_OPENAI_API_KEY' ? openaiKey : '',
+      anthropic: anthropicKey && anthropicKey !== 'MY_ANTHROPIC_API_KEY' ? anthropicKey : '',
+    };
+  };
+
+  const resolveAiProvider = (requested?: string): AiProviderId | null => {
+    const keys = getAiProviderKeys();
+    const pref = String(requested || 'auto').toLowerCase().trim();
+    if (pref === 'gemini' && keys.gemini) return 'gemini';
+    if (pref === 'openai' && keys.openai) return 'openai';
+    if (pref === 'anthropic' && keys.anthropic) return 'anthropic';
+    if (keys.gemini) return 'gemini';
+    if (keys.openai) return 'openai';
+    if (keys.anthropic) return 'anthropic';
+    return null;
+  };
+
+  app.get('/api/ai/providers-status', (_req, res) => {
+    const keys = getAiProviderKeys();
+    const configured = {
+      gemini: Boolean(keys.gemini),
+      openai: Boolean(keys.openai),
+      anthropic: Boolean(keys.anthropic),
+    };
+    const defaultProvider: AiProviderId | null = configured.gemini
+      ? 'gemini'
+      : configured.openai
+        ? 'openai'
+        : configured.anthropic
+          ? 'anthropic'
+          : null;
+    return res.json({
+      configured,
+      anyConfigured: Boolean(defaultProvider),
+      defaultProvider,
+      models: {
+        gemini: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+        openai: (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim(),
+        anthropic: (process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest').trim(),
+      },
+      envGuide: [
+        {
+          id: 'gemini',
+          label: 'Google Gemini',
+          envVar: 'GEMINI_API_KEY',
+          modelEnvVar: 'GEMINI_MODEL',
+          defaultModel: 'gemini-2.5-flash',
+          configured: configured.gemini,
+        },
+        {
+          id: 'openai',
+          label: 'OpenAI (GPT)',
+          envVar: 'OPENAI_API_KEY',
+          modelEnvVar: 'OPENAI_MODEL',
+          defaultModel: 'gpt-4o-mini',
+          configured: configured.openai,
+        },
+        {
+          id: 'anthropic',
+          label: 'Anthropic (Claude)',
+          envVar: 'ANTHROPIC_API_KEY',
+          modelEnvVar: 'ANTHROPIC_MODEL',
+          defaultModel: 'claude-3-5-sonnet-latest',
+          configured: configured.anthropic,
+        },
+      ],
+    });
+  });
+
+  const stripJsonFence = (raw: string): string => {
+    let text = raw.trim();
+    if (text.startsWith('```')) {
+      text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    }
+    const firstBrace = text.indexOf('{');
+    const lastBrace = text.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return text.slice(firstBrace, lastBrace + 1);
+    }
+    return text;
+  };
+
+  async function runMultiProviderAiJson(params: {
+    requestedProvider?: string;
+    systemInstruction: string;
+    userPrompt: string;
+    geminiSchema?: Record<string, unknown>;
+  }): Promise<{ provider: AiProviderId; text: string }> {
+    const keys = getAiProviderKeys();
+    const provider = resolveAiProvider(params.requestedProvider);
+    if (!provider) {
+      const err = new Error('No AI API key configured on the server.');
+      (err as any).needsAiKey = true;
+      throw err;
+    }
+
+    if (provider === 'gemini') {
+      const ai = new GoogleGenAI({
+        apiKey: keys.gemini,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+      const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: params.userPrompt,
+            config: {
+              systemInstruction: params.systemInstruction,
+              responseMimeType: 'application/json',
+              ...(params.geminiSchema ? { responseSchema: params.geminiSchema as any } : {}),
+            },
+          });
+          const text = (response.text || '').trim();
+          if (text) return { provider: 'gemini', text };
+          lastErr = new Error('Gemini returned an empty response.');
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429') || msg.includes('high demand');
+          if (!isTransient || attempt === 2) break;
+          await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
+        }
+      }
+      throw lastErr || new Error('Gemini generation failed.');
+    }
+
+    if (provider === 'openai') {
+      const model = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim();
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${keys.openai}`,
+        },
+        body: JSON.stringify({
+          model,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: `${params.systemInstruction}\n\nRespond strictly with a single valid JSON object.` },
+            { role: 'user', content: params.userPrompt },
+          ],
+          temperature: 0.25,
+        }),
+      });
+      const payload: any = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload?.error?.message || `OpenAI HTTP ${res.status}`);
+      }
+      const text = String(payload?.choices?.[0]?.message?.content || '').trim();
+      if (!text) throw new Error('OpenAI returned an empty response.');
+      return { provider: 'openai', text };
+    }
+
+    // anthropic (Claude)
+    const model = (process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest').trim();
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': keys.anthropic,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 4096,
+        system: `${params.systemInstruction}\n\nRespond strictly with a single valid JSON object (no markdown fences, no prose outside JSON).`,
+        messages: [{ role: 'user', content: params.userPrompt }],
+      }),
+    });
+    const payload: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload?.error?.message || `Anthropic HTTP ${res.status}`);
+    }
+    const textBlock = Array.isArray(payload?.content)
+      ? payload.content.find((b: any) => b && b.type === 'text' && typeof b.text === 'string')
+      : null;
+    const text = String(textBlock?.text || '').trim();
+    if (!text) throw new Error('Anthropic returned an empty response.');
+    return { provider: 'anthropic', text };
+  }
+
+  // Server-Side Multi-Provider AI Backtest PineScript v5 Creator (Gemini / OpenAI GPT / Anthropic Claude)
   app.post('/api/ai/pinescript', async (req, res) => {
     if (!enforceRateLimit(req, res, 'ai-pinescript', 30, 60_000, 'Rate limit exceeded. Please wait briefly before generating another strategy.')) {
       return;
     }
     try {
-      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const { prompt, messages, symbol = 'NQ', timeframe = '15m', provider: requestedProvider = 'auto' } = req.body || {};
+      const activeProvider = resolveAiProvider(requestedProvider);
+      if (!activeProvider) {
         return res.status(503).json({
+          needsAiKey: true,
           error:
-            'GEMINI_API_KEY is missing in the server environment. Add GEMINI_API_KEY in AI Studio Secrets or your local .env file to enable AI PineScript generation.',
+            'No AI API key is configured. Open Settings -> AI Providers to see setup instructions for Gemini, OpenAI (GPT), or Anthropic (Claude) in your .env file or AI Studio Secrets.',
         });
       }
-      const { prompt, messages, symbol = 'NQ', timeframe = '15m' } = req.body || {};
+
       const safeSymbol = resolveMarketSpec(typeof symbol === 'string' ? symbol : 'NQ').id;
       const safeTimeframe = typeof timeframe === 'string' ? timeframe.slice(0, 8) : '15m';
       const msgList: Array<{ role: 'user' | 'assistant'; content: string }> = Array.isArray(messages)
@@ -3380,11 +3577,6 @@ async function startServer() {
       if (msgList.length === 0) {
         return res.status(400).json({ error: 'Strategy description or message is required.' });
       }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
 
       const systemInstruction = `You are a genius-level quantitative trading strategist & Pine Script v5 compiler for ${safeSymbol} (${safeTimeframe}) built for the DeepGEX Auto Backtest engine.
 
@@ -3406,166 +3598,104 @@ ALL DEEPEGEX PINESCRIPT RUNTIME VARIABLES & SIGNALS YOU CAN USE DIRECTLY:
    - poc (rolling Point of Control), vah (Value Area High), val (Value Area Low)
    - hvn_above (nearest High Volume Node above price), hvn_below (nearest HVN below price)
    - lvn_above (nearest Low Volume Node above price), lvn_below (nearest LVN below price)
-   - poc_rejection_long (bool: bar wicked/rejected off POC upward — low <= poc + 2*tick_size and close > poc and close >= open or lower wick)
-   - poc_rejection_short (bool: bar wicked/rejected off POC downward — high >= poc - 2*tick_size and close < poc)
-   - val_rejection_long (bool: bullish rejection off Value Area Low)
-   - vah_rejection_short (bool: bearish rejection off Value Area High)
+   - poc_rejection_long (bool), poc_rejection_short (bool), val_rejection_long (bool), vah_rejection_short (bool)
 3. Orderflow & Absorption:
    - delta (bar aggressor delta), cvd (cumulative volume delta)
-   - absorption (bool: true if either absorption_buy or absorption_sell triggered), absorption_buy (bool), absorption_sell (bool)
+   - absorption (bool), absorption_buy (bool), absorption_sell (bool)
 4. Dealer Greeks & Levels:
    - net_gex, net_dex, vanna, charm, vega, theta, atm_delta, iv_pct, vix, call_wall, put_wall, gamma_flip
 5. Structural Dynamic TP Target (for tpTarget field + pineCode comment/input):
-   - Set tpTarget to one of:
-     - "HVN_OR_LVN" (when user asks to take profit / TP at HVN or LVN)
-     - "HVN" (when user asks to TP at High Volume Node)
-     - "LVN" (when user asks to TP at Low Volume Node)
-     - "POC", "VAH", "VAL", "VWAP", "CALL_WALL", "PUT_WALL", or "NONE" (when fixed ticks/% TP is used).
-   - Also include \`tpTarget = input.string("...", "Structural TP")\` AND numeric fallback \`takeProfitTicks\` / \`takeProfitPct\` in pineCode so DeepGEX Auto Backtest uses the structural HVN/LVN level dynamically and falls back cleanly when no node sits ahead!
-6. Optional Advanced Risk & Execution Rules (include when requested by the trader):
-   - \`trailingStopTicks = input.int(N, "Trail Ticks")\` (0 if unused)
-   - \`breakevenTriggerTicks = input.int(N, "BE Trigger Ticks")\` (0 if unused)
-   - \`exitEod = input.bool(true, "Flatten at EOD")\` (true if intraday EOD flatten requested)
-   - \`cooldownBars = input.int(N, "Cooldown Bars")\` (bars to wait after exit)
-   - \`maxTradesPerDay = input.int(N, "Max Trades/Day")\` (daily trade limit)
+   - "HVN_OR_LVN", "HVN", "LVN", "POC", "VAH", "VAL", "VWAP", "CALL_WALL", "PUT_WALL", or "NONE"
+6. Optional Advanced Risk & Execution Rules:
+   - trailingStopTicks, breakevenTriggerTicks, exitEod, cooldownBars, maxTradesPerDay
 
-EXAMPLE TRANSLATION:
-User: "backtest using a rejection at poc and use absorption as a confirmation and place tp at hvn or lvn"
--> status = "ready"
--> tpTarget = "HVN_OR_LVN"
--> stopLossTicks = 20, takeProfitTicks = 40 (fallback), stopLossPct = 0, takeProfitPct = 0
--> longCond = poc_rejection_long and absorption_buy
--> shortCond = poc_rejection_short and absorption_sell
--> Generate clean //@version=5 PineScript defining tpTarget = input.string("HVN_OR_LVN", "TP Target"), stopLossTicks = input.int(20, "SL Ticks"), takeProfitTicks = input.int(40, "Fallback TP Ticks"), longCond, shortCond, strategy.entry, strategy.exit!
-
-OUTPUT RULES WHEN status = "ready":
-- pineCode MUST define:
-  - //@version=5
-  - strategy("...", overlay=true, default_qty_type=strategy.fixed, default_qty_value=1)
-  - stopLossTicks / takeProfitTicks (or stopLossPct / takeProfitPct) AND tpTarget = input.string("${'NONE'}", "TP Target") (set to matched tpTarget)
-  - longCond = ... (using supported single-line expressions)
-  - shortCond = ... (use \`false\` if Long-only!)
-  - strategy.entry(...) and strategy.exit(...)
-- longConditions and shortConditions arrays MUST match the logical clauses of longCond and shortCond.
-- Never invent unsupported Pine functions like request.security() or ta.pivothigh() — stick to the supported variables and operators listed above so DeepGEX Auto Backtest executes 100% accurately.`;
+Required JSON object fields:
+- status: "ready" | "needs_info"
+- assistantMessage: string
+- missingQuestions: string[]
+- quickSuggestions: string[]
+- name: string
+- summary: string
+- pineCode: string
+- longConditions: string[]
+- shortConditions: string[]
+- tpTarget: string
+- stopLossPct: number
+- takeProfitPct: number
+- stopLossTicks: number
+- takeProfitTicks: number`;
 
       const transcript = msgList
         .map((m) => `${m.role === 'user' ? 'TRADER' : 'ARCHITECT'}: ${m.content}`)
         .join('\n\n');
 
-      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          response = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Target market: ${safeSymbol} (${safeTimeframe}).\n\nConversation:\n${transcript}\n\nRespond with JSON matching the schema.`,
-            config: {
-              systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  status: {
-                    type: Type.STRING,
-                    description: 'Use "ready" whenever any concrete trading idea is given (using smart defaults if SL/direction omitted); only use "needs_info" if zero actionable setup is provided.',
-                  },
-                  assistantMessage: {
-                    type: Type.STRING,
-                    description: 'Friendly explanation of the compiled strategy (including any smart defaults inferred), or 1-2 short questions if status is needs_info.',
-                  },
-                  missingQuestions: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: 'Short specific clarifying questions when status is needs_info (empty array when ready).',
-                  },
-                  quickSuggestions: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: '3-4 short follow-up tweaks or quick suggestions (e.g. "Tighten SL to 12 ticks", "Long only", "Use LVN TP only").',
-                  },
-                  name: { type: Type.STRING, description: 'Short strategy name (when ready)' },
-                  summary: { type: Type.STRING, description: 'Concise 1-2 sentence strategy logic summary' },
-                  pineCode: { type: Type.STRING, description: 'Complete valid //@version=5 Pine Script strategy code (empty string if needs_info)' },
-                  longConditions: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: 'Boolean expressions for long entry e.g. "poc_rejection_long", "absorption_buy"',
-                  },
-                  shortConditions: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: 'Boolean expressions for short entry e.g. "poc_rejection_short", "absorption_sell"',
-                  },
-                  tpTarget: {
-                    type: Type.STRING,
-                    description: 'Structural TP target: "NONE", "HVN", "LVN", "HVN_OR_LVN", "POC", "VAH", "VAL", "VWAP", "CALL_WALL", or "PUT_WALL".',
-                  },
-                  stopLossPct: { type: Type.NUMBER, description: 'Stop loss percent (e.g. 0.6) or 0 if ticks used' },
-                  takeProfitPct: { type: Type.NUMBER, description: 'Take profit percent (e.g. 1.4) or 0 if ticks used' },
-                  stopLossTicks: { type: Type.NUMBER, description: 'Stop loss in ticks (e.g. 20) or 0 if % used' },
-                  takeProfitTicks: { type: Type.NUMBER, description: 'Take profit in ticks (e.g. 40) or 0 if % used' },
-                },
-                required: [
-                  'status',
-                  'assistantMessage',
-                  'missingQuestions',
-                  'quickSuggestions',
-                  'name',
-                  'summary',
-                  'pineCode',
-                  'longConditions',
-                  'shortConditions',
-                  'tpTarget',
-                  'stopLossPct',
-                  'takeProfitPct',
-                  'stopLossTicks',
-                  'takeProfitTicks',
-                ],
-              },
-            },
-          });
-          break;
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429') || msg.includes('high demand');
-          if (!isTransient || attempt === 2) break;
-          await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
-        }
-      }
+      const aiRes = await runMultiProviderAiJson({
+        requestedProvider: activeProvider,
+        systemInstruction,
+        userPrompt: `Target market: ${safeSymbol} (${safeTimeframe}).\n\nConversation:\n${transcript}\n\nRespond with a valid JSON object matching the required fields.`,
+        geminiSchema: {
+          type: Type.OBJECT,
+          properties: {
+            status: { type: Type.STRING },
+            assistantMessage: { type: Type.STRING },
+            missingQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            quickSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            name: { type: Type.STRING },
+            summary: { type: Type.STRING },
+            pineCode: { type: Type.STRING },
+            longConditions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            shortConditions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            tpTarget: { type: Type.STRING },
+            stopLossPct: { type: Type.NUMBER },
+            takeProfitPct: { type: Type.NUMBER },
+            stopLossTicks: { type: Type.NUMBER },
+            takeProfitTicks: { type: Type.NUMBER },
+          },
+          required: [
+            'status',
+            'assistantMessage',
+            'missingQuestions',
+            'quickSuggestions',
+            'name',
+            'summary',
+            'pineCode',
+            'longConditions',
+            'shortConditions',
+            'tpTarget',
+            'stopLossPct',
+            'takeProfitPct',
+            'stopLossTicks',
+            'takeProfitTicks',
+          ],
+        },
+      });
 
-      if (!response) {
-        console.error('[AI PineScript] Generation error:', lastErr);
-        return res.status(503).json({ error: 'AI strategy generator is temporarily unavailable. Please retry.' });
+      const parsed = JSON.parse(stripJsonFence(aiRes.text));
+      return res.json({ ...parsed, providerUsed: aiRes.provider });
+    } catch (err: any) {
+      if (err?.needsAiKey) {
+        return res.status(503).json({ needsAiKey: true, error: err.message });
       }
-
-      let rawText = (response.text || '').trim();
-      if (!rawText) {
-        return res.status(502).json({ error: 'AI returned an empty response. Please try again.' });
-      }
-      if (rawText.startsWith('```')) {
-        rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-      }
-      const parsed = JSON.parse(rawText);
-      return res.json(parsed);
-    } catch (err) {
       console.error('[AI PineScript] Parse/handler error:', err);
-      return res.status(502).json({ error: 'AI PineScript generation failed. Please refine your prompt and retry.' });
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : 'AI PineScript generation failed. Please refine your prompt and retry.',
+      });
     }
   });
 
-  // Server-Side Gemini AI Trade-by-Trade Execution Coach & Post-Session Review
+  // Server-Side Multi-Provider AI Trade-by-Trade Execution Coach & Post-Session Review
   app.post('/api/ai/analyze-trades', async (req, res) => {
     if (!enforceRateLimit(req, res, 'ai-analyze', 20, 60_000, 'Rate limit exceeded. Please wait briefly before requesting another review.')) {
       return;
     }
     try {
-      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider : 'auto';
+      const activeProvider = resolveAiProvider(requestedProvider);
+      if (!activeProvider) {
         return res.status(503).json({
+          needsAiKey: true,
           error:
-            'GEMINI_API_KEY is missing in the server environment. Add GEMINI_API_KEY in AI Studio Secrets or your local .env file to enable AI trade review.',
+            'No AI API key is configured. Open Settings -> AI Providers to configure Gemini, OpenAI (GPT), or Anthropic (Claude) in your .env file or AI Studio Secrets.',
         });
       }
 
@@ -3573,11 +3703,6 @@ OUTPUT RULES WHEN status = "ready":
       if (!runPayload || !Array.isArray(runPayload.trades) || runPayload.trades.length === 0) {
         return res.status(400).json({ error: 'Backtest run with at least 1 closed trade is required.' });
       }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
 
       const slicedTrades = runPayload.trades.slice(0, 60).map((t: any) => ({
         id: String(t.id),
@@ -3596,6 +3721,7 @@ OUTPUT RULES WHEN status = "ready":
         mfePoints: t.mfePoints ?? 0,
         regimeAtEntry: t.regimeAtEntry,
         netGexAtEntry: t.netGexAtEntry ?? null,
+        netDexAtEntry: t.netDexAtEntry ?? null,
         setupTag: t.setupTag || 'Untagged',
         note: t.note || '',
         entryContext: t.entryContext ?? null,
@@ -3604,14 +3730,14 @@ OUTPUT RULES WHEN status = "ready":
       const systemInstruction = `You are a blunt, elite proprietary futures & options-dealer orderflow trading coach reviewing a completed ${runPayload.symbol || 'NQ'} (${runPayload.timeframe || '15m'}) backtest session.
 
 Your job:
-1. Evaluate the entire session honestly: what worked, where edge leaked, risk-reward discipline, MAE vs MFE efficiency (did winning trades give back huge MFE, or did losers sit too long without stops?), and alignment with dealer GEX/VWAP/POC/orderflow context when provided.
+1. Evaluate the entire session honestly: what worked, where edge leaked, risk-reward discipline, MAE vs MFE efficiency, and alignment with dealer GEX/DEX/VWAP/POC/orderflow context when provided.
 2. Provide an individualized review for EVERY trade ID supplied in the input trades list:
    - verdict: strictly "GOOD", "MIXED", or "MISTAKE"
    - whatYouDidRight: concrete positive execution/context point grounded in the numbers
-   - whatWentWrong: concrete flaw, timing error, GEX headwind, excessive MAE, wide SL, or premature exit (if it was a textbook winner, note any minor improvement or "No major execution flaw")
+   - whatWentWrong: concrete flaw, timing error, GEX/DEX headwind, excessive MAE, wide SL, or premature exit
    - fix: specific 1-sentence actionable rule change for next time.
 
-Be specific—cite actual entry/exit prices, MAE/MFE points, PnL, exit reason, POC/VWAP/delta/GEX values whenever present. Never invent trades that weren't in the list.`;
+Return strictly a JSON object with keys: overallSummary (string), strengths (string[]), mistakesToFix (string[]), tradeReviews ({ tradeId, verdict, whatYouDidRight, whatWentWrong, fix }[]).`;
 
       const promptBody = JSON.stringify({
         runSummary: {
@@ -3631,75 +3757,36 @@ Be specific—cite actual entry/exit prices, MAE/MFE points, PnL, exit reason, P
         trades: slicedTrades,
       });
 
-      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          response = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Analyze this backtest session and return a review for every trade ID in JSON:\n${promptBody}`,
-            config: {
-              systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
+      const aiRes = await runMultiProviderAiJson({
+        requestedProvider: activeProvider,
+        systemInstruction,
+        userPrompt: `Analyze this backtest session and return a review for every trade ID in JSON:\n${promptBody}`,
+        geminiSchema: {
+          type: Type.OBJECT,
+          properties: {
+            overallSummary: { type: Type.STRING },
+            strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+            mistakesToFix: { type: Type.ARRAY, items: { type: Type.STRING } },
+            tradeReviews: {
+              type: Type.ARRAY,
+              items: {
                 type: Type.OBJECT,
                 properties: {
-                  overallSummary: {
-                    type: Type.STRING,
-                    description: 'Concise 2-4 sentence overall verdict on execution, risk management, and orderflow/GEX alignment.',
-                  },
-                  strengths: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: '2-4 specific strengths observed across the session.',
-                  },
-                  mistakesToFix: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: '2-4 highest-impact mistakes or edge leaks to fix.',
-                  },
-                  tradeReviews: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        tradeId: { type: Type.STRING },
-                        verdict: { type: Type.STRING, description: 'GOOD, MIXED, or MISTAKE' },
-                        whatYouDidRight: { type: Type.STRING },
-                        whatWentWrong: { type: Type.STRING },
-                        fix: { type: Type.STRING },
-                      },
-                      required: ['tradeId', 'verdict', 'whatYouDidRight', 'whatWentWrong', 'fix'],
-                    },
-                  },
+                  tradeId: { type: Type.STRING },
+                  verdict: { type: Type.STRING },
+                  whatYouDidRight: { type: Type.STRING },
+                  whatWentWrong: { type: Type.STRING },
+                  fix: { type: Type.STRING },
                 },
-                required: ['overallSummary', 'strengths', 'mistakesToFix', 'tradeReviews'],
+                required: ['tradeId', 'verdict', 'whatYouDidRight', 'whatWentWrong', 'fix'],
               },
             },
-          });
-          break;
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429') || msg.includes('high demand');
-          if (!isTransient || attempt === 2) break;
-          await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
-        }
-      }
+          },
+          required: ['overallSummary', 'strengths', 'mistakesToFix', 'tradeReviews'],
+        },
+      });
 
-      if (!response) {
-        console.error('[AI Trade Analysis] Error:', lastErr);
-        return res.status(503).json({ error: 'AI trade review service is temporarily unavailable. Please retry.' });
-      }
-
-      let rawText = (response.text || '').trim();
-      if (!rawText) {
-        return res.status(502).json({ error: 'AI returned an empty review. Please try again.' });
-      }
-      if (rawText.startsWith('```')) {
-        rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-      }
-      const parsed = JSON.parse(rawText);
+      const parsed = JSON.parse(stripJsonFence(aiRes.text));
       const normalizedReviews = Array.isArray(parsed.tradeReviews)
         ? parsed.tradeReviews.map((item: any) => ({
             tradeId: String(item.tradeId || ''),
@@ -3715,14 +3802,20 @@ Be specific—cite actual entry/exit prices, MAE/MFE points, PnL, exit reason, P
 
       return res.json({
         generatedAt: Date.now(),
+        providerUsed: aiRes.provider,
         overallSummary: String(parsed.overallSummary || ''),
         strengths: Array.isArray(parsed.strengths) ? parsed.strengths.map(String) : [],
         mistakesToFix: Array.isArray(parsed.mistakesToFix) ? parsed.mistakesToFix.map(String) : [],
         tradeReviews: normalizedReviews,
       });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.needsAiKey) {
+        return res.status(503).json({ needsAiKey: true, error: err.message });
+      }
       console.error('[AI Trade Analysis] Handler error:', err);
-      return res.status(502).json({ error: 'AI trade analysis failed. Please try again shortly.' });
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : 'AI trade analysis failed. Please try again shortly.',
+      });
     }
   });
 
@@ -3833,6 +3926,178 @@ Be specific—cite actual entry/exit prices, MAE/MFE points, PnL, exit reason, P
       children: [...dirs, ...files],
     };
   };
+
+  const exportAllGreeksAndDomSnapshots = () => {
+    ensureDataDirs();
+    const today = tsToIsoDate(Date.now());
+    let greeksFiles = 0;
+    let domFiles = 0;
+    const markets: string[] = [];
+
+    for (const m of MARKET_CATALOG) {
+      const snap = snapshotByMarket.get(m.id);
+      const archivedDays = loadArchivedGexDays(m.id);
+      const hlFeed = m.hlCoin ? feedManager.getExisting(m.hlCoin) : undefined;
+      let marketTouched = false;
+
+      if (snap || archivedDays.length > 0) {
+        const gDir = getGreeksExportDir(m.id);
+        fs.mkdirSync(gDir, { recursive: true });
+
+        if (snap) {
+          const rows = Array.isArray(snap.gex_levels_top) ? snap.gex_levels_top : [];
+          const header =
+            'strike,nq_strike,call_oi,put_oi,iv,delta,gamma,vanna,charm,speed,vega,theta,gex,dex,gex_confidence_pct,dex_confidence_pct,overall_confidence_pct\n';
+          const csvBody = rows
+            .map((r: any) =>
+              [
+                r.strike ?? '',
+                r.nq_strike ?? '',
+                r.call_oi ?? '',
+                r.put_oi ?? '',
+                r.iv ?? r.avg_iv ?? '',
+                r.delta ?? '',
+                r.gamma ?? '',
+                r.vanna ?? '',
+                r.charm ?? '',
+                r.speed ?? '',
+                r.vega ?? '',
+                r.theta ?? '',
+                r.gex ?? r.net_gex ?? '',
+                r.dex ?? r.net_dex ?? '',
+                r.gex_confidence_pct ?? r.confidence_pct ?? '',
+                r.dex_confidence_pct ?? r.confidence_pct ?? '',
+                r.overall_confidence_pct ?? r.confidence_pct ?? '',
+              ].join(','),
+            )
+            .join('\n');
+
+          replaceDatedFile(gDir, `${m.id}_greeks_full`, today, today, '.csv', Buffer.from(header + csvBody, 'utf-8'));
+          greeksFiles += 1;
+
+          const de: any = snap.dealer_exposure || {};
+          const fullJson = {
+            symbol: m.id,
+            exported_at_iso: new Date().toISOString(),
+            summary: {
+              net_gex: de.net_gex ?? null,
+              net_dex: de.net_dex ?? null,
+              vanna_net: de.vanna_net ?? de.net_vanna ?? null,
+              charm_net: de.charm_net ?? de.net_charm ?? null,
+              speed_net: de.speed_net ?? de.net_speed ?? null,
+              zero_dte_gex: de.zero_dte_gex ?? null,
+              weekly_gex: de.weekly_gex ?? null,
+              monthly_gex: de.monthly_gex ?? null,
+              call_wall_nq: de.call_wall_nq ?? null,
+              put_wall_nq: de.put_wall_nq ?? null,
+              gamma_flip_nq: de.gamma_flip_nq ?? null,
+            },
+            strikes: rows,
+            key_levels: snap.gex_key_levels || [],
+          };
+          replaceDatedFile(
+            gDir,
+            `${m.id}_greeks_full`,
+            today,
+            today,
+            '.json.gz',
+            zlib.gzipSync(JSON.stringify(fullJson)),
+          );
+          greeksFiles += 1;
+          marketTouched = true;
+        }
+
+        if (archivedDays.length > 0) {
+          const sorted = [...archivedDays].sort((a: any, b: any) => String(a.date).localeCompare(String(b.date)));
+          const dStart = String(sorted[0].date || today);
+          const dEnd = String(sorted[sorted.length - 1].date || today);
+          const histHeader =
+            'date,spot,net_gex,net_dex,net_vanna,net_charm,net_vega,net_theta,atm_delta,atm_gamma,iv_pct,call_wall,put_wall,gamma_flip,source\n';
+          const histBody = sorted
+            .map((d: any) =>
+              [
+                d.date ?? '',
+                d.spot ?? d.underlying_spot ?? '',
+                d.net_gex ?? '',
+                d.net_dex ?? '',
+                d.net_vanna ?? d.vanna ?? '',
+                d.net_charm ?? d.charm ?? '',
+                d.net_vega ?? d.vega ?? '',
+                d.net_theta ?? d.theta ?? '',
+                d.atm_delta ?? '',
+                d.atm_gamma ?? '',
+                d.iv_pct ?? '',
+                d.call_wall_nq ?? d.call_wall ?? '',
+                d.put_wall_nq ?? d.put_wall ?? '',
+                d.gamma_flip_nq ?? d.gamma_flip ?? '',
+                String(d.source || d.source_label || '').replace(/,/g, ';'),
+              ].join(','),
+            )
+            .join('\n');
+          replaceDatedFile(
+            gDir,
+            `${m.id}_historical_greeks`,
+            dStart,
+            dEnd,
+            '.csv',
+            Buffer.from(histHeader + histBody, 'utf-8'),
+          );
+          greeksFiles += 1;
+          marketTouched = true;
+        }
+      }
+
+      const bids = (snap?.orderflow?.dom_top_bids || hlFeed?.domTopBids || []).slice(0, 200);
+      const asks = (snap?.orderflow?.dom_top_asks || hlFeed?.domTopAsks || []).slice(0, 200);
+      const depthFrames = hlFeed ? hlFeed.getDepthHistory() : [];
+      if (bids.length > 0 || asks.length > 0 || depthFrames.length > 0) {
+        const dDir = getDomExportDir(m.id);
+        fs.mkdirSync(dDir, { recursive: true });
+        const domHeader = 'side,level,price,size\n';
+        const domRows = [
+          ...bids.map((b, idx) => `BID,${idx + 1},${b.price},${b.size}`),
+          ...asks.map((a, idx) => `ASK,${idx + 1},${a.price},${a.size}`),
+        ].join('\n');
+        replaceDatedFile(dDir, `${m.id}_dom_depth`, today, today, '.csv', Buffer.from(domHeader + domRows, 'utf-8'));
+        domFiles += 1;
+
+        const domJson = {
+          symbol: m.id,
+          exported_at_iso: new Date().toISOString(),
+          best_bid: snap?.orderflow?.best_bid ?? bids[0]?.price ?? null,
+          best_ask: snap?.orderflow?.best_ask ?? asks[0]?.price ?? null,
+          bids,
+          asks,
+          history_frames_count: depthFrames.length,
+          history_frames: depthFrames.slice(-120),
+        };
+        replaceDatedFile(
+          dDir,
+          `${m.id}_dom_depth`,
+          today,
+          today,
+          '.json.gz',
+          zlib.gzipSync(JSON.stringify(domJson)),
+        );
+        domFiles += 1;
+        marketTouched = true;
+      }
+
+      if (marketTouched) markets.push(m.id);
+    }
+
+    return { ok: true, greeksFiles, domFiles, markets };
+  };
+
+  app.post('/api/data-files/export-now', (_req, res) => {
+    try {
+      const result = exportAllGreeksAndDomSnapshots();
+      return res.json(result);
+    } catch (err) {
+      console.error('[DataFiles] export-now error:', err);
+      return res.status(500).json({ error: 'Unable to export Greeks, DEX, and DOM snapshots.' });
+    }
+  });
 
   app.get('/api/data-files', (_req, res) => {
     try {
@@ -3978,6 +4243,14 @@ Be specific—cite actual entry/exit prices, MAE/MFE points, PnL, exit reason, P
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`NQ Quant Engine Web Console listening on http://0.0.0.0:${PORT}`);
     startBackgroundFreeGexWarmup(fetchDeribitHistoricalOptionGex);
+    // Silent initial snapshot export so Greeks_All/ and DOM/ folders stay populated
+    setTimeout(() => {
+      try {
+        exportAllGreeksAndDomSnapshots();
+      } catch {
+        // non-blocking
+      }
+    }, 15_000);
   });
 }
 

@@ -481,6 +481,15 @@ export interface BacktestAvailabilityResponse {
   cboe_vol_earliest_date: string | null;
   cached_backtest_days: string[];
   timeframes: BacktestTimeframeWindow[];
+  greeks_days?: string[];
+  volume_days?: string[];
+  orderflow_days?: string[];
+  matched_days?: string[];
+  greeks_earliest_date?: string | null;
+  volume_earliest_date?: string | null;
+  orderflow_earliest_date?: string | null;
+  matched_count?: number;
+  free_data_note?: string;
 }
 
 export interface BacktestSessionResponse {

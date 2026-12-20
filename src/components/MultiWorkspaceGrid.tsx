@@ -39,6 +39,7 @@ export interface WorkspacePaneConfig {
   colorway: CandleColorway;
   colSpan: 1 | 2 | 3;
   syncGroup?: WorkspaceSyncGroup;
+  showFootprint?: boolean;
 }
 
 interface WorkspaceStatePersisted {
@@ -154,6 +155,7 @@ function loadPersistedWorkspace(defaultSymbol?: string): WorkspaceStatePersisted
           colorway: COLORWAY_OPTIONS.some((c) => c.id === p.colorway) ? p.colorway : 'red_green',
           colSpan: p.colSpan === 2 || p.colSpan === 3 ? p.colSpan : 1,
           syncGroup: p.syncGroup === 'A' || p.syncGroup === 'B' ? p.syncGroup : 'none',
+          showFootprint: typeof p.showFootprint === 'boolean' ? p.showFootprint : true,
         }));
         return {
           version: 1,
@@ -215,7 +217,11 @@ export function MultiWorkspaceGrid({
   });
   const [savedTemplates, setSavedTemplates] = useState<SavedWorkspaceTemplate[]>(() => loadSavedTemplates());
   const [templateName, setTemplateName] = useState<string>('');
-  const [showFootprint, setShowFootprint] = useState<boolean>(() => {
+  const [paneCandleLimitById, setPaneCandleLimitById] = useState<Record<string, number>>({});
+  const [tapeFilterByPane, setTapeFilterByPane] = useState<
+    Record<string, { side: 'ALL' | 'BUY' | 'SELL'; minSize: number }>
+  >({});
+  const [defaultShowFootprint] = useState<boolean>(() => {
     try {
       const v = localStorage.getItem('deepgex_show_footprint_v1');
       return v === null ? true : v === 'true';
@@ -223,13 +229,10 @@ export function MultiWorkspaceGrid({
       return true;
     }
   });
-  useEffect(() => {
-    try {
-      localStorage.setItem('deepgex_show_footprint_v1', String(showFootprint));
-    } catch {
-      // ignore storage errors
-    }
-  }, [showFootprint]);
+  const [selectedCrossPrice, setSelectedCrossPrice] = useState<Record<'A' | 'B', number | null>>({
+    A: null,
+    B: null,
+  });
 
   const [snapshotsBySymbol, setSnapshotsBySymbol] = useState<Record<string, PublicSnapshot>>({});
   const [seriesByKey, setSeriesByKey] = useState<Record<string, PaneSeriesState>>({});
@@ -707,6 +710,24 @@ export function MultiWorkspaceGrid({
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
               {panes.length}/{MAX_PANES} screens
             </span>
+            {(() => {
+              const countA = panes.filter((p) => p.syncGroup === 'A').length;
+              const countB = panes.filter((p) => p.syncGroup === 'B').length;
+              return (
+                <>
+                  {countA > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-mono">
+                      Sync A: {countA}
+                    </span>
+                  )}
+                  {countB > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-[10px] font-mono">
+                      Sync B: {countB}
+                    </span>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           <button
@@ -980,20 +1001,23 @@ export function MultiWorkspaceGrid({
                     GEX {fmtCompactMillions(netGex)}
                   </span>
 
-                  {pane.module === 'superchart' && (
-                    <button
-                      type="button"
-                      onClick={() => setShowFootprint((v) => !v)}
-                      title="Toggle Footprint clusters inside candles (off shows OHLC candlesticks only)"
-                      className={`px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
-                        showFootprint
-                          ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                          : 'border-[var(--dc-border)] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {showFootprint ? 'FP: On' : 'OHLC'}
-                    </button>
-                  )}
+                  {pane.module === 'superchart' && (() => {
+                    const paneFp = pane.showFootprint ?? defaultShowFootprint;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => handleUpdatePane(pane.id, { showFootprint: !paneFp })}
+                        title="Toggle Footprint clusters inside candles for this screen"
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                          paneFp
+                            ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                            : 'border-[var(--dc-border)] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {paneFp ? 'FP: On' : 'OHLC'}
+                      </button>
+                    );
+                  })()}
 
                   {!isMax && maxAllowedCols > 1 && (
                     <div className="hidden md:flex items-center border border-[var(--dc-border)] rounded overflow-hidden text-[10px]">
@@ -1070,7 +1094,7 @@ export function MultiWorkspaceGrid({
                     candles={series?.candles || EMPTY_ARR}
                     timeframe={pane.timeframe}
                     bucketStep={pane.bucketStep}
-                    candleLimit={16}
+                    candleLimit={paneCandleLimitById[pane.id] ?? 16}
                     endTs={paneEndTs}
                     lastUpdatedMs={series?.lastUpdatedMs || 0}
                     autoRefresh={autoRefresh}
@@ -1095,8 +1119,8 @@ export function MultiWorkspaceGrid({
                     onTimezoneChange={onTimezoneChange}
                     defaultColorway={pane.colorway}
                     canvasHeightOverride={canvasHeightPx}
-                    showFootprint={showFootprint}
-                    onShowFootprintChange={setShowFootprint}
+                    showFootprint={pane.showFootprint ?? defaultShowFootprint}
+                    onShowFootprintChange={(next) => handleUpdatePane(pane.id, { showFootprint: next })}
                     syncHoverTs={
                       pane.syncGroup === 'A' || pane.syncGroup === 'B'
                         ? syncHoverByGroup[pane.syncGroup]
@@ -1104,7 +1128,7 @@ export function MultiWorkspaceGrid({
                     }
                     syncHoverPrice={
                       pane.syncGroup === 'A' || pane.syncGroup === 'B'
-                        ? syncHoverPriceByGroup[pane.syncGroup]
+                        ? syncHoverPriceByGroup[pane.syncGroup] ?? selectedCrossPrice[pane.syncGroup]
                         : null
                     }
                     onHoverCandleTsChange={
@@ -1132,7 +1156,9 @@ export function MultiWorkspaceGrid({
                     onCloudPrefsChange={onCloudPrefsChange}
                     onTimeframeChange={(tf) => handleUpdatePane(pane.id, { timeframe: tf })}
                     onBucketStepChange={(step) => handleUpdatePane(pane.id, { bucketStep: step })}
-                    onCandleLimitChange={() => {}}
+                    onCandleLimitChange={(limit) =>
+                      setPaneCandleLimitById((prev) => ({ ...prev, [pane.id]: limit }))
+                    }
                     onEndTsChange={(nextEndTs) => {
                       setPaneEndTsById((prev) => ({ ...prev, [pane.id]: nextEndTs }));
                       const nextKey = seriesKeyForPane(pane, nextEndTs);
@@ -1170,100 +1196,221 @@ export function MultiWorkspaceGrid({
                       gammaFlipNq={gammaFlip}
                       absorptions={snap?.orderflow?.absorptions || []}
                       domAnomalies={snap?.orderflow?.dom_anomalies || []}
+                      defaultDepthCount={100}
                     />
                   </div>
                 )}
 
-                {pane.module === 'gex_dex' && (
-                  <div className="p-2 space-y-2" style={{ maxHeight: canvasHeightPx + 90, overflowY: 'auto' }}>
-                    <div className="grid grid-cols-4 gap-2 text-[11px] font-mono tabular-nums px-1">
-                      <div className="dc-subpanel px-2 py-1.5 rounded">
-                        <div className="text-[10px] text-slate-500">Call Wall</div>
-                        <div className="text-emerald-400 font-semibold">{fmtDynamicPrice(callWall)}</div>
+                {pane.module === 'gex_dex' && (() => {
+                  const grp = pane.syncGroup === 'A' || pane.syncGroup === 'B' ? pane.syncGroup : null;
+                  const activePx = grp ? (syncHoverPriceByGroup[grp] ?? selectedCrossPrice[grp]) : null;
+                  const highlightStrike = (px: number | null | undefined) => {
+                    if (!grp || !px || !Number.isFinite(px)) return;
+                    setSelectedCrossPrice((prev) => ({ ...prev, [grp]: px }));
+                    setSyncHoverPriceByGroup((prev) => ({ ...prev, [grp]: px }));
+                  };
+                  return (
+                    <div className="p-2 space-y-2" style={{ maxHeight: canvasHeightPx + 90, overflowY: 'auto' }}>
+                      <div className="grid grid-cols-4 gap-2 text-[11px] font-mono tabular-nums px-1">
+                        <button
+                          type="button"
+                          onClick={() => highlightStrike(callWall)}
+                          title={grp ? `Highlight Call Wall on Sync ${grp} panes` : 'Assign Sync A/B to cross-highlight levels'}
+                          className={`dc-subpanel px-2 py-1.5 rounded text-left transition-colors ${
+                            activePx !== null && callWall !== null && Math.abs(activePx - callWall) < 0.01
+                              ? 'ring-1 ring-emerald-400 bg-emerald-500/10'
+                              : 'hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="text-[10px] text-slate-500">Call Wall</div>
+                          <div className="text-emerald-400 font-semibold">{fmtDynamicPrice(callWall)}</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => highlightStrike(gammaFlip)}
+                          title={grp ? `Highlight Gamma Flip on Sync ${grp} panes` : 'Assign Sync A/B to cross-highlight levels'}
+                          className={`dc-subpanel px-2 py-1.5 rounded text-left transition-colors ${
+                            activePx !== null && gammaFlip !== null && Math.abs(activePx - gammaFlip) < 0.01
+                              ? 'ring-1 ring-amber-400 bg-amber-500/10'
+                              : 'hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="text-[10px] text-slate-500">Gamma Flip</div>
+                          <div className="text-amber-400 font-semibold">{fmtDynamicPrice(gammaFlip)}</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => highlightStrike(putWall)}
+                          title={grp ? `Highlight Put Wall on Sync ${grp} panes` : 'Assign Sync A/B to cross-highlight levels'}
+                          className={`dc-subpanel px-2 py-1.5 rounded text-left transition-colors ${
+                            activePx !== null && putWall !== null && Math.abs(activePx - putWall) < 0.01
+                              ? 'ring-1 ring-rose-400 bg-rose-500/10'
+                              : 'hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="text-[10px] text-slate-500">Put Wall</div>
+                          <div className="text-rose-400 font-semibold">{fmtDynamicPrice(putWall)}</div>
+                        </button>
+                        <div className="dc-subpanel px-2 py-1.5 rounded">
+                          <div className="text-[10px] text-slate-500">Net DEX</div>
+                          <div className="text-sky-400 font-semibold">{fmtCompactMillions(netDex)}</div>
+                        </div>
                       </div>
-                      <div className="dc-subpanel px-2 py-1.5 rounded">
-                        <div className="text-[10px] text-slate-500">Gamma Flip</div>
-                        <div className="text-amber-400 font-semibold">{fmtDynamicPrice(gammaFlip)}</div>
+                      <GexProfileChart
+                        rows={snap?.gex_levels_top || []}
+                        nqSpot={spot}
+                        callWallNq={callWall}
+                        putWallNq={putWall}
+                        gammaFlipNq={gammaFlip}
+                        chain={snap?.chain_sample || []}
+                        underlyingSpot={snap?.dealer_exposure?.spot_used || spot}
+                        symbolLabel={pane.symbol}
+                      />
+                    </div>
+                  );
+                })()}
+
+                {pane.module === 'tape' && (() => {
+                  const tfCfg = tapeFilterByPane[pane.id] || { side: 'ALL' as const, minSize: 0 };
+                  const rawTrades = snap?.orderflow?.recent_trades || [];
+                  const filteredTrades = rawTrades
+                    .filter((t) => {
+                      if (tfCfg.side === 'BUY' && t.aggressor !== 'ASK_BUY') return false;
+                      if (tfCfg.side === 'SELL' && t.aggressor !== 'BID_SELL') return false;
+                      if (tfCfg.minSize > 0 && t.size < tfCfg.minSize) return false;
+                      return true;
+                    })
+                    .slice(0, 80);
+                  const grp = pane.syncGroup === 'A' || pane.syncGroup === 'B' ? pane.syncGroup : null;
+                  const cvd = snap?.orderflow?.cvd ?? 0;
+
+                  return (
+                    <div className="flex flex-col" style={{ maxHeight: canvasHeightPx + 90 }}>
+                      <div className="px-2.5 py-1.5 border-b border-[var(--dc-border)] bg-slate-100/50 dark:bg-[#0d121a] flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                        <div className="flex items-center gap-1">
+                          {(['ALL', 'BUY', 'SELL'] as const).map((side) => (
+                            <button
+                              key={side}
+                              type="button"
+                              onClick={() =>
+                                setTapeFilterByPane((prev) => ({
+                                  ...prev,
+                                  [pane.id]: { ...tfCfg, side },
+                                }))
+                              }
+                              className={`px-1.5 py-0.5 rounded border transition-colors ${
+                                tfCfg.side === side
+                                  ? side === 'BUY'
+                                    ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-300'
+                                    : side === 'SELL'
+                                      ? 'border-rose-500/60 bg-rose-500/20 text-rose-300'
+                                      : 'border-sky-500/60 bg-sky-500/20 text-sky-300'
+                                  : 'border-[var(--dc-border)] text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {side}
+                            </button>
+                          ))}
+                          <span className="mx-1 text-slate-600">|</span>
+                          {[0, 5, 25, 100].map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() =>
+                                setTapeFilterByPane((prev) => ({
+                                  ...prev,
+                                  [pane.id]: { ...tfCfg, minSize: sz },
+                                }))
+                              }
+                              className={`px-1.5 py-0.5 rounded border transition-colors ${
+                                tfCfg.minSize === sz
+                                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                                  : 'border-[var(--dc-border)] text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {sz === 0 ? 'All Sz' : `≥${sz}`}
+                            </button>
+                          ))}
+                        </div>
+                        <span className={cvd >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                          CVD {cvd >= 0 ? '+' : ''}
+                          {cvd.toFixed(1)}
+                        </span>
                       </div>
-                      <div className="dc-subpanel px-2 py-1.5 rounded">
-                        <div className="text-[10px] text-slate-500">Put Wall</div>
-                        <div className="text-rose-400 font-semibold">{fmtDynamicPrice(putWall)}</div>
-                      </div>
-                      <div className="dc-subpanel px-2 py-1.5 rounded">
-                        <div className="text-[10px] text-slate-500">Net DEX</div>
-                        <div className="text-sky-400 font-semibold">{fmtCompactMillions(netDex)}</div>
+
+                      <div className="overflow-x-auto overflow-y-auto flex-1">
+                        <table className="w-full text-xs text-left border-collapse">
+                          <thead className="bg-slate-100/80 dark:bg-[#151b26] text-slate-500 dark:text-slate-400 border-b border-[var(--dc-border)] sticky top-0">
+                            <tr>
+                              <th className="py-1.5 px-3 font-medium">Time ({getTimezoneSuffix(timezone)})</th>
+                              <th className="py-1.5 px-3 font-medium">Side</th>
+                              <th className="py-1.5 px-3 font-medium text-right">Price</th>
+                              <th className="py-1.5 px-3 font-medium text-right">Size</th>
+                              <th className="py-1.5 px-3 font-medium text-right">Delta</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70 font-mono tabular-nums">
+                            {filteredTrades.length === 0 ? (
+                              <tr>
+                                <td colSpan={5} className="py-8 text-center font-sans text-slate-400">
+                                  {rawTrades.length === 0
+                                    ? `Syncing ${pane.symbol} Time & Sales...`
+                                    : 'No prints match the active filter.'}
+                                </td>
+                              </tr>
+                            ) : (
+                              filteredTrades.map((t, tIdx) => (
+                                <tr
+                                  key={`${t.time}-${tIdx}`}
+                                  onClick={() => {
+                                    if (!grp) return;
+                                    setSelectedCrossPrice((prev) => ({ ...prev, [grp]: t.price }));
+                                    setSyncHoverPriceByGroup((prev) => ({ ...prev, [grp]: t.price }));
+                                  }}
+                                  title={grp ? `Click to highlight ${fmtDynamicPrice(t.price)} on Sync ${grp} panes` : undefined}
+                                  className={`hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
+                                    grp ? 'cursor-pointer' : ''
+                                  } ${
+                                    grp && selectedCrossPrice[grp] === t.price ? 'bg-sky-500/10' : ''
+                                  }`}
+                                >
+                                  <td className="py-1 px-3 text-slate-500 dark:text-slate-400">
+                                    {t.time ? formatClock(t.time, timezone) : '—'}
+                                  </td>
+                                  <td
+                                    className={`py-1 px-3 font-medium ${
+                                      t.aggressor === 'ASK_BUY'
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-rose-600 dark:text-rose-400'
+                                    }`}
+                                  >
+                                    {t.aggressor === 'ASK_BUY' ? 'BUY' : 'SELL'}
+                                  </td>
+                                  <td className="py-1 px-3 text-right text-slate-900 dark:text-slate-100">
+                                    {fmtDynamicPrice(t.price)}
+                                  </td>
+                                  <td className="py-1 px-3 text-right text-slate-700 dark:text-slate-300">
+                                    {t.size.toFixed(2)}
+                                  </td>
+                                  <td
+                                    className={`py-1 px-3 text-right ${
+                                      t.tick_delta >= 0
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-rose-600 dark:text-rose-400'
+                                    }`}
+                                  >
+                                    {t.tick_delta >= 0 ? '+' : ''}
+                                    {t.tick_delta.toFixed(2)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
                       </div>
                     </div>
-                    <GexProfileChart
-                      rows={snap?.gex_levels_top || []}
-                      nqSpot={spot}
-                      callWallNq={callWall}
-                      putWallNq={putWall}
-                      gammaFlipNq={gammaFlip}
-                      chain={snap?.chain_sample || []}
-                      underlyingSpot={snap?.dealer_exposure?.spot_used || spot}
-                      symbolLabel={pane.symbol}
-                    />
-                  </div>
-                )}
-
-                {pane.module === 'tape' && (
-                  <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: canvasHeightPx + 90 }}>
-                    <table className="w-full text-xs text-left border-collapse">
-                      <thead className="bg-slate-100/80 dark:bg-[#151b26] text-slate-500 dark:text-slate-400 border-b border-[var(--dc-border)] sticky top-0">
-                        <tr>
-                          <th className="py-1.5 px-3 font-medium">Time ({getTimezoneSuffix(timezone)})</th>
-                          <th className="py-1.5 px-3 font-medium">Side</th>
-                          <th className="py-1.5 px-3 font-medium text-right">Price</th>
-                          <th className="py-1.5 px-3 font-medium text-right">Size</th>
-                          <th className="py-1.5 px-3 font-medium text-right">Delta</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70 font-mono tabular-nums">
-                        {(snap?.orderflow?.recent_trades || []).length === 0 ? (
-                          <tr>
-                            <td colSpan={5} className="py-8 text-center font-sans text-slate-400">
-                              Syncing {pane.symbol} Time &amp; Sales...
-                            </td>
-                          </tr>
-                        ) : (
-                          (snap?.orderflow?.recent_trades || []).slice(0, 60).map((t, tIdx) => (
-                            <tr key={`${t.time}-${tIdx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                              <td className="py-1 px-3 text-slate-500 dark:text-slate-400">
-                                {t.time ? formatClock(t.time, timezone) : '—'}
-                              </td>
-                              <td
-                                className={`py-1 px-3 font-medium ${
-                                  t.aggressor === 'ASK_BUY'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-rose-600 dark:text-rose-400'
-                                }`}
-                              >
-                                {t.aggressor === 'ASK_BUY' ? 'BUY' : 'SELL'}
-                              </td>
-                              <td className="py-1 px-3 text-right text-slate-900 dark:text-slate-100">
-                                {fmtDynamicPrice(t.price)}
-                              </td>
-                              <td className="py-1 px-3 text-right text-slate-700 dark:text-slate-300">
-                                {t.size.toFixed(2)}
-                              </td>
-                              <td
-                                className={`py-1 px-3 text-right ${
-                                  t.tick_delta >= 0
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-rose-600 dark:text-rose-400'
-                                }`}
-                              >
-                                {t.tick_delta >= 0 ? '+' : ''}
-                                {t.tick_delta.toFixed(2)}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             </section>
           );

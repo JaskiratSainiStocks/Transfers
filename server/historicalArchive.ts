@@ -648,6 +648,88 @@ export interface DailySpotBar {
 
 const spotDailyMem = new Map<string, { updatedAt: number; bars: DailySpotBar[] }>();
 
+const STOOQ_SYMBOL_MAP: Record<string, string> = {
+  'NQ=F': 'qqq.us',
+  'ES=F': 'spy.us',
+  'GC=F': 'gld.us',
+  '^NDX': '^ndx',
+  '^GSPC': '^spx',
+  QQQ: 'qqq.us',
+  SPY: 'spy.us',
+  GLD: 'gld.us',
+  SLV: 'slv.us',
+  'SI=F': 'slv.us',
+};
+
+async function fetchStooqDailyFallback(yahooSym: string): Promise<DailySpotBar[]> {
+  const key = yahooSym.toUpperCase().trim();
+  const stooqSym = STOOQ_SYMBOL_MAP[key];
+  if (!stooqSym) return [];
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const url = `https://stooq.com/q/d/l/?s=${encodeURIComponent(stooqSym)}&i=d`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const csv = await res.text();
+    if (!csv || csv.includes('No data') || csv.includes('Exceeded')) return [];
+
+    const lines = csv.split(/\r?\n/);
+    const byDate = new Map<string, DailySpotBar>();
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const cols = line.split(',');
+      if (cols.length < 5) continue;
+      const date = cols[0].trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const h = Number(cols[2]);
+      const l = Number(cols[3]);
+      const c = Number(cols[4]);
+      const v = cols.length >= 6 ? Number(cols[5]) : 0;
+      if (!Number.isFinite(c) || c <= 0) continue;
+      byDate.set(date, {
+        date,
+        t: Date.parse(`${date}T21:00:00Z`),
+        c: Number(c.toFixed(4)),
+        h: Number.isFinite(h) && h > 0 ? Number(h.toFixed(4)) : Number(c.toFixed(4)),
+        l: Number.isFinite(l) && l > 0 ? Number(l.toFixed(4)) : Number(c.toFixed(4)),
+        v: Number.isFinite(v) && v > 0 ? v : 0,
+      });
+    }
+    const bars = [...byDate.values()].sort((a, b) => a.t - b.t);
+    if (bars.length > 0) {
+      const safe = yahooSym.replace(/[^A-Za-z0-9._=-]/g, '_');
+      const payload = { v: 2, updatedAt: Date.now(), bars };
+      spotDailyMem.set(safe, payload);
+      try {
+        const spotTicker = resolveTickerFromYahooSym(yahooSym);
+        const d1 = bars[0].date;
+        const d2 = bars[bars.length - 1].date;
+        replaceDatedFile(
+          SPOT_DAILY_DIR,
+          `${spotTicker}_spot_daily`,
+          d1,
+          d2,
+          '.json.gz',
+          zlib.gzipSync(JSON.stringify(payload)),
+        );
+      } catch {
+        // ignore disk errors
+      }
+    }
+    return bars;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function getYahooMaxDailySeries(yahooSym: string): Promise<DailySpotBar[]> {
   ensureDirs();
   const safe = yahooSym.replace(/[^A-Za-z0-9._=-]/g, '_');
@@ -679,7 +761,11 @@ export async function getYahooMaxDailySeries(yahooSym: string): Promise<DailySpo
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSym)}?period1=${p1}&period2=${p2}&interval=1d`;
     const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: controller.signal });
     clearTimeout(timer);
-    if (!res.ok) return mem?.bars || [];
+    if (!res.ok) {
+      const stooqFallback = await fetchStooqDailyFallback(yahooSym);
+      if (stooqFallback.length > 0) return stooqFallback;
+      return mem?.bars || [];
+    }
     const data = await res.json();
     const r0 = data?.chart?.result?.[0];
     const tsArr: number[] = Array.isArray(r0?.timestamp) ? r0.timestamp : [];
@@ -705,6 +791,10 @@ export async function getYahooMaxDailySeries(yahooSym: string): Promise<DailySpo
       });
     }
     const bars = [...byDate.values()].sort((a, b) => a.t - b.t);
+    if (bars.length === 0) {
+      const stooqFallback = await fetchStooqDailyFallback(yahooSym);
+      if (stooqFallback.length > 0) return stooqFallback;
+    }
     const payload = { v: 2, updatedAt: Date.now(), bars };
     spotDailyMem.set(safe, payload);
     try {
@@ -2169,6 +2259,52 @@ export async function getBacktestAvailability(
   ];
 
   const vixDates = Object.keys(cboeVol.vixByDate).sort();
+  const volumeDaysSet = new Set<string>();
+  const orderflowDaysSet = new Set<string>();
+  if (crypto) {
+    // Binance Vision daily/monthly klines + aggTrades continuous 24/7 since Aug 2017
+    for (const d of availableDays) {
+      if (d >= '2017-08-17') {
+        volumeDaysSet.add(d);
+        orderflowDaysSet.add(d);
+      }
+    }
+  } else {
+    for (const b of spotBars) {
+      if (b.date && b.c > 0) {
+        volumeDaysSet.add(b.date);
+      }
+    }
+    if (isGold) {
+      // Binance PAXGUSDT 1m + aggTrades provides free gold orderflow back to Sep 2020
+      let cur = Date.parse('2020-09-01T00:00:00Z');
+      const end = Date.parse(`${todayIso}T00:00:00Z`);
+      while (cur <= end) {
+        orderflowDaysSet.add(new Date(cur).toISOString().slice(0, 10));
+        cur += 86_400_000;
+      }
+    } else {
+      // Equity futures: recent rolling 60d free OHLCV/orderflow window + cached live ticks
+      const recentStart = agoIso(60);
+      for (const b of spotBars) {
+        if (b.date >= recentStart) orderflowDaysSet.add(b.date);
+      }
+    }
+  }
+  for (const cd of cachedBacktestDays) {
+    volumeDaysSet.add(cd);
+  }
+  const greeksDays = [...vaultDaysSet].sort();
+  const volumeDays = [...volumeDaysSet].sort();
+  const orderflowDays = [...orderflowDaysSet].sort();
+  const matchedDays = greeksDays.filter((d) => volumeDaysSet.has(d));
+
+  const freeDataNote = crypto
+    ? 'BTC has 100% free zero-key Binance Vision 1m + aggTrades volume/orderflow (2017+) matched directly to Deribit options (2018+).'
+    : isGold
+      ? 'GC matches GLD daily options with Yahoo Finance daily volume (2000+) and free Binance PAXGUSDT 1m + aggTrades orderflow (2020+).'
+      : `${spec.id} matches historical daily GEX/options (2008–2025+) with Yahoo/Stooq daily OHLCV+volume (2000+). Free zero-key intraday 5m/1m ends at ~60d/7d on Yahoo; add optional free Alpaca Basic key for 5m options back to Feb 2024.`;
+
   return {
     symbol: spec.id,
     yahoo_symbol: spec.yahooFallbackSymbol,
@@ -2177,11 +2313,20 @@ export async function getBacktestAvailability(
     available_days: availableDays,
     earliest_date: earliestDate,
     latest_date: latestDate,
-    vault_days: [...vaultDaysSet].sort(),
+    vault_days: greeksDays,
     deribit_earliest_date: spec.id === 'BTC' ? '2018-04-01' : null,
     cboe_vol_earliest_date: vixDates[0] || '1990-01-02',
     cached_backtest_days: cachedBacktestDays,
     timeframes,
+    greeks_days: greeksDays,
+    volume_days: volumeDays,
+    orderflow_days: orderflowDays,
+    matched_days: matchedDays,
+    greeks_earliest_date: greeksDays[0] || null,
+    volume_earliest_date: volumeDays[0] || null,
+    orderflow_earliest_date: orderflowDays[0] || null,
+    matched_count: matchedDays.length,
+    free_data_note: freeDataNote,
   };
 }
 
