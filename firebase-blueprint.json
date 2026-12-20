@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user master gate profile and private identity record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "ChartState": {
+      "title": "ChartState",
+      "description": "Per-symbol synced chart drawings and Fixed Range Volume Profile state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "enum": ["NQ", "ES", "GC", "BTC"]
+        },
+        "drawings": {
+          "type": "array",
+          "description": "Bounded list of chart drawing objects (max 80)."
+        },
+        "fixedVpRange": {
+          "type": "object",
+          "description": "Optional Fixed Range Volume Profile { startTs, endTs }."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "symbol", "drawings", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User workspace preferences including timeframe, feed mode, expiry filter, and chart layout settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prefs": {
+          "type": "object",
+          "description": "Preferences map (bounded key count, max 64)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "prefs", "createdAt", "updatedAt"]
+    },
+    "PaperSession": {
+      "title": "PaperSession",
+      "description": "Synced paper trading session account, positions, and trade log.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionData": {
+          "type": "object",
+          "description": "Paper session balances, risk settings, archived aggregates, and trade history."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "sessionId", "sessionData", "createdAt", "updatedAt"]
+    },
+    "MultiTemplate": {
+      "title": "MultiTemplate",
+      "description": "Multi-workspace layout template with pane symbols, timeframes, height preset, and sync groups.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "templateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "layout": {
+          "type": "string",
+          "enum": ["auto", "1x1", "2x1", "1x2", "2x2", "3x2"]
+        },
+        "heightPreset": {
+          "type": "string",
+          "enum": ["compact", "standard", "tall"]
+        },
+        "panes": {
+          "type": "array",
+          "description": "Bounded pane configs (max 6)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "templateId", "name", "layout", "panes", "createdAt", "updatedAt"]
+    },
+    "BacktestRun": {
+      "title": "BacktestRun",
+      "description": "Saved historical strategy backtest summary and bounded trade list.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "summary": {
+          "type": "object",
+          "description": "Backtest metrics and configuration metadata."
+        },
+        "trades": {
+          "type": "array",
+          "description": "Bounded list of backtest trades (max 250)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "runId", "summary", "trades", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Master gate user profile document containing user identity and timestamps."
+    },
+    "/users/{uid}/chartStates/{symbolId}": {
+      "schema": { "$ref": "#/entities/ChartState" },
+      "description": "Per-symbol synced chart drawings and Fixed Range VP state."
+    },
+    "/users/{uid}/settings/{docId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Synced user workspace preferences."
+    },
+    "/users/{uid}/paperSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/PaperSession" },
+      "description": "Synced paper trading sessions."
+    },
+    "/users/{uid}/multiTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/MultiTemplate" },
+      "description": "Synced multi-workspace screen layouts and sync groups."
+    },
+    "/users/{uid}/backtestRuns/{runId}": {
+      "schema": { "$ref": "#/entities/BacktestRun" },
+      "description": "Synced historical backtest results."
+    }
+  }
+}

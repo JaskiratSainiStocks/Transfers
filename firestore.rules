@@ -1,0 +1,239 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Reusable Primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isParentUserOwner(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)) &&
+        get(/databases/$(database)/documents/users/$(uid)).data.ownerId == request.auth.uid;
+    }
+
+    // Entity Validators
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == uid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 320 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChartState(data, symbolId) {
+      return data.keys().hasAll(['ownerId', 'symbol', 'drawings', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'symbol', 'drawings', 'fixedVpRange', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.symbol is string && data.symbol in ['NQ', 'ES', 'GC', 'BTC'] && data.symbol == symbolId &&
+        data.drawings is list && data.drawings.size() <= 80 &&
+        (data.drawings.size() == 0 || data.drawings[0] is map) &&
+        (!('fixedVpRange' in data) || data.fixedVpRange == null || (
+          data.fixedVpRange is map &&
+          data.fixedVpRange.keys().hasAll(['startTs', 'endTs']) &&
+          data.fixedVpRange.keys().hasOnly(['startTs', 'endTs']) &&
+          data.fixedVpRange.startTs is number &&
+          data.fixedVpRange.endTs is number
+        )) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data) {
+      return data.keys().hasAll(['ownerId', 'prefs', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'prefs', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.prefs is map && data.prefs.keys().size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPaperSession(data, sessionId) {
+      return data.keys().hasAll(['ownerId', 'sessionId', 'sessionData', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'sessionId', 'sessionData', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.sessionId is string && isValidId(data.sessionId) && data.sessionId == sessionId &&
+        data.sessionData is map && data.sessionData.keys().size() <= 36 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMultiTemplate(data, templateId) {
+      return data.keys().hasAll(['ownerId', 'templateId', 'name', 'layout', 'panes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'templateId', 'name', 'layout', 'heightPreset', 'panes', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.templateId is string && isValidId(data.templateId) && data.templateId == templateId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 64 &&
+        data.layout is string && data.layout in ['auto', '1x1', '2x1', '1x2', '2x2', '3x2'] &&
+        (!('heightPreset' in data) || (data.heightPreset is string && data.heightPreset in ['compact', 'standard', 'tall'])) &&
+        data.panes is list && data.panes.size() >= 1 && data.panes.size() <= 6 &&
+        data.panes[0] is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBacktestRun(data, runId) {
+      return data.keys().hasAll(['ownerId', 'runId', 'summary', 'trades', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'runId', 'summary', 'trades', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.runId is string && isValidId(data.runId) && data.runId == runId &&
+        data.summary is map && data.summary.keys().size() <= 56 &&
+        data.trades is list && data.trades.size() <= 250 &&
+        (data.trades.size() == 0 || data.trades[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Master Gate User Document (PII strictly restricted to owner get only; no list)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) &&
+        isValidId(uid) &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(uid) &&
+        isValidId(uid) &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if false;
+
+      // Per-symbol chart drawings & Fixed VP
+      match /chartStates/{symbolId} {
+        allow get: if isOwner(uid) && isValidId(symbolId) && (resource == null || existing().ownerId == request.auth.uid) && isParentUserOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(uid) &&
+          isValidId(symbolId) &&
+          isValidChartState(incoming(), symbolId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isParentUserOwner(uid);
+        allow update: if isOwner(uid) &&
+          isValidId(symbolId) &&
+          isValidChartState(incoming(), symbolId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().symbol == existing().symbol &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['drawings', 'fixedVpRange', 'updatedAt']) &&
+          isParentUserOwner(uid);
+        allow delete: if isOwner(uid) && isValidId(symbolId) && existing().ownerId == request.auth.uid && isParentUserOwner(uid);
+      }
+
+      // Workspace Settings
+      match /settings/{docId} {
+        allow get: if isOwner(uid) && isValidId(docId) && (resource == null || existing().ownerId == request.auth.uid) && isParentUserOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(uid) &&
+          isValidId(docId) &&
+          isValidUserSettings(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isParentUserOwner(uid);
+        allow update: if isOwner(uid) &&
+          isValidId(docId) &&
+          isValidUserSettings(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['prefs', 'updatedAt']) &&
+          isParentUserOwner(uid);
+        allow delete: if isOwner(uid) && isValidId(docId) && existing().ownerId == request.auth.uid && isParentUserOwner(uid);
+      }
+
+      // Paper Trading Sessions
+      match /paperSessions/{sessionId} {
+        allow get: if isOwner(uid) && isValidId(sessionId) && (resource == null || existing().ownerId == request.auth.uid) && isParentUserOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(uid) &&
+          isValidId(sessionId) &&
+          isValidPaperSession(incoming(), sessionId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isParentUserOwner(uid);
+        allow update: if isOwner(uid) &&
+          isValidId(sessionId) &&
+          isValidPaperSession(incoming(), sessionId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().sessionId == existing().sessionId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['sessionData', 'updatedAt']) &&
+          isParentUserOwner(uid);
+        allow delete: if isOwner(uid) && isValidId(sessionId) && existing().ownerId == request.auth.uid && isParentUserOwner(uid);
+      }
+
+      // Multi-Screen Layout Templates
+      match /multiTemplates/{templateId} {
+        allow get: if isOwner(uid) && isValidId(templateId) && (resource == null || existing().ownerId == request.auth.uid) && isParentUserOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(uid) &&
+          isValidId(templateId) &&
+          isValidMultiTemplate(incoming(), templateId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isParentUserOwner(uid);
+        allow update: if isOwner(uid) &&
+          isValidId(templateId) &&
+          isValidMultiTemplate(incoming(), templateId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().templateId == existing().templateId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'layout', 'heightPreset', 'panes', 'updatedAt']) &&
+          isParentUserOwner(uid);
+        allow delete: if isOwner(uid) && isValidId(templateId) && existing().ownerId == request.auth.uid && isParentUserOwner(uid);
+      }
+
+      // Backtest Runs
+      match /backtestRuns/{runId} {
+        allow get: if isOwner(uid) && isValidId(runId) && (resource == null || existing().ownerId == request.auth.uid) && isParentUserOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(uid) &&
+          isValidId(runId) &&
+          isValidBacktestRun(incoming(), runId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isParentUserOwner(uid);
+        allow update: if isOwner(uid) &&
+          isValidId(runId) &&
+          isValidBacktestRun(incoming(), runId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().runId == existing().runId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'trades', 'updatedAt']) &&
+          isParentUserOwner(uid);
+        allow delete: if isOwner(uid) && isValidId(runId) && existing().ownerId == request.auth.uid && isParentUserOwner(uid);
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "NQ Quant Engine",
+  "description": "Zero-cost NQ, QQQ, and NDX options, Greeks, VXN volatility, and CME/proxy orderflow analytics platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
