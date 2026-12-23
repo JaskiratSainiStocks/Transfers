@@ -1045,6 +1045,7 @@ export function OrderflowFootprintChart({
     isCw: boolean;
     isPw: boolean;
     isFlip: boolean;
+    isSpot?: boolean;
     x: number;
     y: number;
   } | null>(null);
@@ -2655,9 +2656,9 @@ export function OrderflowFootprintChart({
       allDelayedRows: gatedRows,
       allStaticRows: effStaticBaseline?.gex_levels_top || [],
       allDelayedWalls: {
-        cw: stabilizedDelayedCw,
-        pw: stabilizedDelayedPw,
-        flip: stabilizedDelayedFlip,
+        cw: stabilizedDelayedCw ?? gatedCw,
+        pw: stabilizedDelayedPw ?? gatedPw,
+        flip: stabilizedDelayedFlip ?? gatedFlip,
       },
       allStaticWalls: {
         cw: effStaticBaseline?.call_wall_nq ?? null,
@@ -4042,6 +4043,188 @@ export function OrderflowFootprintChart({
     effectiveDexDaily,
   ]);
 
+  // Shared stacked butterfly cloud grid (always ~42 strikes centered around spot, independent of candle zoom/timeframe)
+  const chartButterflyGrid = useMemo(() => {
+    if (!activeButterflyPair) return null;
+    const TARGET_ROWS = 42;
+    const spotRef =
+      liveGexContext.curSpot > 0
+        ? liveGexContext.curSpot
+        : !replayActive && liveSpot > 0
+          ? liveSpot
+          : activeCandles[activeCandles.length - 1]?.c || 0;
+
+    const getFeedData = (id: ButterflyCloudId) => {
+      const meta = getButterflyCloudMeta(id);
+      const rawRows = meta.feed === 'daily' ? liveGexContext.allStaticRows : liveGexContext.allDelayedRows;
+      const walls = meta.feed === 'daily' ? liveGexContext.allStaticWalls : liveGexContext.allDelayedWalls;
+      const metric = meta.metric;
+      const byStrikeKey = new Map<number, GexStrikeRow>();
+      for (const r of rawRows) {
+        if (!Number.isFinite(r.strike) || !Number.isFinite(r.nq_strike)) continue;
+        const net = metric === 'gex' ? r.gex : r.dex;
+        const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : 0) : (typeof r.put_dex === 'number' ? r.put_dex : 0);
+        const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : 0) : (typeof r.call_dex === 'number' ? r.call_dex : 0);
+        if (!Number.isFinite(net) || (Math.abs(net) < 1e-6 && Math.abs(putV) < 1e-6 && Math.abs(callV) < 1e-6)) continue;
+        byStrikeKey.set(Math.round(r.strike * 100), r);
+      }
+      const ranked = [...byStrikeKey.values()].sort((a, b) => {
+        const av = Math.abs(metric === 'gex' ? a.gex : a.dex);
+        const bv = Math.abs(metric === 'gex' ? b.gex : b.dex);
+        return bv - av;
+      });
+      const rankMap = new Map<number, number>();
+      ranked.forEach((r, idx) => rankMap.set(Math.round(r.strike * 100), idx + 1));
+      return { id, meta, walls, byStrikeKey, rankMap };
+    };
+
+    const f0 = getFeedData(activeButterflyPair[0]);
+    const f1 = getFeedData(activeButterflyPair[1]);
+
+    const wallTol = Math.max(spotRef * 0.0006, sideProfiles.gexStrikeStep * 0.2, 0.05);
+    const isWallRow = (r: GexStrikeRow, walls: { cw: number | null; pw: number | null }) =>
+      (walls.cw !== null && Math.abs(r.nq_strike - walls.cw) <= wallTol) ||
+      (walls.pw !== null && Math.abs(r.nq_strike - walls.pw) <= wallTol);
+
+    // Union of both clouds keyed by underlying strike so Wing 0 and Wing 1 share exact horizontal row alignment
+    const union = new Map<number, { strikeKey: number; strike: number; nqStrike: number; isKey: boolean; r0: GexStrikeRow | null; r1: GexStrikeRow | null }>();
+    const addFeed = (feed: typeof f0, slot: 0 | 1) => {
+      for (const [strikeKey, r] of feed.byStrikeKey.entries()) {
+        const existing = union.get(strikeKey);
+        const keyFlag = isWallRow(r, feed.walls);
+        if (!existing) {
+          union.set(strikeKey, {
+            strikeKey,
+            strike: r.strike,
+            nqStrike: r.nq_strike,
+            isKey: keyFlag,
+            r0: slot === 0 ? r : null,
+            r1: slot === 1 ? r : null,
+          });
+        } else {
+          existing.isKey = existing.isKey || keyFlag;
+          if (slot === 0) existing.r0 = r;
+          else existing.r1 = r;
+        }
+      }
+    };
+    addFeed(f0, 0);
+    addFeed(f1, 1);
+
+    const allUnion = [...union.values()];
+    if (allUnion.length === 0) return null;
+
+    // Optional user rank/strike filter (default keeps all rows)
+    const isDefaultFilter =
+      gexLevelFilter.showCw &&
+      gexLevelFilter.showPw &&
+      gexLevelFilter.showGexPos &&
+      gexLevelFilter.showGexNeg &&
+      gexLevelFilter.showDexPos &&
+      gexLevelFilter.showDexNeg &&
+      gexLevelFilter.ranks.length === 7 &&
+      gexLevelFilter.hiddenStrikes.length === 0;
+    const rankSet = new Set(gexLevelFilter.ranks);
+    const hideTol = Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
+    const passFilter = (r: GexStrikeRow | null, feed: typeof f0): boolean => {
+      if (!r) return false;
+      if (isDefaultFilter) return true;
+      if (gexLevelFilter.hiddenStrikes.some((hs) => Math.abs(hs - r.nq_strike) <= hideTol)) return false;
+      const rk = feed.rankMap.get(Math.round(r.strike * 100)) ?? 999;
+      const rankOk = rankSet.has(rk >= 7 ? 7 : rk);
+      const isCw = feed.walls.cw !== null && Math.abs(r.nq_strike - feed.walls.cw) <= wallTol;
+      const isPw = feed.walls.pw !== null && Math.abs(r.nq_strike - feed.walls.pw) <= wallTol;
+      if (feed.meta.metric === 'gex') {
+        const onlyWallsMode = !gexLevelFilter.showGexPos && !gexLevelFilter.showGexNeg;
+        if (isCw) return gexLevelFilter.showCw && (rankOk || onlyWallsMode);
+        if (isPw) return gexLevelFilter.showPw && (rankOk || onlyWallsMode);
+        return rankOk && (r.gex >= 0 ? gexLevelFilter.showGexPos : gexLevelFilter.showGexNeg);
+      }
+      return rankOk && (r.dex >= 0 ? gexLevelFilter.showDexPos : gexLevelFilter.showDexNeg);
+    };
+
+    const filtered = isDefaultFilter
+      ? allUnion
+      : allUnion.filter((u) => passFilter(u.r0, f0) || passFilter(u.r1, f1));
+
+    const candidates = filtered.length > 0 ? filtered : allUnion;
+    const byDist =
+      spotRef > 0
+        ? [...candidates].sort((a, b) => {
+            if (a.isKey !== b.isKey) return a.isKey ? -1 : 1;
+            return Math.abs(a.nqStrike - spotRef) - Math.abs(b.nqStrike - spotRef);
+          })
+        : [...candidates];
+    const rows = byDist.slice(0, TARGET_ROWS).sort((a, b) => b.nqStrike - a.nqStrike);
+
+    let spotKey = -1;
+    if (spotRef > 0 && rows.length > 0) {
+      let best = rows[0];
+      let bestD = Math.abs(best.nqStrike - spotRef);
+      for (const item of rows) {
+        const d = Math.abs(item.nqStrike - spotRef);
+        if (d < bestD) {
+          bestD = d;
+          best = item;
+        }
+      }
+      spotKey = best.strikeKey;
+    }
+
+    const computeMaxAbs = (slot: 0 | 1, metric: 'gex' | 'dex') => {
+      let m = 1;
+      for (const item of rows) {
+        const r = slot === 0 ? item.r0 : item.r1;
+        if (!r) continue;
+        const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
+        const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
+        const netV = metric === 'gex' ? r.gex : r.dex;
+        if (putV !== null) m = Math.max(m, Math.abs(putV));
+        if (callV !== null) m = Math.max(m, Math.abs(callV));
+        m = Math.max(m, Math.abs(netV));
+      }
+      return m * 1.02;
+    };
+
+    const maxAbs0 = computeMaxAbs(0, f0.meta.metric);
+    const maxAbs1 = computeMaxAbs(1, f1.meta.metric);
+    const flipTol = Math.max(sideProfiles.gexStrikeStep * 0.25, spotRef * 0.002, 0.5);
+
+    const resolveFlipKey = (flipNq: number | null) => {
+      if (flipNq === null || rows.length === 0) return -1;
+      let best = rows[0];
+      let bestD = Math.abs(best.nqStrike - flipNq);
+      for (const item of rows) {
+        const d = Math.abs(item.nqStrike - flipNq);
+        if (d < bestD) {
+          bestD = d;
+          best = item;
+        }
+      }
+      return bestD <= Math.max(flipTol, spotRef * 0.03) ? best.strikeKey : -1;
+    };
+
+    return {
+      rows,
+      spotKey,
+      wallTol,
+      w0: { id: f0.id, meta: f0.meta, walls: f0.walls, flipKey: resolveFlipKey(f0.walls.flip), maxAbs: maxAbs0 },
+      w1: { id: f1.id, meta: f1.meta, walls: f1.walls, flipKey: resolveFlipKey(f1.walls.flip), maxAbs: maxAbs1 },
+    };
+  }, [
+    activeButterflyPair,
+    liveGexContext.curSpot,
+    liveGexContext.allDelayedRows,
+    liveGexContext.allStaticRows,
+    liveGexContext.allDelayedWalls,
+    liveGexContext.allStaticWalls,
+    liveSpot,
+    replayActive,
+    activeCandles,
+    sideProfiles.gexStrikeStep,
+    gexLevelFilter,
+  ]);
+
   // Smooth zoom intensity [0..1] based on candle zoom + visible GEX strikes
   const zoomBoost = useMemo(() => {
     const candleZoom = Math.max(0, Math.min(1, (84 - candleLimit) / 68));
@@ -4082,11 +4265,11 @@ export function OrderflowFootprintChart({
       const domRight = priceAxisX;
       const domLeft = domRight - domEdgeW;
       const tpoInnerMaxW = showTpoCol && plotW > 540 ? Math.min(64, Math.round(plotW * 0.075)) : 0;
-      // Exactly 2 user-selected Butterfly Clouds flush left of TPO/DOM — longer & wider like reference
+      // Exactly 2 user-selected Butterfly Clouds flush left of TPO/DOM — longer & sleeker like reference
       const showTwoWings = showGexDeltaCol && gexVisible && plotW > 380;
       const wingGap = showTwoWings ? 12 : 0;
-      const maxSingleWingW = Math.min(228, Math.floor((plotW * 0.44 - wingGap) * 0.5));
-      const wingTargetW = showTwoWings ? Math.max(96, Math.min(maxSingleWingW, Math.round(plotW * (0.155 + zoomBoost * 0.055)))) : 0;
+      const maxSingleWingW = Math.min(260, Math.floor((plotW * 0.46 - wingGap) * 0.5));
+      const wingTargetW = showTwoWings ? Math.max(108, Math.min(maxSingleWingW, Math.round(plotW * (0.175 + zoomBoost * 0.045)))) : 0;
       const gexWingW = wingTargetW;
       const dexWingW = wingTargetW;
       // Wing 0 center = gexZeroX, Wing 1 center = dexZeroX
@@ -4128,6 +4311,7 @@ export function OrderflowFootprintChart({
       effectiveDomActive,
       domCfg.maxWidthPx,
       showGexDeltaCol,
+      gexVisible,
       effectiveShowGex,
       effectiveShowDex,
       showCvdPane,
@@ -8114,110 +8298,84 @@ export function OrderflowFootprintChart({
       ctx.restore();
     }
 
-    // 6b. Right Floating Dual Butterfly Clouds (EXACTLY 2 user-selected clouds — thinner, longer bars, ZERO text/numbers; hover for data)
-    if (showGexDeltaCol && gexVisible && activeButterflyPair && gexWingW > 0 && dexWingW > 0) {
+    // 6b. Right Floating Dual Butterfly Clouds (EXACTLY 2 user-selected clouds — full ~42-strike stacked cloud on every timeframe, ZERO text/numbers; hover for data)
+    if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && chartButterflyGrid.rows.length > 0 && gexWingW > 0 && dexWingW > 0) {
       const PUT_COL = '#a855f7'; // Purple (Put Gamma / - Delta)
       const CALL_COL = '#fcd34d'; // Warm gold/cream (Call Gamma / + Delta)
       const NET_COL = '#e11d48'; // Crimson/pink (Net Gamma / Net Delta)
 
-      const wing0ZeroX = layout.gexZeroX;
-      const wing1ZeroX = layout.dexZeroX;
-
-      const gexBaseRankSet = new Set(gexLevelFilter.ranks);
-      const wingStrikeHideTol = Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
-      const isWingFilterDefault =
-        gexLevelFilter.showCw &&
-        gexLevelFilter.showPw &&
-        gexLevelFilter.showGexPos &&
-        gexLevelFilter.showGexNeg &&
-        gexLevelFilter.showDexPos &&
-        gexLevelFilter.showDexNeg &&
-        gexLevelFilter.ranks.length === 7 &&
-        gexLevelFilter.hiddenStrikes.length === 0;
-      const allowWingEntry = (entry: (typeof sideProfiles.allGexDailyRows)[number], metric: 'gex' | 'dex'): boolean => {
-        if (isWingFilterDefault) return true;
-        if (gexLevelFilter.hiddenStrikes.some((hs) => Math.abs(hs - entry.row.nq_strike) <= wingStrikeHideTol)) return false;
-        const rankOk = gexBaseRankSet.has(entry.rank >= 7 ? 7 : entry.rank);
-        if (metric === 'gex') {
-          const onlyWallsMode = !gexLevelFilter.showGexPos && !gexLevelFilter.showGexNeg;
-          if (entry.isCw) return gexLevelFilter.showCw && (rankOk || onlyWallsMode);
-          if (entry.isPw) return gexLevelFilter.showPw && (rankOk || onlyWallsMode);
-          return rankOk && (entry.row.gex >= 0 ? gexLevelFilter.showGexPos : gexLevelFilter.showGexNeg);
-        }
-        return rankOk && (entry.row.dex >= 0 ? gexLevelFilter.showDexPos : gexLevelFilter.showDexNeg);
-      };
-
-      const rowsForCloudId = (id: ButterflyCloudId) => {
-        const meta = getButterflyCloudMeta(id);
-        const raw =
-          id === '15m_gex'
-            ? sideProfiles.allGex15mRows
-            : id === 'daily_gex'
-              ? sideProfiles.allGexDailyRows
-              : id === '15m_dex'
-                ? sideProfiles.allDex15mRows
-                : sideProfiles.allDexDailyRows;
-        return { meta, bars: raw.filter((e) => allowWingEntry(e, meta.metric)) };
-      };
-
-      const w0 = rowsForCloudId(activeButterflyPair[0]);
-      const w1 = rowsForCloudId(activeButterflyPair[1]);
-
-      const sampleCount = Math.max(w0.bars.length, w1.bars.length, 16);
-      const strikePitchPx = Math.abs(
-        priceToY(sideProfiles.visibleGexRows[0]?.nq_strike ?? 100) -
-          priceToY((sideProfiles.visibleGexRows[0]?.nq_strike ?? 100) + sideProfiles.gexStrikeStep),
-      );
-      // Thinner, razor-clean bars like the Unusual Whales reference
-      const singleBarH = Math.max(2, Math.min(4.8, strikePitchPx * 0.44, (plotH / Math.max(sampleCount, 12)) * 0.5));
-      const netBarH = Math.max(1.2, singleBarH * 0.52);
+      const cloudTop = padTop + 14;
+      const cloudBottom = padTop + plotH - 14;
+      const cloudH = Math.max(40, cloudBottom - cloudTop);
+      const nRows = chartButterflyGrid.rows.length;
+      const rowPitch = cloudH / Math.max(nRows, 1);
+      const singleBarH = Math.max(2.2, Math.min(5.2, rowPitch * 0.48));
+      const netBarH = Math.max(1.2, Math.min(2.6, singleBarH * 0.48));
 
       const drawCleanButterflyWing = (
-        cloudId: ButterflyCloudId,
-        bars: typeof w0.bars,
-        metric: 'gex' | 'dex',
+        slot: 0 | 1,
+        wingMeta: typeof chartButterflyGrid.w0,
         zeroX: number,
         wingW: number,
       ) => {
-        const halfW = wingW * 0.49;
-        // Faint center hairline only (no text or headers)
+        const metric = wingMeta.meta.metric;
+        const maxAbs = wingMeta.maxAbs;
+        const halfW = wingW * 0.47;
+        const cardX = Math.round(zeroX - wingW * 0.5);
+        const cardY = Math.round(cloudTop - 6);
+        const cardW = Math.round(wingW);
+        const cardH = Math.round(cloudH + 12);
+
         ctx.save();
-        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.28)' : 'rgba(148, 163, 184, 0.28)';
+        // Subtle clean translucent backing card so candles never muddy the butterfly silhouette
+        ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.66)' : 'rgba(11, 15, 23, 0.54)';
+        ctx.strokeStyle = isLight ? 'rgba(148, 163, 184, 0.28)' : 'rgba(148, 163, 184, 0.14)';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(Math.round(zeroX) + 0.5, padTop + 6);
-        ctx.lineTo(Math.round(zeroX) + 0.5, padTop + plotH - 6);
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(cardX + 0.5, cardY + 0.5, cardW - 1, cardH - 1, 6);
+        } else {
+          ctx.rect(cardX + 0.5, cardY + 0.5, cardW - 1, cardH - 1);
+        }
+        ctx.fill();
         ctx.stroke();
 
-        let maxAbs = 1;
-        for (const e of bars) {
-          const r = e.row;
-          const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
-          const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
-          const netV = metric === 'gex' ? r.gex : r.dex;
-          if (putV !== null) maxAbs = Math.max(maxAbs, Math.abs(putV));
-          if (callV !== null) maxAbs = Math.max(maxAbs, Math.abs(callV));
-          maxAbs = Math.max(maxAbs, Math.abs(netV));
-        }
+        // Faint center hairline only (zero text or numbers)
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.36)' : 'rgba(148, 163, 184, 0.34)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(zeroX) + 0.5, cloudTop);
+        ctx.lineTo(Math.round(zeroX) + 0.5, cloudBottom);
+        ctx.stroke();
 
-        const isHoveredWing = wingHover?.cloudId === cloudId;
-        for (const entry of bars) {
-          const r = entry.row;
-          const gy = priceToY(r.nq_strike);
-          if (gy < padTop + 6 || gy > padTop + plotH - 6) continue;
+        const isHoveredWing = wingHover?.cloudId === wingMeta.id;
+        for (let i = 0; i < nRows; i++) {
+          const item = chartButterflyGrid.rows[i];
+          const r = slot === 0 ? item.r0 : item.r1;
+          const gy = cloudTop + (i + 0.5) * rowPitch;
+          const isSpotRow = item.strikeKey === chartButterflyGrid.spotKey;
+          const isHovBar =
+            isHoveredWing &&
+            wingHover !== null &&
+            Math.abs(wingHover.nqStrike - item.nqStrike) <= Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
+
+          if (isHovBar) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.10)' : 'rgba(255, 255, 255, 0.12)';
+            ctx.fillRect(cardX + 2, gy - rowPitch * 0.5, cardW - 4, rowPitch);
+          } else if (isSpotRow) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = isLight ? 'rgba(14, 165, 233, 0.14)' : 'rgba(56, 189, 248, 0.12)';
+            ctx.fillRect(cardX + 2, gy - rowPitch * 0.5, cardW - 4, rowPitch);
+          }
+
+          if (!r) continue;
           const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
           const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
           const netV = metric === 'gex' ? r.gex : r.dex;
           const hasSplit = putV !== null || callV !== null;
-          const isHovBar = isHoveredWing && wingHover && Math.abs(wingHover.nqStrike - r.nq_strike) <= Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
 
-          if (isHovBar) {
-            ctx.globalAlpha = 1;
-            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.10)';
-            ctx.fillRect(zeroX - halfW - 2, gy - Math.max(singleBarH, 4) * 0.75, halfW * 2 + 4, Math.max(singleBarH, 4) * 1.5);
-          }
-
-          ctx.globalAlpha = isHovBar ? 1 : 0.9;
+          ctx.globalAlpha = isHovBar ? 1 : 0.92;
           if (putV !== null && putV < 0) {
             const pw = Math.max(1.5, (Math.abs(putV) / maxAbs) * halfW);
             ctx.fillStyle = PUT_COL;
@@ -8229,7 +8387,7 @@ export function OrderflowFootprintChart({
             ctx.fillRect(zeroX, gy - singleBarH * 0.5, cw, singleBarH);
           }
           if (netV !== 0) {
-            const nw = Math.max(1.5, (Math.abs(netV) / maxAbs) * halfW);
+            const nw = Math.max(1.4, (Math.abs(netV) / maxAbs) * halfW);
             const hUse = hasSplit ? netBarH : singleBarH;
             ctx.fillStyle = NET_COL;
             if (netV < 0) ctx.fillRect(zeroX - nw, gy - hUse * 0.5, nw, hUse);
@@ -8239,8 +8397,8 @@ export function OrderflowFootprintChart({
         ctx.restore();
       };
 
-      drawCleanButterflyWing(activeButterflyPair[0], w0.bars, w0.meta.metric, wing0ZeroX, gexWingW);
-      drawCleanButterflyWing(activeButterflyPair[1], w1.bars, w1.meta.metric, wing1ZeroX, dexWingW);
+      drawCleanButterflyWing(0, chartButterflyGrid.w0, layout.gexZeroX, gexWingW);
+      drawCleanButterflyWing(1, chartButterflyGrid.w1, layout.dexZeroX, dexWingW);
     }
 
     // 6c. Right-Edge Resting Orders (Green Buyers / Red Sellers flush left of Price Axis; read live from domBookRef to keep 1ms sweeps zero-overhead)
@@ -9184,6 +9342,7 @@ export function OrderflowFootprintChart({
     showGexLevelLines,
     showWallLines,
     activeButterflyPair,
+    chartButterflyGrid,
     wingHover?.cloudId,
     wingHover?.nqStrike,
     showGexZones,
@@ -10006,41 +10165,29 @@ export function OrderflowFootprintChart({
     const candle = rawIdx >= 0 && rawIdx < vis.length ? vis[rawIdx] : null;
     const priceAtCursor = chartStats.maxP - ((y - layout.padTop) / plotH) * (chartStats.maxP - chartStats.minP);
 
-    // Exact bar hover lookup for the 2 zero-text butterfly clouds
-    if (showGexDeltaCol && gexVisible && activeButterflyPair && (colZone === 'gex' || colZone === 'dex')) {
-      const hoveredCloudId = colZone === 'gex' ? activeButterflyPair[0] : activeButterflyPair[1];
-      const hoveredMeta = getButterflyCloudMeta(hoveredCloudId);
-      const wingRows =
-        hoveredCloudId === '15m_gex'
-          ? sideProfiles.allGex15mRows
-          : hoveredCloudId === 'daily_gex'
-            ? sideProfiles.allGexDailyRows
-            : hoveredCloudId === '15m_dex'
-              ? sideProfiles.allDex15mRows
-              : sideProfiles.allDexDailyRows;
-      const flipRef = hoveredMeta.feed === 'daily' ? liveGexContext.allStaticWalls.flip : liveGexContext.allDelayedWalls.flip;
-      let bestBar: (typeof wingRows)[number] | null = null;
-      let bestPxDist = Number.POSITIVE_INFINITY;
-      for (const entry of wingRows) {
-        const barY = layout.padTop + ((chartStats.maxP - entry.row.nq_strike) / Math.max(chartStats.maxP - chartStats.minP, 1e-6)) * plotH;
-        const d = Math.abs(barY - y);
-        if (d < bestPxDist) {
-          bestPxDist = d;
-          bestBar = entry;
-        }
-      }
-      if (bestBar && bestPxDist <= 10) {
-        const r = bestBar.row;
-        const isGex = hoveredMeta.metric === 'gex';
+    // Exact stacked-row hover lookup for the 2 zero-text butterfly clouds
+    if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && chartButterflyGrid.rows.length > 0 && (colZone === 'gex' || colZone === 'dex')) {
+      const slot = colZone === 'gex' ? 0 : 1;
+      const wingMeta = slot === 0 ? chartButterflyGrid.w0 : chartButterflyGrid.w1;
+      const cloudTop = layout.padTop + 14;
+      const cloudBottom = layout.padTop + plotH - 14;
+      const cloudH = Math.max(40, cloudBottom - cloudTop);
+      const rowPitch = cloudH / Math.max(chartButterflyGrid.rows.length, 1);
+      const rowIdx = Math.floor((y - cloudTop) / rowPitch);
+      const hoveredItem = rowIdx >= 0 && rowIdx < chartButterflyGrid.rows.length ? chartButterflyGrid.rows[rowIdx] : null;
+      const r = hoveredItem ? (slot === 0 ? hoveredItem.r0 : hoveredItem.r1) : null;
+      if (hoveredItem && r) {
+        const isGex = wingMeta.meta.metric === 'gex';
         const putVal = isGex ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
         const callVal = isGex ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
         const netVal = isGex ? r.gex : r.dex;
         const confPct = isGex ? (r.gex_confidence_pct ?? null) : (r.dex_confidence_pct ?? null);
-        const flipTol = Math.max(sideProfiles.gexStrikeStep * 0.25, 0.5);
+        const isCw = wingMeta.walls.cw !== null && Math.abs(r.nq_strike - wingMeta.walls.cw) <= chartButterflyGrid.wallTol;
+        const isPw = wingMeta.walls.pw !== null && Math.abs(r.nq_strike - wingMeta.walls.pw) <= chartButterflyGrid.wallTol;
         setWingHover({
-          cloudId: hoveredCloudId,
-          label: hoveredMeta.label,
-          metric: hoveredMeta.metric,
+          cloudId: wingMeta.id,
+          label: wingMeta.meta.label,
+          metric: wingMeta.meta.metric,
           strike: r.strike,
           nqStrike: r.nq_strike,
           putVal,
@@ -10049,9 +10196,10 @@ export function OrderflowFootprintChart({
           callOi: r.call_oi,
           putOi: r.put_oi,
           confPct,
-          isCw: bestBar.isCw,
-          isPw: bestBar.isPw,
-          isFlip: flipRef !== null && Math.abs(r.nq_strike - flipRef) <= flipTol,
+          isCw,
+          isPw,
+          isFlip: hoveredItem.strikeKey === wingMeta.flipKey,
+          isSpot: hoveredItem.strikeKey === chartButterflyGrid.spotKey,
           x: e.clientX,
           y: e.clientY,
         });
@@ -14540,6 +14688,7 @@ export function OrderflowFootprintChart({
             {wingHover.isCw && <div className="text-[9.5px] text-emerald-400 font-semibold">Call Wall</div>}
             {wingHover.isPw && <div className="text-[9.5px] text-rose-400 font-semibold">Put Wall</div>}
             {wingHover.isFlip && <div className="text-[9.5px] text-amber-400 font-semibold">Gamma Flip</div>}
+            {wingHover.isSpot && <div className="text-[9.5px] text-sky-400 font-semibold">Nearest to Spot</div>}
             {wingHover.putVal !== null && (
               <div className="flex justify-between gap-3">
                 <span style={{ color: '#c084fc' }}>{wingHover.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}</span>

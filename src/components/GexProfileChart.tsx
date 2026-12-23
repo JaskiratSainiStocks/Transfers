@@ -170,14 +170,14 @@ function ExposureButterflyPanel({
                 key={it.key}
                 onMouseEnter={(e) => onRowMove(it, e)}
                 onMouseMove={(e) => onRowMove(it, e)}
-                className={`relative h-[10px] w-full flex items-center cursor-crosshair transition-colors ${
+                className={`relative h-[11px] w-full flex items-center cursor-crosshair transition-colors ${
                   isHov ? 'bg-white/[0.10]' : it.isSpot ? 'bg-sky-400/[0.10]' : ''
                 }`}
               >
                 {/* Put wing (LEFT of 0, purple — thin & long) */}
                 {putW > 0 && (
                   <div
-                    className="absolute h-[4.5px] rounded-l-[1px]"
+                    className="absolute h-[5.5px] rounded-l-[1px]"
                     style={{
                       right: '50%',
                       width: `${putW}%`,
@@ -190,7 +190,7 @@ function ExposureButterflyPanel({
                 {/* Call wing (RIGHT of 0, warm gold — thin & long) */}
                 {callW > 0 && (
                   <div
-                    className="absolute h-[4.5px] rounded-r-[1px]"
+                    className="absolute h-[5.5px] rounded-r-[1px]"
                     style={{
                       left: '50%',
                       width: `${callW}%`,
@@ -203,7 +203,7 @@ function ExposureButterflyPanel({
                 {/* Net overlay bar (razor-thin crimson centered bar) */}
                 {netW > 0 && (
                   <div
-                    className={`absolute ${hasSplitLegs ? 'h-[2.2px]' : 'h-[4.5px]'} ${netNeg ? 'rounded-l-[1px]' : 'rounded-r-[1px]'}`}
+                    className={`absolute ${hasSplitLegs ? 'h-[2.6px]' : 'h-[5.5px]'} ${netNeg ? 'rounded-l-[1px]' : 'rounded-r-[1px]'}`}
                     style={{
                       ...(netNeg ? { right: '50%' } : { left: '50%' }),
                       width: `${netW}%`,
