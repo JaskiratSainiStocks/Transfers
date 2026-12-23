@@ -24,7 +24,9 @@ import {
   lookupArchivedGexDay,
   type ArchivedGexDay,
 } from './freeGexBackfill.ts';
-import { loadCachedAlpacaFrames } from './alpacaOptions.ts';
+import { loadCachedAlpacaFrames, isAlpacaConfigured } from './alpacaOptions.ts';
+import { getDukascopySpec, listCachedDukascopyDays } from './dukascopyTicks.ts';
+import { listCachedAlpacaOrderflowDays } from './alpacaOrderflow.ts';
 import {
   SPOT_DAILY_DIR,
   ensureDataDirs,
@@ -481,13 +483,13 @@ export async function fetchBinanceDailyAggTradesZip(
             const tmp = `${cacheFile}.tmp`;
             fs.writeFileSync(tmp, gz);
             fs.renameSync(tmp, cacheFile);
-            // Prune disk agg caches beyond 6 days to avoid bloat
+            // Keep up to 120 synced days of aggTrades locally so multi-month footprint backtests stay instant
             const aggFiles = fs
               .readdirSync(aggDir)
               .filter((f) => f.includes('_aggTrades_') && f.endsWith('.json.gz'))
               .map((f) => ({ f, m: fs.statSync(path.join(aggDir, f)).mtimeMs }))
               .sort((a, b) => b.m - a.m);
-            for (const old of aggFiles.slice(6)) {
+            for (const old of aggFiles.slice(120)) {
               fs.unlinkSync(path.join(aggDir, old.f));
             }
           } catch {
@@ -507,6 +509,222 @@ export async function fetchBinanceDailyAggTradesZip(
 
   const allDay = await promise;
   return filterWindow(allDay);
+}
+
+export function listCachedBinanceAggDays(symbol: string): string[] {
+  ensureDirs();
+  const safeSym = String(symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const pair = safeSym === 'BTC' ? 'BTCUSDT' : safeSym === 'ETH' ? 'ETHUSDT' : safeSym === 'GC' ? 'PAXGUSDT' : '';
+  if (!pair) return [];
+  const dir = getCandleAggTradesDir(resolveTickerFromBinancePair(pair));
+  if (!fs.existsSync(dir)) return [];
+  const re = new RegExp(`^${pair}_aggTrades_(\\d{4}-\\d{2}-\\d{2})\\.json\\.gz$`);
+  const dates: string[] = [];
+  for (const f of fs.readdirSync(dir)) {
+    const m = re.exec(f);
+    if (m) dates.push(m[1]);
+  }
+  return dates.sort();
+}
+
+/**
+ * Pure local-disk reader for cached Binance Vision aggTrades across an arbitrary [startMs, endMs] range.
+ * For GC (PAXGUSDT), pass futCloseByDate to basis-scale gold proxy ticks cleanly to futures coordinates.
+ */
+export function loadCachedBinanceAggTicksInRange(
+  symbol: string,
+  startMs: number,
+  endMs: number,
+  futCloseByDate?: Map<string, number>,
+  maxTicks = 450_000,
+): ArchivedTick[] {
+  ensureDirs();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return [];
+  const safeSym = String(symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const pair = safeSym === 'BTC' ? 'BTCUSDT' : safeSym === 'ETH' ? 'ETHUSDT' : safeSym === 'GC' ? 'PAXGUSDT' : '';
+  if (!pair) return [];
+  const dir = getCandleAggTradesDir(resolveTickerFromBinancePair(pair));
+  if (!fs.existsSync(dir)) return [];
+  const startIso = new Date(startMs).toISOString().slice(0, 10);
+  const endIso = new Date(endMs).toISOString().slice(0, 10);
+  const cachedDays = listCachedBinanceAggDays(safeSym).filter((d) => d >= startIso && d <= endIso);
+  if (!cachedDays.length) return [];
+
+  const out: ArchivedTick[] = [];
+  const needsBasisScale = Boolean(futCloseByDate && futCloseByDate.size > 0 && pair === 'PAXGUSDT');
+
+  for (const d of cachedDays) {
+    if (out.length >= maxTicks) break;
+    const key = `${pair}_${d}`;
+    let parsed: ArchivedTick[] | undefined = aggDayMemCache.get(key);
+    if (!parsed) {
+      const safeName = `${pair}_aggTrades_${d}.json.gz`;
+      const cacheFile = path.join(dir, safeName);
+      if (!fs.existsSync(cacheFile)) continue;
+      try {
+        const raw = JSON.parse(zlib.gunzipSync(fs.readFileSync(cacheFile)).toString('utf-8'));
+        if (!Array.isArray(raw)) continue;
+        parsed = raw;
+        if (aggDayMemCache.size >= 3) {
+          const firstKey = aggDayMemCache.keys().next().value;
+          if (firstKey) aggDayMemCache.delete(firstKey);
+        }
+        aggDayMemCache.set(key, parsed);
+      } catch {
+        continue;
+      }
+    }
+    if (!parsed.length) continue;
+
+    let scale = 1;
+    if (needsBasisScale && futCloseByDate) {
+      const futClose = futCloseByDate.get(d);
+      const midPx = parsed[Math.floor(parsed.length / 2)]?.px || 0;
+      if (futClose && futClose > 0 && midPx > 0) {
+        const r = futClose / midPx;
+        if (r > 0.7 && r < 1.3) scale = r;
+      }
+    }
+
+    for (let i = 0; i < parsed.length; i++) {
+      const tk = parsed[i];
+      if (tk.time < startMs || tk.time > endMs) continue;
+      out.push(
+        scale === 1
+          ? tk
+          : { px: Number((tk.px * scale).toFixed(2)), sz: tk.sz, aggressor: tk.aggressor, time: tk.time },
+      );
+      if (out.length >= maxTicks) break;
+    }
+  }
+  return out;
+}
+
+export async function syncBinanceAggTradesRange(
+  symbol: string,
+  startDate: string,
+  endDate: string,
+  source: 'spot' | 'futures_um' = 'spot',
+): Promise<{
+  symbol: string;
+  pair: string;
+  source: string;
+  startDate: string;
+  endDate: string;
+  daysRequested: number;
+  daysSynced: number;
+  daysAlreadyCached: number;
+  daysEmpty: number;
+  aggregatedTicksSaved: number;
+  totalCachedDays: number;
+}> {
+  ensureDirs();
+  const safeSym = String(symbol || '').toUpperCase().trim();
+  const pair = safeSym === 'BTC' ? 'BTCUSDT' : safeSym === 'ETH' ? 'ETHUSDT' : safeSym === 'GC' ? 'PAXGUSDT' : '';
+  if (!pair) {
+    throw new Error(`Binance Vision aggTrades supports BTC, ETH, and GC/PAXGUSDT (got "${symbol}").`);
+  }
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (!dateRe.test(startDate) || !dateRe.test(endDate)) {
+    throw new Error('Dates must use YYYY-MM-DD format.');
+  }
+  const minDate = pair === 'PAXGUSDT' ? '2020-09-01' : source === 'futures_um' ? '2020-01-01' : '2017-08-17';
+  const yesterdayIso = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const clampedStart = startDate < minDate ? minDate : startDate;
+  const clampedEnd = endDate > yesterdayIso ? yesterdayIso : endDate;
+  const startMs = Date.parse(`${clampedStart}T00:00:00Z`);
+  const endMs = Date.parse(`${clampedEnd}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    throw new Error(`Invalid date range for ${pair} (available ${minDate} to ${yesterdayIso}).`);
+  }
+
+  const dates: string[] = [];
+  for (let t = startMs; t <= endMs && dates.length < 31; t += 86_400_000) {
+    dates.push(new Date(t).toISOString().slice(0, 10));
+  }
+
+  const aggDir = getCandleAggTradesDir(resolveTickerFromBinancePair(pair));
+  fs.mkdirSync(aggDir, { recursive: true });
+  let daysSynced = 0;
+  let daysAlreadyCached = 0;
+  let daysEmpty = 0;
+  let aggregatedTicksSaved = 0;
+
+  for (const ds of dates) {
+    const cacheFile = path.join(aggDir, `${pair}_aggTrades_${ds}.json.gz`);
+    if (fs.existsSync(cacheFile)) {
+      daysAlreadyCached++;
+      continue;
+    }
+    const dayStartMs = Date.parse(`${ds}T00:00:00Z`);
+    const dayEndMs = dayStartMs + 86_400_000 - 1;
+    let ticks = await fetchBinanceDailyAggTradesZip(pair, ds, dayStartMs, dayEndMs);
+
+    // Optional fallback: Binance USDS-M Futures aggTrades if explicitly requested or spot missing
+    if (ticks.length === 0 && source === 'futures_um' && pair !== 'PAXGUSDT') {
+      const umUrl = `https://data.binance.vision/data/futures/um/daily/aggTrades/${pair}/${pair}-aggTrades-${ds}.zip`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const res = await fetch(umUrl, { signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const csv = extractSingleCsvFromZipBuffer(Buffer.from(await res.arrayBuffer()));
+          const aggMap = new Map<string, ArchivedTick>();
+          const lines = csv.split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (!line) continue;
+            const p = line.split(',');
+            if (p.length < 7) continue;
+            const px = Number(p[1]);
+            const sz = Number(p[2]);
+            const tRaw = Number(p[5]);
+            if (!Number.isFinite(px) || px <= 0 || !Number.isFinite(sz) || sz <= 0 || !Number.isFinite(tRaw)) continue;
+            const time = normMs(tRaw);
+            const mStr = p[6].trim().toLowerCase();
+            const aggressor: 'ASK_BUY' | 'BID_SELL' = mStr === 'true' || mStr === '1' ? 'BID_SELL' : 'ASK_BUY';
+            const minBucket = Math.floor(time / 60_000) * 60_000;
+            const mKey = `${minBucket}|${px}|${aggressor === 'ASK_BUY' ? 1 : 0}`;
+            const prev = aggMap.get(mKey);
+            if (prev) prev.sz += sz;
+            else aggMap.set(mKey, { px, sz, aggressor, time });
+          }
+          const out = [...aggMap.values()].sort((a, b) => a.time - b.time);
+          if (out.length > 0) {
+            const tmp = `${cacheFile}.tmp`;
+            fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify(out)));
+            fs.renameSync(tmp, cacheFile);
+            ticks = out;
+          }
+        }
+      } catch {
+        clearTimeout(timer);
+      }
+    }
+
+    if (ticks.length > 0) {
+      daysSynced++;
+      aggregatedTicksSaved += ticks.length;
+    } else {
+      daysEmpty++;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  return {
+    symbol: safeSym,
+    pair,
+    source: source === 'futures_um' ? 'binance_futures_um' : 'binance_spot',
+    startDate: clampedStart,
+    endDate: dates[dates.length - 1] || clampedEnd,
+    daysRequested: dates.length,
+    daysSynced,
+    daysAlreadyCached,
+    daysEmpty,
+    aggregatedTicksSaved,
+    totalCachedDays: listCachedBinanceAggDays(safeSym).length,
+  };
 }
 
 // ---------- CBOE MULTI-DECADE IMPLIED VOLATILITY HISTORIES (1990–PRESENT) ----------
@@ -869,7 +1087,10 @@ export function recordGexVaultSnapshot(entry: GexVaultEntry) {
   const compact: GexVaultEntry = {
     ...entry,
     ts: now,
-    gex_levels_top: entry.gex_levels_top.slice(0, 72),
+    gex_levels_top: [...entry.gex_levels_top]
+      .sort((a, b) => Math.abs(a.nq_strike - entry.spot) - Math.abs(b.nq_strike - entry.spot))
+      .slice(0, 160)
+      .sort((a, b) => Math.abs(b.gex) - Math.abs(a.gex)),
     gex_surface: entry.gex_surface.slice(0, 140),
   };
   list.push(compact);
@@ -1011,8 +1232,8 @@ export function recordGexZoneFrame(symbol: string, frame: GexZoneFrame) {
 
   const trimmedStrikes = [...frame.strikes]
     .filter((s) => Number.isFinite(s.s) && ((Number.isFinite(s.g) && Math.abs(s.g) > 1e-6) || (Number.isFinite(s.d) && Math.abs(s.d!) > 1e-6)))
-    .sort((a, b) => Math.max(Math.abs(b.g || 0), Math.abs(b.d || 0) * 0.2) - Math.max(Math.abs(a.g || 0), Math.abs(a.d || 0) * 0.2))
-    .slice(0, 42)
+    .sort((a, b) => Math.abs(a.s - frame.spot) - Math.abs(b.s - frame.spot))
+    .slice(0, 120)
     .map((s) => ({
       s: Number(s.s.toFixed(2)),
       g: Number((s.g || 0).toFixed(2)),
@@ -1592,8 +1813,10 @@ export async function getRecordedGexZoneFrames(
   const todayEt = toEtTradingDateStr(nowMs);
   const defaultStartMs =
     clampedDays <= 0 ? Date.parse(`${todayEt}T00:00:00Z`) - 6 * 3_600_000 : nowMs - clampedDays * 86_400_000;
-  const fromMs = Number.isFinite(opts.fromMs) && (opts.fromMs as number) > 0 ? Math.max(defaultStartMs, opts.fromMs as number) : defaultStartMs;
-  const toMs = Number.isFinite(opts.toMs) && (opts.toMs as number) > fromMs ? (opts.toMs as number) : nowMs + 60_000;
+  const hasExplicitFrom = Number.isFinite(opts.fromMs) && (opts.fromMs as number) > 0;
+  const fromMs = hasExplicitFrom ? (opts.fromMs as number) : defaultStartMs;
+  const hasExplicitTo = Number.isFinite(opts.toMs) && (opts.toMs as number) > 0;
+  const toMs = hasExplicitTo ? Math.max(fromMs, opts.toMs as number) : nowMs + 60_000;
 
   // Kick off zero-cost automatic multi-year real archive backfill in background
   const backfillPromise = ensureHistoricalGexBackfill(spec.id, fetchDeribitHistoricalOptionGex);
@@ -1656,11 +1879,14 @@ export async function getRecordedGexZoneFrames(
       gamma_flip_nq: v.gamma_flip_nq ?? null,
       dex_call_wall_nq: dexCw,
       dex_put_wall_nq: dexPut,
-      strikes: v.gex_levels_top.slice(0, 42).map((r) => ({
-        s: Number(r.nq_strike.toFixed(2)),
-        g: Number(r.gex.toFixed(2)),
-        d: Number((r.dex || 0).toFixed(2)),
-      })),
+      strikes: [...v.gex_levels_top]
+        .sort((a, b) => Math.abs(a.nq_strike - v.spot) - Math.abs(b.nq_strike - v.spot))
+        .slice(0, 160)
+        .map((r) => ({
+          s: Number(r.nq_strike.toFixed(2)),
+          g: Number(r.gex.toFixed(2)),
+          d: Number((r.dex || 0).toFixed(2)),
+        })),
     });
   }
 
@@ -1749,8 +1975,8 @@ export async function getRecordedGexZoneFrames(
     net_dex: f.net_dex !== undefined ? Math.round(f.net_dex) : undefined,
     strikes: (f.strikes || [])
       .slice()
-      .sort((a, b) => Math.max(Math.abs(b.g), Math.abs(b.d || 0) * 0.25) - Math.max(Math.abs(a.g), Math.abs(a.d || 0) * 0.25))
-      .slice(0, 20)
+      .sort((a, b) => Math.abs(a.s - (f.spot || 0)) - Math.abs(b.s - (f.spot || 0)))
+      .slice(0, 120)
       .map((st) => ({
         s: Number(st.s.toFixed(2)),
         g: Math.round(st.g),
@@ -2291,8 +2517,26 @@ export async function getBacktestAvailability(
       }
     }
   }
+  const dukaDays = listCachedDukascopyDays(spec.id);
+  const alpacaOfDays = listCachedAlpacaOrderflowDays(spec.id);
+  const binAggDays = listCachedBinanceAggDays(spec.id);
+  const dukaSpec = getDukascopySpec(spec.id);
+  const alpacaOn = isAlpacaConfigured();
+
   for (const cd of cachedBacktestDays) {
     volumeDaysSet.add(cd);
+  }
+  for (const dd of dukaDays) {
+    volumeDaysSet.add(dd);
+    orderflowDaysSet.add(dd);
+  }
+  for (const ad of alpacaOfDays) {
+    volumeDaysSet.add(ad);
+    orderflowDaysSet.add(ad);
+  }
+  for (const bad of binAggDays) {
+    volumeDaysSet.add(bad);
+    orderflowDaysSet.add(bad);
   }
   const greeksDays = [...vaultDaysSet].sort();
   const volumeDays = [...volumeDaysSet].sort();
@@ -2300,10 +2544,10 @@ export async function getBacktestAvailability(
   const matchedDays = greeksDays.filter((d) => volumeDaysSet.has(d));
 
   const freeDataNote = crypto
-    ? 'BTC has 100% free zero-key Binance Vision 1m + aggTrades volume/orderflow (2017+) matched directly to Deribit options (2018+).'
+    ? `BTC has 100% free zero-key Binance Vision 1m + aggTrades volume/orderflow (2017+) matched directly to Deribit options (2018+). Synced locally: ${binAggDays.length} aggTrades day(s).`
     : isGold
-      ? 'GC matches GLD daily options with Yahoo Finance daily volume (2000+) and free Binance PAXGUSDT 1m + aggTrades orderflow (2020+).'
-      : `${spec.id} matches historical daily GEX/options (2008–2025+) with Yahoo/Stooq daily OHLCV+volume (2000+). Free zero-key intraday 5m/1m ends at ~60d/7d on Yahoo; add optional free Alpaca Basic key for 5m options back to Feb 2024.`;
+      ? `GC matches GLD daily options with Dukascopy XAUUSD tick proxy (${dukaSpec?.earliestDate || '2003-05-05'}+ · ${dukaDays.length} cached), Binance PAXGUSDT aggTrades (2020+ · ${binAggDays.length} cached), and free Alpaca IEX GLD trades+quotes (2016+ · ${alpacaOfDays.length} cached).${alpacaOn ? '' : ' Optional: add free Alpaca keys to enable IEX GLD import.'}`
+      : `${spec.id} matches daily GEX/options (2008–2025+) with Yahoo/Stooq daily (2000+), free zero-key Dukascopy tick proxy (${dukaSpec?.earliestDate || '2012'}+ · ${dukaDays.length} cached), and free Alpaca IEX ${spec.id === 'NQ' ? 'QQQ' : 'SPY'} trades+quotes (2016+ · ${alpacaOfDays.length} cached).${alpacaOn ? '' : ' Optional: add free Alpaca keys to unlock IEX import.'}`;
 
   return {
     symbol: spec.id,
@@ -2476,7 +2720,10 @@ export async function buildHistoricalGreeksTimelineRange(
         atm_theta: vault.atm_theta ?? Number(atm.theta.toFixed(2)),
         atm_vanna: vault.atm_vanna ?? Number(atm.vanna.toFixed(4)),
         atm_charm: vault.atm_charm ?? Number(atm.charm.toFixed(4)),
-        strike_rows: vault.gex_levels_top.slice(0, 48),
+        strike_rows: [...vault.gex_levels_top]
+          .sort((a, b) => Math.abs(a.nq_strike - vault.spot) - Math.abs(b.nq_strike - vault.spot))
+          .slice(0, 160)
+          .sort((a, b) => Math.abs(b.gex) - Math.abs(a.gex)),
       });
       continue;
     }
@@ -2515,7 +2762,10 @@ export async function buildHistoricalGreeksTimelineRange(
         atm_theta: Number(atm.theta.toFixed(2)),
         atm_vanna: Number(atm.vanna.toFixed(4)),
         atm_charm: Number(atm.charm.toFixed(4)),
-        strike_rows: archivedDayToStrikeRows(arch).slice(0, 48),
+        strike_rows: archivedDayToStrikeRows(arch)
+          .sort((a, b) => Math.abs(a.nq_strike - arch.spot) - Math.abs(b.nq_strike - arch.spot))
+          .slice(0, 160)
+          .sort((a, b) => Math.abs(b.gex) - Math.abs(a.gex)),
       });
       continue;
     }
@@ -2552,7 +2802,10 @@ export async function buildHistoricalGreeksTimelineRange(
         atm_theta: der.atmTheta,
         atm_vanna: der.atmVanna,
         atm_charm: der.atmCharm,
-        strike_rows: der.gexRows.slice(0, 48),
+        strike_rows: [...der.gexRows]
+          .sort((a, b) => Math.abs(a.nq_strike - der.spot) - Math.abs(b.nq_strike - der.spot))
+          .slice(0, 160)
+          .sort((a, b) => Math.abs(b.gex) - Math.abs(a.gex)),
       });
       continue;
     }

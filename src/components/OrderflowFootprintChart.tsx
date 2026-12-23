@@ -37,6 +37,14 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  getButterflyCloudMeta,
+  readSavedButterflyPair,
+  writeLocalButterflyPair,
+  type ButterflyCloudId,
+  type ButterflyCloudPair,
+} from '../lib/butterflyCloudPrefs';
+import { ButterflyCloudInlineSetup, ButterflyCloudSelectorInline } from './ButterflyCloudPicker';
+import {
   resolveActiveGexView,
   type BacktestChartMarker,
   type ChartOverlaySeries,
@@ -136,6 +144,14 @@ import {
   hexToRgba,
   type DisplayClusterRow,
 } from './chart/chartIndicators';
+import {
+  evaluatePineIndicator,
+  loadSavedPineIndicators,
+  parsePineHeader,
+  PINE_V5_TEMPLATES,
+  savePineIndicators,
+  type SavedPineIndicator,
+} from '../lib/pineV5Engine';
 
 export { CANDLE_COLORWAYS };
 export type { CandleColorway, ChartDrawing, ChartPositionZone, DepthHistoryFrame, FixedVpRange };
@@ -248,6 +264,7 @@ export interface OrderflowFootprintChartProps {
   domBids?: { price: number; size: number }[];
   domAsks?: { price: number; size: number }[];
   depthFrames?: DepthHistoryFrame[];
+  externalGexZoneFrames?: GexZoneFrame[];
   overlaySeries?: ChartOverlaySeries[];
   timezone?: ChartTimezone;
   onTimezoneChange?: (tz: ChartTimezone) => void;
@@ -447,7 +464,8 @@ export function OrderflowFootprintChart({
   domBids = EMPTY_DOM_LEVELS,
   domAsks = EMPTY_DOM_LEVELS,
   depthFrames = EMPTY_DEPTH_FRAMES,
-  overlaySeries = EMPTY_OVERLAY_SERIES,
+  externalGexZoneFrames,
+  overlaySeries: externalOverlaySeries = EMPTY_OVERLAY_SERIES,
   timezone: timezoneProp,
   onTimezoneChange,
   tradeMarkers = EMPTY_TRADE_MARKERS,
@@ -640,7 +658,7 @@ export function OrderflowFootprintChart({
       maxLevels: typeof raw?.maxLevels === 'number' ? Math.max(10, Math.min(200, raw.maxLevels)) : 120,
       minSizeFilter: typeof raw?.minSizeFilter === 'number' ? Math.max(0, raw.minSizeFilter) : 0,
       showPullStack: raw?.showPullStack ?? true,
-      showSpoofAlerts: raw?.showSpoofAlerts ?? true,
+      showSpoofAlerts: false,
     };
   });
   const [showTpoCol, setShowTpoCol] = useState<boolean>(() => Boolean(savedPrefs.showTpoCol));
@@ -669,6 +687,91 @@ export function OrderflowFootprintChart({
 
   // Indicators Suite + Custom Style
   const [indicatorsTab, setIndicatorsTab] = useState<IndicatorPanelView>('all');
+  // Custom PineScript v5 Indicators (shared with Auto Backtester via localStorage)
+  const [savedPineScripts, setSavedPineScripts] = useState<SavedPineIndicator[]>(() => loadSavedPineIndicators());
+  const [pineEditorId, setPineEditorId] = useState<string | null>(null);
+  const [pineEditorName, setPineEditorName] = useState<string>('');
+  const [pineEditorCode, setPineEditorCode] = useState<string>(PINE_V5_TEMPLATES[0].code);
+  const [pineEditorNotice, setPineEditorNotice] = useState<string | null>(null);
+  type GexStabilityCfg = {
+    spotPct: number;
+    wallPct: number;
+    netGexPct: number;
+    softRefreshSec: number;
+    softSpotPct: number;
+    softWallPct: number;
+    softNetGexPct: number;
+    checkIntervalSec: number;
+  };
+  const [gexStabCfg, setGexStabCfg] = useState<GexStabilityCfg>({
+    spotPct: 0.12,
+    wallPct: 0.10,
+    netGexPct: 6,
+    softRefreshSec: 45,
+    softSpotPct: 0.05,
+    softWallPct: 0.04,
+    softNetGexPct: 2.5,
+    checkIntervalSec: 3,
+  });
+  const [gexStabBusy, setGexStabBusy] = useState<boolean>(false);
+  const [gexStabNote, setGexStabNote] = useState<string>('');
+  const [gexStepStats, setGexStepStats] = useState<{ steps: number; total: number }>({ steps: 0, total: 0 });
+  const gexStepStatsRef = useRef<{ steps: number; total: number }>({ steps: 0, total: 0 });
+  const gexWallGateRef = useRef<{
+    key: string;
+    anchoredAtMs: number;
+    spot: number;
+    netGex: number;
+    cw: number | null;
+    pw: number | null;
+    flip: number | null;
+    rows: GexStrikeRow[];
+  } | null>(null);
+  const loadGexStabilityConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/gex/stability-config');
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.config) setGexStabCfg(data.config);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+  const saveGexStability = useCallback(async (patch: Partial<GexStabilityCfg> | { reset: true }) => {
+    setGexStabBusy(true);
+    setGexStabNote('');
+    // Immediately clear client locks and cached ribbons so the new preset takes effect on the next frame
+    touchLockRef.current = { sym: '', cw: null, pw: null, flip: null };
+    gexWallGateRef.current = null;
+    zoneSlicesCacheRef.current = null;
+    try {
+      const res = await fetch('/api/gex/stability-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.config) setGexStabCfg(data.config);
+        setGexStabNote('Saved — active now');
+      } else {
+        setGexStabNote('Save failed');
+      }
+    } catch {
+      setGexStabNote('Network error');
+    } finally {
+      setGexStabBusy(false);
+    }
+  }, []);
+  useEffect(() => {
+    void loadGexStabilityConfig();
+  }, [loadGexStabilityConfig]);
+  useEffect(() => {
+    if (indicatorsTab === 'gex') {
+      void loadGexStabilityConfig();
+    }
+  }, [indicatorsTab, loadGexStabilityConfig]);
   const [indicatorSearch, setIndicatorSearch] = useState<string>('');
   const [styleCfg, setStyleCfg] = useState<ChartStyleCfg>(() => {
     const raw = savedPrefs.styleCfg as Partial<ChartStyleCfg> | undefined;
@@ -834,11 +937,8 @@ export function OrderflowFootprintChart({
       lineStyle: raw?.lineStyle === 'solid' ? 'solid' : 'dashed',
     };
   });
-  const [gexDisplayMode, setGexDisplayMode] = useState<GexDisplayMode>(() =>
-    savedPrefs.gexDisplayMode === 'lines' || savedPrefs.gexDisplayMode === 'zones' || savedPrefs.gexDisplayMode === 'both'
-      ? savedPrefs.gexDisplayMode
-      : 'zones',
-  );
+  // GEX highlights (zone ribbons behind candles) removed per design: stick cleanly to right-hand strike lines + butterfly clouds.
+  const gexDisplayMode: GexDisplayMode = 'lines';
   const [gexLevelFilter, setGexLevelFilter] = useState<{
     showCw: boolean;
     showPw: boolean;
@@ -881,8 +981,6 @@ export function OrderflowFootprintChart({
       hiddenStrikes,
     };
   });
-  const gexDisplayModeRef = useRef<GexDisplayMode>(gexDisplayMode);
-  gexDisplayModeRef.current = gexDisplayMode;
   const showCountdownRef = useRef<boolean>(Boolean(styleCfg.showCountdown));
   showCountdownRef.current = Boolean(styleCfg.showCountdown);
   const [gexHistoricDays, setGexHistoricDays] = useState<number>(() => {
@@ -920,6 +1018,39 @@ export function OrderflowFootprintChart({
   );
 
   const [gexVisible, setGexVisible] = useState<boolean>(true);
+  const [localButterflyPair, setLocalButterflyPair] = useState<ButterflyCloudPair | null>(() =>
+    readSavedButterflyPair(cloudPrefs),
+  );
+  const activeButterflyPair = useMemo<ButterflyCloudPair | null>(
+    () => (cloudPrefs?.butterflyClouds ? readSavedButterflyPair(cloudPrefs) : localButterflyPair),
+    [cloudPrefs, localButterflyPair],
+  );
+  const handleButterflyPairChange = useCallback((next: ButterflyCloudPair) => {
+    setLocalButterflyPair(next);
+    writeLocalButterflyPair(next);
+    onCloudPrefsChangeRef.current?.({ butterflyClouds: next });
+  }, []);
+  const [wingHover, setWingHover] = useState<{
+    cloudId: ButterflyCloudId;
+    label: string;
+    metric: 'gex' | 'dex';
+    strike: number;
+    nqStrike: number;
+    putVal: number | null;
+    callVal: number | null;
+    netVal: number;
+    callOi: number;
+    putOi: number;
+    confPct: number | null;
+    isCw: boolean;
+    isPw: boolean;
+    isFlip: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [showGexLevelLines, setShowGexLevelLines] = useState<boolean>(() =>
+    typeof savedPrefs.showGexLevelLines === 'boolean' ? savedPrefs.showGexLevelLines : true,
+  );
   const [showWallLines, setShowWallLines] = useState<boolean>(() =>
     typeof savedPrefs.showWallLines === 'boolean' ? savedPrefs.showWallLines : true,
   );
@@ -1295,7 +1426,7 @@ export function OrderflowFootprintChart({
     };
   }, [replayActive, isExternalBacktestChart, baseDrawSym, candles.length > 0 ? candles[0].t : 0]);
 
-  // Sync GEX/DEX snapshot strictly to the active Replay candle timestamp
+  // Sync GEX/DEX snapshot strictly to the active Replay candle timestamp (preferring hydrated historical frames for instant zero-lag replay)
   useEffect(() => {
     if (!replayActive || isExternalBacktestChart) {
       setReplayGexSnap(null);
@@ -1303,6 +1434,76 @@ export function OrderflowFootprintChart({
     }
     const bar = activeCandles[activeCandles.length - 1];
     if (!bar) return;
+    const barTs = bar.T || bar.t;
+
+    // 1. Fast causal lookup in hydrated gexZoneFramesRef (live 1s, alpaca_5m, vault, eod_archive, deribit)
+    const frames = gexZoneFramesRef.current;
+    if (frames.length > 0) {
+      let lo = 0;
+      let hi = frames.length - 1;
+      let matchIdx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (frames[mid].t <= barTs) {
+          matchIdx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (matchIdx >= 0) {
+        const f = frames[matchIdx];
+        const ageMs = barTs - f.t;
+        const isIntraday =
+          f.feed === '15M' ||
+          f.source === '1s' ||
+          f.source === 'chain_refresh' ||
+          f.source === 'candle_close' ||
+          f.source === 'candle_mid' ||
+          f.source === 'alpaca_5m' ||
+          f.source === 'vault';
+        const isFreshEnough = isIntraday ? ageMs <= 4 * 3_600_000 : ageMs <= 36 * 3_600_000;
+        if (isFreshEnough && Array.isArray(f.strikes) && f.strikes.length > 0) {
+          const modeStr =
+            f.source === 'deribit'
+              ? 'deribit_flow'
+              : f.source === 'eod_archive'
+                ? 'eod_archive'
+                : 'vault_exact';
+          const srcLbl =
+            f.source === 'alpaca_5m'
+              ? 'Alpaca 5m Intraday Options'
+              : f.source === 'vault'
+                ? 'Recorded Vault Snapshot'
+                : f.source === 'deribit'
+                  ? 'Deribit Historical Flow'
+                  : f.source === 'eod_archive'
+                    ? 'EOD Option Archive'
+                    : 'Recorded Live Frame';
+          setReplayGexSnap({
+            call_wall_nq: f.call_wall_nq,
+            put_wall_nq: f.put_wall_nq,
+            gamma_flip_nq: f.gamma_flip_nq,
+            net_gex: f.net_gex,
+            net_dex: typeof f.net_dex === 'number' && Number.isFinite(f.net_dex) ? f.net_dex : null,
+            gex_levels_top: f.strikes.map((st) => ({
+              strike: st.s,
+              nq_strike: st.s,
+              gex: st.g,
+              dex: st.d ?? 0,
+              call_oi: 0,
+              put_oi: 0,
+              call_vol: 0,
+              put_vol: 0,
+            })),
+            source_label: srcLbl,
+            mode: modeStr,
+          });
+          return;
+        }
+      }
+    }
+
     const bucketKey = `${baseDrawSym}:${Math.floor(bar.t / 300_000)}`;
     const cached = replayGexCacheRef.current.get(bucketKey);
     if (cached) {
@@ -1581,6 +1782,7 @@ export function OrderflowFootprintChart({
       gexHistoricDays,
       sessionLevelsCfg,
       showFootprint: effectiveShowFootprint,
+      showGexLevelLines,
       showWallLines,
       showGexZones,
       showDexZones,
@@ -1635,6 +1837,7 @@ export function OrderflowFootprintChart({
     gexHistoricDays,
     sessionLevelsCfg,
     effectiveShowFootprint,
+    showGexLevelLines,
     showWallLines,
     showGexZones,
     showDexZones,
@@ -1985,35 +2188,22 @@ export function OrderflowFootprintChart({
     if (bookSig === lastLiveDomBookSigRef.current) return;
     lastLiveDomBookSigRef.current = bookSig;
 
-    // #21 Pull / Stack delta tracking & #24 Spoof/Pulled Wall alert capture
+    // #21 Pull / Stack delta tracking
     const nextDiff = new Map<string, number>();
-    const wallMin = Math.max(15, domCfg.labelMinSize);
-    for (const [k, v] of nextBids) {
-      const prevSz = domBookRef.current.bids.get(k)?.size ?? 0;
-      const d = v.size - prevSz;
-      if (Math.abs(d) >= 0.5) nextDiff.set(k, d);
-      if (v.size >= wallMin) domLastLargeSeenRef.current.set(k, { price: v.price, side: 'BID', size: v.size, atMs: nowMs });
-    }
-    for (const [k, prevV] of domBookRef.current.bids) {
-      const curSz = nextBids.get(k)?.size ?? 0;
-      if (prevV.size >= wallMin && curSz < prevV.size * 0.25 && curSpot > 0 && prevV.price < curSpot - 1e-4) {
-        spoofEventsRef.current.push({ id: `sp_${nowMs}_${k}`, price: prevV.price, side: 'BID', lostSize: Math.round(prevV.size - curSz), atMs: nowMs });
+    if (domCfg.showPullStack) {
+      for (const [k, v] of nextBids) {
+        const prevSz = domBookRef.current.bids.get(k)?.size ?? 0;
+        const d = v.size - prevSz;
+        if (Math.abs(d) >= 0.5) nextDiff.set(k, d);
       }
-    }
-    for (const [k, v] of nextAsks) {
-      const prevSz = domBookRef.current.asks.get(k)?.size ?? 0;
-      const d = v.size - prevSz;
-      if (Math.abs(d) >= 0.5) nextDiff.set(k, d);
-      if (v.size >= wallMin) domLastLargeSeenRef.current.set(k, { price: v.price, side: 'ASK', size: v.size, atMs: nowMs });
-    }
-    for (const [k, prevV] of domBookRef.current.asks) {
-      const curSz = nextAsks.get(k)?.size ?? 0;
-      if (prevV.size >= wallMin && curSz < prevV.size * 0.25 && curSpot > 0 && prevV.price > curSpot + 1e-4) {
-        spoofEventsRef.current.push({ id: `sp_${nowMs}_${k}`, price: prevV.price, side: 'ASK', lostSize: Math.round(prevV.size - curSz), atMs: nowMs });
+      for (const [k, v] of nextAsks) {
+        const prevSz = domBookRef.current.asks.get(k)?.size ?? 0;
+        const d = v.size - prevSz;
+        if (Math.abs(d) >= 0.5) nextDiff.set(k, d);
       }
     }
     domDiffMapRef.current = nextDiff;
-    spoofEventsRef.current = spoofEventsRef.current.filter((e) => nowMs - e.atMs <= 90_000).slice(-24);
+    spoofEventsRef.current = [];
 
     domBookRef.current.bids = nextBids;
     domBookRef.current.asks = nextAsks;
@@ -2037,7 +2227,7 @@ export function OrderflowFootprintChart({
       prev.bids === nextBids.size && prev.asks === nextAsks.size ? prev : { bids: nextBids.size, asks: nextAsks.size },
     );
     setDomRedrawTick((v) => (v + 1) & 0xffffff);
-  }, [domBids, domAsks, isReplayDomMode, isExternalBacktestChart, domCfg.labelMinSize, baseDrawSym]);
+  }, [domBids, domAsks, isReplayDomMode, isExternalBacktestChart, domCfg.showPullStack, baseDrawSym]);
 
   // Throttled 180ms Resting Order Sweep Loop (skips hidden tabs & closed markets, throttles UI badge updates)
   useEffect(() => {
@@ -2354,12 +2544,77 @@ export function OrderflowFootprintChart({
     const primaryEndMs = isStaticPrimary ? staticEndMs : delayedEndMs;
     const primaryRemMs = Math.max(0, primaryEndMs - effectiveRefMs);
 
-    // Touch-Lock Anti-Runaway Stabilizer: prevents 15m levels from hopping away right before spot touches them
+    // Live GEX Wall Gate driven directly by the user's Movement Thresholds preset
+    const cfgGateKey = `${baseDrawSym}|${gexStabCfg.spotPct}|${gexStabCfg.wallPct}|${gexStabCfg.netGexPct}|${gexStabCfg.softRefreshSec}|${gexStabCfg.softSpotPct}|${gexStabCfg.softWallPct}|${gexStabCfg.softNetGexPct}`;
+    let gatedCw = effCwInput;
+    let gatedPw = effPwInput;
+    let gatedFlip = effFlipInput;
+    let gatedRows = effSourceRows;
+    let gatedNetGex = effNetGexInput;
+
+    if (isLive && activeGexFeedMode !== 'static' && effSourceRows.length > 0) {
+      const prevGate = gexWallGateRef.current;
+      const nowGateMs = Date.now();
+      const isPureLivePreset = gexStabCfg.spotPct <= 0.02 && gexStabCfg.wallPct <= 0.02;
+      if (!prevGate || prevGate.key !== cfgGateKey || isPureLivePreset) {
+        gexWallGateRef.current = {
+          key: cfgGateKey,
+          anchoredAtMs: nowGateMs,
+          spot: curSpot,
+          netGex: effNetGexInput ?? 0,
+          cw: effCwInput,
+          pw: effPwInput,
+          flip: effFlipInput,
+          rows: effSourceRows,
+        };
+      } else {
+        const baseS = Math.max(prevGate.spot, curSpot, 1);
+        const spotPctMove = Math.abs(curSpot - prevGate.spot) / baseS;
+        const netPctMove = Math.abs((effNetGexInput ?? 0) - prevGate.netGex) / Math.max(Math.abs(prevGate.netGex), 1_000_000);
+        const wallPctDiff = (a: number | null, b: number | null) =>
+          a === null && b === null ? 0 : a === null || b === null ? 1 : Math.abs(a - b) / baseS;
+        const maxWallMove = Math.max(
+          wallPctDiff(effCwInput, prevGate.cw),
+          wallPctDiff(effPwInput, prevGate.pw),
+          wallPctDiff(effFlipInput, prevGate.flip),
+        );
+        const immHit =
+          (gexStabCfg.spotPct > 0 && spotPctMove >= gexStabCfg.spotPct / 100) ||
+          (gexStabCfg.wallPct > 0 && maxWallMove >= gexStabCfg.wallPct / 100) ||
+          (gexStabCfg.netGexPct > 0 && netPctMove >= gexStabCfg.netGexPct / 100);
+        const softHit =
+          nowGateMs - prevGate.anchoredAtMs >= gexStabCfg.softRefreshSec * 1000 &&
+          ((gexStabCfg.softSpotPct > 0 && spotPctMove >= gexStabCfg.softSpotPct / 100) ||
+            (gexStabCfg.softWallPct > 0 && maxWallMove >= gexStabCfg.softWallPct / 100) ||
+            (gexStabCfg.softNetGexPct > 0 && netPctMove >= gexStabCfg.softNetGexPct / 100));
+
+        if (immHit || softHit) {
+          gexWallGateRef.current = {
+            key: cfgGateKey,
+            anchoredAtMs: nowGateMs,
+            spot: curSpot,
+            netGex: effNetGexInput ?? 0,
+            cw: effCwInput,
+            pw: effPwInput,
+            flip: effFlipInput,
+            rows: effSourceRows,
+          };
+        } else {
+          gatedCw = prevGate.cw;
+          gatedPw = prevGate.pw;
+          gatedFlip = prevGate.flip;
+          gatedRows = prevGate.rows;
+          gatedNetGex = prevGate.netGex;
+        }
+      }
+    }
+
+    // Touch-Lock Anti-Runaway Stabilizer (skipped in Live preset so user gets immediate tracking when desired)
     if (touchLockRef.current.sym !== baseDrawSym) {
       touchLockRef.current = { sym: baseDrawSym, cw: null, pw: null, flip: null };
     }
-    const lockMult = gexTrailCfg.touchLockRadiusMult ?? 1.0;
-    const approxStep = Math.max(curSpot * 0.0022, 2);
+    const lockMult = gexStabCfg.spotPct <= 0.02 ? 0 : (gexTrailCfg.touchLockRadiusMult ?? 1.0);
+    const approxStep = Math.max(curSpot * Math.max(0.0005, gexStabCfg.wallPct / 100), 2);
     const lockEnter = approxStep * 1.15 * lockMult;
     const lockRelease = lockEnter * 1.85;
     const applyTouchLock = (prevLocked: number | null, incoming: number | null): number | null => {
@@ -2380,11 +2635,11 @@ export function OrderflowFootprintChart({
       return incoming;
     };
     const stabilizedDelayedCw =
-      activeGexFeedMode === 'static' ? null : applyTouchLock(touchLockRef.current.cw, effCwInput);
+      activeGexFeedMode === 'static' ? null : applyTouchLock(touchLockRef.current.cw, gatedCw);
     const stabilizedDelayedPw =
-      activeGexFeedMode === 'static' ? null : applyTouchLock(touchLockRef.current.pw, effPwInput);
+      activeGexFeedMode === 'static' ? null : applyTouchLock(touchLockRef.current.pw, gatedPw);
     const stabilizedDelayedFlip =
-      activeGexFeedMode === 'static' ? null : applyTouchLock(touchLockRef.current.flip, effFlipInput);
+      activeGexFeedMode === 'static' ? null : applyTouchLock(touchLockRef.current.flip, gatedFlip);
     touchLockRef.current.cw = stabilizedDelayedCw;
     touchLockRef.current.pw = stabilizedDelayedPw;
     touchLockRef.current.flip = stabilizedDelayedFlip;
@@ -2394,9 +2649,21 @@ export function OrderflowFootprintChart({
       effectiveRefMs,
       curSpot,
       activeView,
-      rows: activeRows,
-      delayedRows: activeGexFeedMode === 'static' ? [] : effSourceRows,
+      rows: activeGexFeedMode === 'static' ? activeRows : gatedRows,
+      delayedRows: activeGexFeedMode === 'static' ? [] : gatedRows,
       staticRows: activeGexFeedMode === 'delayed' ? [] : effStaticBaseline?.gex_levels_top || [],
+      allDelayedRows: gatedRows,
+      allStaticRows: effStaticBaseline?.gex_levels_top || [],
+      allDelayedWalls: {
+        cw: stabilizedDelayedCw,
+        pw: stabilizedDelayedPw,
+        flip: stabilizedDelayedFlip,
+      },
+      allStaticWalls: {
+        cw: effStaticBaseline?.call_wall_nq ?? null,
+        pw: effStaticBaseline?.put_wall_nq ?? null,
+        flip: effStaticBaseline?.gamma_flip_nq ?? null,
+      },
       delayedWalls:
         activeGexFeedMode === 'static'
           ? { cw: null, pw: null, flip: null, netGex: null, netDex: null }
@@ -2404,7 +2671,7 @@ export function OrderflowFootprintChart({
               cw: stabilizedDelayedCw,
               pw: stabilizedDelayedPw,
               flip: stabilizedDelayedFlip,
-              netGex: effNetGexInput,
+              netGex: gatedNetGex,
               netDex: effNetDexInput,
             },
       staticWalls:
@@ -2472,6 +2739,9 @@ export function OrderflowFootprintChart({
     premarketStatic,
     activeGexFeedMode,
     activeTz,
+    baseDrawSym,
+    gexTrailCfg.touchLockRadiusMult,
+    gexStabCfg,
   ]);
 
   // Keep latest candles + live GEX refs synchronized for 1s / midpoint / close capture
@@ -2555,6 +2825,42 @@ export function OrderflowFootprintChart({
     prevChainUpdatedMsRef.current = 0;
     setGexFramesVersion((v) => (v + 1) % 100000);
   }, [baseDrawSym]);
+
+  // Seed recorded GEX/DEX zone frames immediately when provided by Backtest session bundle
+  useEffect(() => {
+    if (!externalGexZoneFrames || !externalGexZoneFrames.length) return;
+    const map = new Map<string, GexZoneFrame>();
+    for (const f of gexZoneFramesRef.current) {
+      if (!f || !Number.isFinite(f.t)) continue;
+      map.set(`${f.feed}:${Math.floor(f.t / 1000)}`, f);
+    }
+    for (const f of externalGexZoneFrames) {
+      if (!f || !Number.isFinite(f.t) || !f.strikes?.length) continue;
+      const k = `${f.feed}:${Math.floor(f.t / 1000)}`;
+      const prev = map.get(k);
+      if (!prev || getGexSourceRank(f.source) >= getGexSourceRank(prev.source)) {
+        map.set(k, f);
+      }
+    }
+    const nextSorted = [...map.values()].sort((a, b) => a.t - b.t).slice(-12000);
+    gexZoneFramesRef.current = nextSorted;
+    const nextDaily = new Map<string, GexZoneFrame>();
+    for (const f of nextSorted) {
+      if (f.feed === 'DAILY' || f.source === 'eod_archive' || f.source === 'vault' || f.source === 'deribit') {
+        const dKey = getFuturesSessionDayKey(f.t);
+        const prevD = nextDaily.get(dKey);
+        if (!prevD || getGexSourceRank(f.source) >= getGexSourceRank(prevD.source)) {
+          nextDaily.set(dKey, f);
+        }
+      }
+    }
+    dailyFramesCacheRef.current = nextDaily;
+    setGexZoneFramesMeta({
+      count: nextSorted.length,
+      earliestIso: nextSorted.length ? new Date(nextSorted[0].t).toISOString().slice(0, 10) : null,
+    });
+    setGexFramesVersion((v) => (v + 1) % 100000);
+  }, [externalGexZoneFrames]);
 
   // Hydrate recorded time-sliced GEX & DEX frames (IDB + Server /api/gex/zones-history up to 20 years)
   // Enabled for BOTH live workspace AND historical Backtester (strictly causal <= endTs!)
@@ -2759,7 +3065,7 @@ export function OrderflowFootprintChart({
       const bars = activeCandlesLatestRef.current;
       const tfMs = timeframeDurationMs(timeframe);
       const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
-      const zonesVisibleNow = gexDisplayModeRef.current !== 'lines';
+      const zonesVisibleNow = false;
 
       const emitFeeds = (stampMs: number, source: GexZoneFrame['source'], bump: boolean) => {
         if ((effectiveGex15m || effectiveDex15m) && snap.delayedRows.length > 0) {
@@ -2996,6 +3302,35 @@ export function OrderflowFootprintChart({
       offset: indicatorBounds.offset,
     };
   }, [indicatorSlice, indicatorBounds.offset, rsiCfg]);
+
+  // Evaluate enabled custom PineScript v5 indicators and merge directly into chart overlaySeries
+  const pineOverlaySeries = useMemo(() => {
+    const enabled = savedPineScripts.filter((s) => s.enabled && s.code.trim());
+    if (!enabled.length || !indicatorSlice.length) return EMPTY_OVERLAY_SERIES;
+    const out: ChartOverlaySeries[] = [];
+    for (const sc of enabled) {
+      try {
+        const res = evaluatePineIndicator(sc.id, sc.code, indicatorSlice, {
+          netGex: liveGexContext.delayedWalls.netGex ?? 0,
+          netDex: liveGexContext.delayedWalls.netDex ?? 0,
+          callWall: liveGexContext.delayedWalls.cw ?? liveGexContext.staticWalls.cw,
+          putWall: liveGexContext.delayedWalls.pw ?? liveGexContext.staticWalls.pw,
+          gammaFlip: liveGexContext.delayedWalls.flip ?? liveGexContext.staticWalls.flip,
+          ivPct: 0,
+          vix: vixSpot ?? 0,
+        });
+        if (res.series.length) out.push(...res.series);
+      } catch {
+        // isolate faulty user script so chart never crashes
+      }
+    }
+    return out;
+  }, [savedPineScripts, indicatorSlice, liveGexContext, vixSpot]);
+
+  const overlaySeries = useMemo(
+    () => (pineOverlaySeries.length ? [...externalOverlaySeries, ...pineOverlaySeries] : externalOverlaySeries),
+    [externalOverlaySeries, pineOverlaySeries],
+  );
 
   const visibleWindow = useMemo(() => {
     const total = activeCandles.length;
@@ -3596,32 +3931,32 @@ export function OrderflowFootprintChart({
     );
 
     const allGex15mSel = selectAllVisibleLevels(
-      delayedSourceRows,
+      liveGexContext.allDelayedRows,
       'gex',
       '15M',
-      liveGexContext.delayedWalls.cw,
-      liveGexContext.delayedWalls.pw,
+      liveGexContext.allDelayedWalls.cw,
+      liveGexContext.allDelayedWalls.pw,
     );
     const allGexDailySel = selectAllVisibleLevels(
-      staticSourceRows,
+      liveGexContext.allStaticRows,
       'gex',
       'DAILY',
-      liveGexContext.staticWalls.cw,
-      liveGexContext.staticWalls.pw,
+      liveGexContext.allStaticWalls.cw,
+      liveGexContext.allStaticWalls.pw,
     );
     const allDex15mSel = selectAllVisibleLevels(
-      delayedSourceRows,
+      liveGexContext.allDelayedRows,
       'dex',
       '15M',
-      liveGexContext.delayedWalls.cw,
-      liveGexContext.delayedWalls.pw,
+      liveGexContext.allDelayedWalls.cw,
+      liveGexContext.allDelayedWalls.pw,
     );
     const allDexDailySel = selectAllVisibleLevels(
-      staticSourceRows,
+      liveGexContext.allStaticRows,
       'dex',
       'DAILY',
-      liveGexContext.staticWalls.cw,
-      liveGexContext.staticWalls.pw,
+      liveGexContext.allStaticWalls.cw,
+      liveGexContext.allStaticWalls.pw,
     );
 
     const gexOnlyZones: RejectionZone[] = [
@@ -3747,9 +4082,17 @@ export function OrderflowFootprintChart({
       const domRight = priceAxisX;
       const domLeft = domRight - domEdgeW;
       const tpoInnerMaxW = showTpoCol && plotW > 540 ? Math.min(64, Math.round(plotW * 0.075)) : 0;
-      const gexWingW = showGexDeltaCol && effectiveShowGex && plotW > 380 ? Math.min(156, Math.max(64, Math.round(plotW * (0.096 + zoomBoost * 0.056)))) : 0;
-      const dexWingW = showGexDeltaCol && effectiveShowDex && plotW > 380 ? Math.min(138, Math.max(56, Math.round(plotW * (0.084 + zoomBoost * 0.048)))) : 0;
-      const gexDexZeroX = domLeft - tpoInnerMaxW - dexWingW - 10;
+      // Exactly 2 user-selected Butterfly Clouds flush left of TPO/DOM — longer & wider like reference
+      const showTwoWings = showGexDeltaCol && gexVisible && plotW > 380;
+      const wingGap = showTwoWings ? 12 : 0;
+      const maxSingleWingW = Math.min(228, Math.floor((plotW * 0.44 - wingGap) * 0.5));
+      const wingTargetW = showTwoWings ? Math.max(96, Math.min(maxSingleWingW, Math.round(plotW * (0.155 + zoomBoost * 0.055)))) : 0;
+      const gexWingW = wingTargetW;
+      const dexWingW = wingTargetW;
+      // Wing 0 center = gexZeroX, Wing 1 center = dexZeroX
+      const dexZeroX = domLeft - tpoInnerMaxW - dexWingW * 0.5 - 8;
+      const gexZeroX = dexWingW > 0 ? dexZeroX - dexWingW * 0.5 - wingGap - gexWingW * 0.5 : domLeft - tpoInnerMaxW - gexWingW * 0.5 - 8;
+      const gexDexZeroX = gexWingW > 0 ? gexZeroX : dexZeroX;
 
       return {
         padLeft,
@@ -3772,6 +4115,8 @@ export function OrderflowFootprintChart({
         domRight,
         gexWingW,
         dexWingW,
+        gexZeroX,
+        dexZeroX,
         gexDexZeroX,
         candleLeft,
         candleRight,
@@ -5096,10 +5441,10 @@ export function OrderflowFootprintChart({
     const liveBarX = candleLeft + (activeCandles.length - 1 - visibleWindow.leftEdgeIndex) * colW;
     const fiveBarZoneStartX = Math.max(candleLeft, Math.min(candleRight - 10, liveBarX - 5 * colW));
 
-    // 2.8 GEX Display Displayer: Simple Lines vs Luminous Gamma Zones + Real Recorded Vault History
+    // 2.8 GEX Display: Toggleable horizontal strike lines (highlights/zones behind candles & historic H·CW/H·PW/H·FLIP lines removed)
     if (gexVisible) {
-      const renderLines = gexDisplayMode === 'lines' || gexDisplayMode === 'both';
-      const renderZones = gexDisplayMode === 'zones' || gexDisplayMode === 'both';
+      const renderLines = showGexLevelLines;
+      const renderZones = false;
       const gexRankSet = new Set(gexLevelFilter.ranks);
       const strikeHideTol = Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
       const isStrikeHidden = (px: number): boolean => {
@@ -5156,8 +5501,7 @@ export function OrderflowFootprintChart({
         gexHistoricDays > 0 && vaultHistoryDays.length > 0
           ? vaultHistoryDays.filter((pt) => pt.date !== curSessionDate && visDateRange.has(pt.date))
           : [];
-      const curSessionSpan = priorMatchedDays.length > 0 ? visDateRange.get(curSessionDate) : undefined;
-      const liveZoneLeftX = curSessionSpan ? Math.max(candleLeft, tsToX(curSessionSpan.minT) - colW * 0.45) : candleLeft;
+      const liveZoneLeftX = candleLeft;
 
       // A. Gapless Time-Sliced GEX & DEX Reaction Zones + Touch Interaction Markers + Wall/Flip Lines
       const showDexZoneLayer = effectiveShowDex && gexTrailCfg.showDexZones !== false;
@@ -5170,7 +5514,6 @@ export function OrderflowFootprintChart({
           !isExternalBacktestChart &&
           activeGexFeedMode !== 'static' &&
           liveGexContext.delayedRows.length > 0;
-        const liveSecBucket = !dragVp && marketOpen && canProjectLiveTrailing ? Math.floor(Date.now() / 1000) : 0;
         const sliceCacheKey = [
           symbol,
           timeframe,
@@ -5193,10 +5536,18 @@ export function OrderflowFootprintChart({
           liveGexContext.delayedRows.length,
           liveGexContext.staticRows.length,
           liveGexContext.rows.length,
-          liveGexContext.curSpot,
-          liveSecBucket,
-          liveGexContext.delayedWalls.netGex ?? 0,
-          liveGexContext.delayedWalls.netDex ?? 0,
+          liveGexContext.delayedWalls.cw ?? 0,
+          liveGexContext.delayedWalls.pw ?? 0,
+          liveGexContext.delayedWalls.flip ?? 0,
+          Math.round(liveGexContext.delayedWalls.netGex ?? 0),
+          Math.round(liveGexContext.delayedWalls.netDex ?? 0),
+          gexStabCfg.spotPct,
+          gexStabCfg.wallPct,
+          gexStabCfg.netGexPct,
+          gexStabCfg.softRefreshSec,
+          gexStabCfg.softSpotPct,
+          gexStabCfg.softWallPct,
+          gexStabCfg.softNetGexPct,
         ].join('|');
 
         let cachedZone = zoneSlicesCacheRef.current;
@@ -5359,6 +5710,74 @@ export function OrderflowFootprintChart({
           };
 
           const items: NonNullable<typeof zoneSlicesCacheRef.current>['items'] = [];
+          type MergedStrikeSlice = {
+            source: GexZoneFrame['source'];
+            t: number;
+            cw: number | null;
+            pw: number | null;
+            flip: number | null;
+            strikes: Array<{ s: number; g: number; d: number }>;
+          };
+
+          const buildLiveFallbackSlice = (): MergedStrikeSlice | null => {
+            const liveRows = [
+              ...(effectiveGex15m || effectiveDex15m ? liveGexContext.delayedRows : []),
+              ...(effectiveGexDaily || effectiveDexDaily || isExternalBacktestChart ? liveGexContext.staticRows : []),
+              ...(liveGexContext.delayedRows.length === 0 && liveGexContext.staticRows.length === 0 ? liveGexContext.rows : []),
+            ];
+            if (!liveRows.length) return null;
+            const sMap = new Map<number, { g: number; d: number }>();
+            for (const r of liveRows) {
+              const sk = Math.round(r.nq_strike * 100);
+              if (!sMap.has(sk)) sMap.set(sk, { g: r.gex, d: r.dex });
+            }
+            return {
+              source: '1s',
+              t: vis[vis.length - 1]?.t ?? Date.now(),
+              cw: effectiveGex15m ? liveGexContext.delayedWalls.cw : liveGexContext.staticWalls.cw ?? liveGexContext.effCallWall,
+              pw: effectiveGex15m ? liveGexContext.delayedWalls.pw : liveGexContext.staticWalls.pw ?? liveGexContext.effPutWall,
+              flip: effectiveGex15m ? liveGexContext.delayedWalls.flip : liveGexContext.staticWalls.flip ?? liveGexContext.effGammaFlip,
+              strikes: [...sMap.entries()].map(([sk, val]) => ({ s: sk / 100, g: val.g, d: val.d })),
+            };
+          };
+
+          const liveFallbackSlice = buildLiveFallbackSlice();
+
+          // Find earliest valid frame in visible window so leading blank bars are seamlessly backfilled (zero left-side holes)
+          let firstAvailableSlice: MergedStrikeSlice | null = null;
+          for (let bi = 0; bi < vis.length; bi++) {
+            const bf = framesByBar.get(bi);
+            if (bf && bf.length > 0) {
+              const m = buildMergedStrikes(bf, dailyFrameByDay.get(getFuturesSessionDayKey(vis[bi].t)));
+              if (m.strikes.length > 0) {
+                firstAvailableSlice = m;
+                break;
+              }
+            }
+            const df = dailyFrameByDay.get(getFuturesSessionDayKey(vis[bi].t));
+            if (df && df.strikes.length > 0) {
+              firstAvailableSlice = {
+                source: df.source,
+                t: df.t,
+                cw: df.call_wall_nq,
+                pw: df.put_wall_nq,
+                flip: df.gamma_flip_nq,
+                strikes: df.strikes.map((st) => ({ s: Math.round(st.s * 100) / 100, g: st.g, d: st.d ?? 0 })),
+              };
+              break;
+            }
+          }
+          if (!firstAvailableSlice && liveFallbackSlice) {
+            firstAvailableSlice = liveFallbackSlice;
+          }
+
+          let lastValidSlice: MergedStrikeSlice | null = firstAvailableSlice;
+          if (firstAvailableSlice) {
+            for (const st of firstAvailableSlice.strikes) {
+              noteDayPeak(getFuturesSessionDayKey(vis[0].t), st.g, st.d);
+            }
+          }
+
           for (let bi = 0; bi < vis.length; bi++) {
             const bar = vis[bi];
             const dayKey = getFuturesSessionDayKey(bar.t);
@@ -5390,7 +5809,7 @@ export function OrderflowFootprintChart({
                     call_wall_nq: liveGexContext.delayedWalls.cw,
                     put_wall_nq: liveGexContext.delayedWalls.pw,
                     gamma_flip_nq: liveGexContext.delayedWalls.flip,
-                    strikes: liveGexContext.delayedRows.slice(0, 48).map((r) => ({ s: r.nq_strike, g: r.gex, d: r.dex })),
+                    strikes: liveGexContext.delayedRows.slice(0, 160).map((r) => ({ s: r.nq_strike, g: r.gex, d: r.dex })),
                   };
                   const existingAtLive = bySub.get(liveSubIdx);
                   if (existingAtLive) existingAtLive.push(liveTrailFrame);
@@ -5400,10 +5819,13 @@ export function OrderflowFootprintChart({
               }
 
               const subIndices = [...bySub.keys()].sort((a, b) => a - b);
+              let pushedForBar = false;
               for (let si = 0; si < subIndices.length; si++) {
                 const subIdx = subIndices[si];
                 const merged = buildMergedStrikes(bySub.get(subIdx)!, dayDailyFrame);
                 if (!merged.strikes.length) continue;
+                pushedForBar = true;
+                lastValidSlice = merged;
                 const nextSubIdx = si + 1 < subIndices.length ? subIndices[si + 1] : subColsPerBar;
                 items.push({
                   barIdx: bi,
@@ -5419,18 +5841,8 @@ export function OrderflowFootprintChart({
                   strikes: merged.strikes,
                 });
               }
-            } else if (bi === vis.length - 1 && liveGexContext.rows.length > 0 && (!endTs || dayKey === curSessionDate || isExternalBacktestChart)) {
-              const liveRows = [
-                ...(effectiveGex15m || effectiveDex15m ? liveGexContext.delayedRows : []),
-                ...(effectiveGexDaily || effectiveDexDaily || isExternalBacktestChart ? liveGexContext.staticRows : []),
-                ...(liveGexContext.delayedRows.length === 0 && liveGexContext.staticRows.length === 0 ? liveGexContext.rows : []),
-              ];
-              if (liveRows.length > 0) {
-                const sMap = new Map<number, { g: number; d: number }>();
-                for (const r of liveRows) {
-                  const sk = Math.round(r.nq_strike * 100);
-                  if (!sMap.has(sk)) sMap.set(sk, { g: r.gex, d: r.dex });
-                }
+              if (!pushedForBar && lastValidSlice) {
+                for (const st of lastValidSlice.strikes) noteDayPeak(dayKey, st.g, st.d);
                 items.push({
                   barIdx: bi,
                   isFirstSub: true,
@@ -5438,18 +5850,44 @@ export function OrderflowFootprintChart({
                   subFrac1: 1,
                   t: bar.t,
                   dayKey,
-                  source: '1s',
-                  cw: effectiveGex15m ? liveGexContext.delayedWalls.cw : liveGexContext.staticWalls.cw ?? liveGexContext.effCallWall,
-                  pw: effectiveGex15m ? liveGexContext.delayedWalls.pw : liveGexContext.staticWalls.pw ?? liveGexContext.effPutWall,
-                  flip: effectiveGex15m ? liveGexContext.delayedWalls.flip : liveGexContext.staticWalls.flip ?? liveGexContext.effGammaFlip,
-                  strikes: [...sMap.entries()].map(([sk, val]) => ({ s: sk / 100, g: val.g, d: val.d })),
+                  source: lastValidSlice.source,
+                  cw: lastValidSlice.cw,
+                  pw: lastValidSlice.pw,
+                  flip: lastValidSlice.flip,
+                  strikes: lastValidSlice.strikes,
                 });
               }
+            } else if (bi === vis.length - 1 && liveFallbackSlice && (!endTs || dayKey === curSessionDate || isExternalBacktestChart)) {
+              lastValidSlice = liveFallbackSlice;
+              for (const st of liveFallbackSlice.strikes) noteDayPeak(dayKey, st.g, st.d);
+              items.push({
+                barIdx: bi,
+                isFirstSub: true,
+                subFrac0: 0,
+                subFrac1: 1,
+                t: bar.t,
+                dayKey,
+                source: liveFallbackSlice.source,
+                cw: liveFallbackSlice.cw,
+                pw: liveFallbackSlice.pw,
+                flip: liveFallbackSlice.flip,
+                strikes: liveFallbackSlice.strikes,
+              });
             } else if (
               dayDailyFrame &&
               dayDailyFrame.strikes.length > 0 &&
               (dayKey !== curSessionDate || activeGexFeedMode === 'static' || isExternalBacktestChart)
             ) {
+              const dfStrikes = dayDailyFrame.strikes.map((st) => ({ s: Math.round(st.s * 100) / 100, g: st.g, d: st.d ?? 0 }));
+              lastValidSlice = {
+                source: dayDailyFrame.source,
+                t: dayDailyFrame.t,
+                cw: dayDailyFrame.call_wall_nq,
+                pw: dayDailyFrame.put_wall_nq,
+                flip: dayDailyFrame.gamma_flip_nq,
+                strikes: dfStrikes,
+              };
+              for (const st of dfStrikes) noteDayPeak(dayKey, st.g, st.d);
               items.push({
                 barIdx: bi,
                 isFirstSub: true,
@@ -5461,16 +5899,110 @@ export function OrderflowFootprintChart({
                 cw: dayDailyFrame.call_wall_nq,
                 pw: dayDailyFrame.put_wall_nq,
                 flip: dayDailyFrame.gamma_flip_nq,
-                strikes: dayDailyFrame.strikes.map((st) => ({ s: st.s, g: st.g, d: st.d ?? 0 })),
+                strikes: dfStrikes,
+              });
+            } else if (lastValidSlice && lastValidSlice.strikes.length > 0) {
+              // Fill every blank/unrecorded candle bar cleanly with the nearest valid GEX/DEX slice so there are zero visual holes
+              for (const st of lastValidSlice.strikes) noteDayPeak(dayKey, st.g, st.d);
+              items.push({
+                barIdx: bi,
+                isFirstSub: true,
+                subFrac0: 0,
+                subFrac1: 1,
+                t: bar.t,
+                dayKey,
+                source: lastValidSlice.source,
+                cw: lastValidSlice.cw,
+                pw: lastValidSlice.pw,
+                flip: lastValidSlice.flip,
+                strikes: lastValidSlice.strikes,
               });
             }
+          }
+
+          // Apply the user's Movement Thresholds live across the visible ribbon sequence so presets immediately transform the chart
+          let stabilizedItems = items;
+          let stepCount = 0;
+          if (items.length > 1) {
+            const spotT = gexStabCfg.spotPct / 100;
+            const wallT = gexStabCfg.wallPct / 100;
+            const netT = gexStabCfg.netGexPct / 100;
+            const softSpotT = gexStabCfg.softSpotPct / 100;
+            const softWallT = gexStabCfg.softWallPct / 100;
+            const softNetT = gexStabCfg.softNetGexPct / 100;
+            const softMs = gexStabCfg.softRefreshSec * 1000;
+            const isPureLiveRibbon = spotT <= 0 && wallT <= 0 && netT <= 0;
+
+            const sumAbsGex = (strikes: Array<{ g: number }>) => {
+              let total = 0;
+              for (let si = 0; si < strikes.length; si++) total += Math.abs(strikes[si].g || 0);
+              return total;
+            };
+            const movedBy = (a: number | null, b: number | null, base: number, pct: number) => {
+              if (a === null && b === null) return false;
+              if (a === null || b === null) return true;
+              return Math.abs(a - b) / Math.max(base, 1) >= pct;
+            };
+
+            let anchorItem = items[0];
+            let anchorSpot = vis[anchorItem.barIdx]?.c || spotRefWall || 1;
+            let anchorNet = Math.max(sumAbsGex(anchorItem.strikes), 1);
+            stabilizedItems = [anchorItem];
+
+            for (let ii = 1; ii < items.length; ii++) {
+              const cur = items[ii];
+              const curSpot = vis[cur.barIdx]?.c || anchorSpot;
+              const baseS = Math.max(anchorSpot, curSpot, 1);
+              const spotShift = Math.abs(curSpot - anchorSpot) / baseS;
+              const curNet = sumAbsGex(cur.strikes);
+              const netShift = Math.abs(curNet - anchorNet) / anchorNet;
+              const wallChanged =
+                cur.cw !== anchorItem.cw || cur.pw !== anchorItem.pw || cur.flip !== anchorItem.flip;
+              const imm =
+                isPureLiveRibbon ||
+                (spotT > 0 && spotShift >= spotT) ||
+                (netT > 0 && netShift >= netT) ||
+                (wallT > 0 &&
+                  (movedBy(cur.cw, anchorItem.cw, baseS, wallT) ||
+                    movedBy(cur.pw, anchorItem.pw, baseS, wallT) ||
+                    movedBy(cur.flip, anchorItem.flip, baseS, wallT)));
+              const soft =
+                !isPureLiveRibbon &&
+                cur.t - anchorItem.t >= softMs &&
+                ((softSpotT > 0 && spotShift >= softSpotT) ||
+                  (softNetT > 0 && netShift >= softNetT) ||
+                  (softWallT > 0 &&
+                    (movedBy(cur.cw, anchorItem.cw, baseS, softWallT) ||
+                      movedBy(cur.pw, anchorItem.pw, baseS, softWallT) ||
+                      movedBy(cur.flip, anchorItem.flip, baseS, softWallT))));
+              if (imm || soft) {
+                if (wallChanged || spotShift > 0.0001 || netShift > 0.005) stepCount += 1;
+                anchorItem = cur;
+                anchorSpot = curSpot;
+                anchorNet = Math.max(curNet, 1);
+                stabilizedItems.push(cur);
+              } else {
+                stabilizedItems.push({
+                  ...cur,
+                  source: anchorItem.source,
+                  cw: anchorItem.cw,
+                  pw: anchorItem.pw,
+                  flip: anchorItem.flip,
+                  strikes: anchorItem.strikes,
+                });
+              }
+            }
+          }
+          if (gexStepStatsRef.current.steps !== stepCount || gexStepStatsRef.current.total !== items.length) {
+            gexStepStatsRef.current = { steps: stepCount, total: items.length };
+            queueMicrotask(() => setGexStepStats({ steps: stepCount, total: items.length }));
           }
 
           cachedZone = {
             key: sliceCacheKey,
             dayPeakGexMap: dayPeakGexMapLocal,
             dayPeakDexMap: dayPeakDexMapLocal,
-            items,
+            items: stabilizedItems,
           };
           zoneSlicesCacheRef.current = cachedZone;
         }
@@ -5647,10 +6179,11 @@ export function OrderflowFootprintChart({
               else allowGexBand = gRankOk && (st.g >= 0 ? gexLevelFilter.showGexPos : gexLevelFilter.showGexNeg);
             }
             const gNorm = allowGexBand ? Math.min(1, Math.abs(st.g) / dayPeakGex) : 0;
-            if (gNorm >= 0.035) {
+            const sKey = Math.round(st.s * 100);
+            if (gNorm >= 0.015) {
               const isPos = st.g >= 0;
               const lum = Math.pow(gNorm, 0.78);
-              const alpha = 0.06 + lum * 0.62;
+              const alpha = 0.05 + lum * 0.62;
               const gHex = isPos
                 ? gNorm >= 0.8
                   ? '#6ee7b7'
@@ -5663,13 +6196,13 @@ export function OrderflowFootprintChart({
                     ? '#f87171'
                     : '#ef4444';
 
-              pushHeatRect(0, st.s, sl.x0, sl.x1, yTop, bandH, gHex, alpha * 0.42);
+              pushHeatRect(0, sKey, sl.x0, sl.x1, yTop, bandH, gHex, alpha * 0.42);
 
               const coreH = Math.max(2, bandH * 0.54);
-              pushHeatRect(1, st.s, sl.x0, sl.x1, yMid - coreH * 0.5, coreH, gHex, alpha);
+              pushHeatRect(1, sKey, sl.x0, sl.x1, yMid - coreH * 0.5, coreH, gHex, alpha);
 
               if (gNorm >= 0.68) {
-                pushHeatRect(2, st.s, sl.x0, sl.x1, yMid - 1, 2, isPos ? '#a7f3d0' : '#fecaca', Math.min(0.96, 0.4 + gNorm * 0.54));
+                pushHeatRect(2, sKey, sl.x0, sl.x1, yMid - 1, 2, isPos ? '#a7f3d0' : '#fecaca', Math.min(0.96, 0.4 + gNorm * 0.54));
               }
             }
 
@@ -5681,10 +6214,10 @@ export function OrderflowFootprintChart({
               allowDexBand = dRankOk && (st.d >= 0 ? gexLevelFilter.showDexPos : gexLevelFilter.showDexNeg);
             }
             const dNorm = allowDexBand ? Math.min(1, Math.abs(st.d) / dayPeakDex) : 0;
-            if (dNorm >= 0.05) {
+            if (dNorm >= 0.02) {
               const isPosDex = st.d >= 0;
               const dLum = Math.pow(dNorm, 0.8);
-              const dAlpha = 0.06 + dLum * 0.52;
+              const dAlpha = 0.05 + dLum * 0.52;
               const dHex = isPosDex
                 ? dNorm >= 0.78
                   ? '#7dd3fc'
@@ -5692,15 +6225,15 @@ export function OrderflowFootprintChart({
                 : dNorm >= 0.78
                   ? '#c4b5fd'
                   : '#a78bfa';
-              if (gNorm >= 0.035) {
+              if (gNorm >= 0.015) {
                 const subH = Math.max(2, Math.min(6, bandH * 0.28));
-                pushHeatRect(4, st.s, sl.x0, sl.x1, yTop + bandH - subH, subH, dHex, Math.min(0.88, dAlpha + 0.14));
+                pushHeatRect(4, sKey, sl.x0, sl.x1, yTop + bandH - subH, subH, dHex, Math.min(0.88, dAlpha + 0.14));
               } else {
                 const dexBandH = Math.max(4, Math.min(28, rawH * 0.88));
                 const dexTop = yMid - dexBandH * 0.5;
-                pushHeatRect(3, st.s, sl.x0, sl.x1, dexTop, dexBandH, dHex, dAlpha * 0.42);
+                pushHeatRect(3, sKey, sl.x0, sl.x1, dexTop, dexBandH, dHex, dAlpha * 0.42);
                 const dexCoreH = Math.max(2, dexBandH * 0.52);
-                pushHeatRect(4, st.s, sl.x0, sl.x1, yMid - dexCoreH * 0.5, dexCoreH, dHex, dAlpha);
+                pushHeatRect(4, sKey, sl.x0, sl.x1, yMid - dexCoreH * 0.5, dexCoreH, dHex, dAlpha);
               }
             }
           }
@@ -5719,136 +6252,6 @@ export function OrderflowFootprintChart({
           }
         }
         ctx.globalAlpha = 1;
-
-        // Draw Scattered / Stepped Reliable Call Wall, Put Wall & Gamma Flip tracking lines synced to GEX refreshes (Lines / Both modes only)
-        if (renderLines && showWallLines && slices.length > 0) {
-          const maxBridgeMs = Math.max(tfDurMs * 4, 180_000);
-          const drawScatteredSeries = (
-            accessor: (sl: RenderedSlice) => number | null,
-            strokeColor: string,
-            labelPrefix: string,
-            dash: number[],
-          ) => {
-            ctx.save();
-            ctx.strokeStyle = strokeColor;
-            ctx.lineWidth = 1.5;
-            ctx.globalAlpha = 0.92;
-            ctx.setLineDash(dash);
-
-            let prevPt: { x: number; y: number; t: number; val: number } | null = null;
-            let started = false;
-
-            const flushStroke = () => {
-              if (started) {
-                ctx.stroke();
-                started = false;
-              }
-            };
-
-            ctx.beginPath();
-            for (const sl of slices) {
-              const val = accessor(sl);
-              if (val === null || !Number.isFinite(val) || val < chartStats.minP || val > chartStats.maxP) {
-                flushStroke();
-                prevPt = null;
-                ctx.beginPath();
-                continue;
-              }
-              const py = Math.max(padTop + 4, Math.min(padTop + plotH - 4, priceToY(val)));
-              if (!prevPt || sl.t - prevPt.t > maxBridgeMs) {
-                flushStroke();
-                ctx.beginPath();
-                ctx.moveTo(sl.x0, py);
-                ctx.lineTo(sl.x1, py);
-                started = true;
-              } else {
-                ctx.lineTo(sl.x0, prevPt.y);
-                ctx.lineTo(sl.x0, py);
-                ctx.lineTo(sl.x1, py);
-              }
-              prevPt = { x: sl.xMid, y: py, t: sl.t, val };
-            }
-            flushStroke();
-
-            ctx.setLineDash([]);
-            ctx.fillStyle = strokeColor;
-            ctx.beginPath();
-            let lastDotX = Number.NEGATIVE_INFINITY;
-            for (const sl of slices) {
-              if (sl.source === '1s') continue;
-              const val = accessor(sl);
-              if (val === null || !Number.isFinite(val) || val < chartStats.minP || val > chartStats.maxP) continue;
-              if (sl.xMid - lastDotX < 2.5) continue;
-              const py = priceToY(val);
-              ctx.moveTo(sl.xMid + 2.2, py);
-              ctx.arc(sl.xMid, py, 2.2, 0, Math.PI * 2);
-              lastDotX = sl.xMid;
-            }
-            ctx.fill();
-
-            if (prevPt) {
-              const txt = `${labelPrefix} ${fmtAxisPrice(prevPt.val)}`;
-              ctx.font = 'bold 9.5px ui-monospace, SFMono-Regular, monospace';
-              const tw = ctx.measureText(txt).width;
-              const bx = Math.max(candleLeft + 8, Math.min(rayRightX - tw - 14, prevPt.x - tw * 0.5));
-              const by = Math.max(padTop + 3, Math.min(padTop + plotH - 18, prevPt.y - 18));
-              ctx.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(9,13,21,0.90)';
-              ctx.fillRect(bx, by, tw + 10, 15);
-              ctx.strokeStyle = strokeColor;
-              ctx.lineWidth = 1;
-              ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 14);
-              ctx.fillStyle = strokeColor;
-              ctx.textAlign = 'left';
-              ctx.textBaseline = 'middle';
-              ctx.fillText(txt, bx + 5, by + 7.5);
-            }
-            ctx.restore();
-          };
-
-          if (gexLevelFilter.showCw) drawScatteredSeries((sl) => sl.cw, isLight ? '#059669' : '#34d399', 'CW', []);
-          if (gexLevelFilter.showPw) drawScatteredSeries((sl) => sl.pw, isLight ? '#dc2626' : '#fb7185', 'PW', []);
-          if (gexLevelFilter.showFlip) drawScatteredSeries((sl) => sl.flip, isLight ? '#d97706' : '#fbbf24', 'FLIP', [4, 3]);
-        }
-
-        // Rightmost live buildup badges in Zones mode (only when right-side GEX|DEX butterfly isn't already visible)
-        if (slices.length > 0 && showWallLines && gexDisplayMode === 'zones' && !(showGexDeltaCol && (gexWingW > 0 || dexWingW > 0))) {
-          const lastSlice = slices[slices.length - 1];
-          const dayPeak = Math.max(dayPeakGexMap.get(lastSlice.dayKey) || 1, 1);
-          const topStrikes = [...lastSlice.strikes]
-            .sort((a, b) => Math.abs(b.g) - Math.abs(a.g))
-            .filter((st, idx) => {
-              if (isFilterAllDefault) return idx < 4;
-              if (isStrikeHidden(st.s)) return false;
-              if (!gexRankSet.has(idx + 1 >= 7 ? 7 : idx + 1)) return false;
-              return st.g >= 0 ? gexLevelFilter.showGexPos : gexLevelFilter.showGexNeg;
-            })
-            .slice(0, 4);
-          const labelYs: number[] = [];
-          for (const st of topStrikes) {
-            const norm = Math.abs(st.g) / dayPeak;
-            if (norm < 0.35 || st.s < chartStats.minP || st.s > chartStats.maxP) continue;
-            const yMid = priceToY(st.s);
-            if (yMid < padTop + 14 || yMid > padTop + plotH - 14) continue;
-            if (labelYs.some((uy) => Math.abs(uy - yMid) < 17)) continue;
-            labelYs.push(yMid);
-            const gexM = st.g / 1_000_000;
-            const isPos = st.g >= 0;
-            const txt = `${gexM >= 0 ? '+' : ''}${gexM.toFixed(1)}M @ ${fmtAxisPrice(st.s)}`;
-            ctx.font = 'bold 9.5px ui-monospace, SFMono-Regular, monospace';
-            const tw = ctx.measureText(txt).width;
-            const bx = Math.max(candleLeft + 8, rayRightX - tw - 16);
-            const by = Math.max(padTop + 2, Math.min(padTop + plotH - 17, yMid - 7.5));
-            ctx.fillStyle = isLight ? 'rgba(255,255,255,0.9)' : 'rgba(9,13,21,0.88)';
-            ctx.fillRect(bx, by, tw + 10, 15);
-            ctx.strokeStyle = isPos ? 'rgba(52, 211, 153, 0.78)' : 'rgba(248, 113, 113, 0.78)';
-            ctx.lineWidth = 1;
-            ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 14);
-            ctx.fillStyle = isPos ? (isLight ? '#047857' : '#6ee7b7') : isLight ? '#b91c1c' : '#fca5a5';
-            ctx.textAlign = 'left';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(txt, bx + 5, by + 7.5);
-          }
-        }
         ctx.restore();
       }
 
@@ -5987,46 +6390,6 @@ export function OrderflowFootprintChart({
             1.15,
             0.62,
           );
-        }
-      }
-
-      // Historic Recorded Vault Daily Levels (STRICTLY real Vault snapshots — zero fake fallback)
-      if (renderLines && priorMatchedDays.length > 0 && showGexZones) {
-        for (const pt of priorMatchedDays) {
-          const spanDay = visDateRange.get(pt.date);
-          if (!spanDay) continue;
-          const x0 = Math.max(candleLeft, tsToX(spanDay.minT) - colW * 0.45);
-          const x1 = Math.min(rayRightX, tsToX(spanDay.maxT) + colW * 0.45);
-          if (x1 <= x0 + 6) continue;
-          const linesSpec: Array<{ p: number | null; lbl: string; col: string; dash: number[]; show: boolean }> = [
-            { p: pt.call_wall_nq, lbl: 'H·CW', col: '#10b981', dash: [], show: gexLevelFilter.showCw },
-            { p: pt.put_wall_nq, lbl: 'H·PW', col: '#ef4444', dash: [], show: gexLevelFilter.showPw },
-            { p: pt.gamma_flip_nq, lbl: 'H·FLIP', col: '#94a3b8', dash: [4, 4], show: gexLevelFilter.showFlip },
-          ];
-          for (const ls of linesSpec) {
-            if (!ls.show || ls.p === null || !Number.isFinite(ls.p) || ls.p < chartStats.minP || ls.p > chartStats.maxP) continue;
-            const ly = Math.round(priceToY(ls.p)) + 0.5;
-            if (ly < padTop + 6 || ly > padTop + plotH - 6) continue;
-            ctx.save();
-            ctx.strokeStyle = ls.col;
-            ctx.lineWidth = 1.15;
-            ctx.globalAlpha = 0.62;
-            if (ls.dash.length) ctx.setLineDash(ls.dash);
-            ctx.beginPath();
-            ctx.moveTo(x0, ly);
-            ctx.lineTo(x1, ly);
-            ctx.stroke();
-            if (showWallLines && x1 - x0 >= 58) {
-              ctx.setLineDash([]);
-              ctx.globalAlpha = 0.9;
-              ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-              ctx.fillStyle = ls.col;
-              ctx.textAlign = 'left';
-              ctx.textBaseline = 'bottom';
-              ctx.fillText(`${ls.lbl} ${fmtAxisPrice(ls.p)}`, x0 + 3, ly - 2);
-            }
-            ctx.restore();
-          }
         }
       }
 
@@ -7751,33 +8114,14 @@ export function OrderflowFootprintChart({
       ctx.restore();
     }
 
-    // 6b. Right Floating Split Butterfly: GEX (left wing, Red/Green) | DEX (right wing, Cyan/Violet)
-    if (showGexDeltaCol && (gexWingW > 0 || dexWingW > 0)) {
-      const spotRef = (!replayActive && liveSpot > 0 ? liveSpot : vis[vis.length - 1]?.c) || 0;
-      const wallTol = Math.max(sideProfiles.binStep * 0.45, spotRef * 0.00045, 0.25);
+    // 6b. Right Floating Dual Butterfly Clouds (EXACTLY 2 user-selected clouds — thinner, longer bars, ZERO text/numbers; hover for data)
+    if (showGexDeltaCol && gexVisible && activeButterflyPair && gexWingW > 0 && dexWingW > 0) {
+      const PUT_COL = '#a855f7'; // Purple (Put Gamma / - Delta)
+      const CALL_COL = '#fcd34d'; // Warm gold/cream (Call Gamma / + Delta)
+      const NET_COL = '#e11d48'; // Crimson/pink (Net Gamma / Net Delta)
 
-      ctx.save();
-      ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.35)' : 'rgba(148, 163, 184, 0.35)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(gexDexZeroX) + 0.5, padTop + 18);
-      ctx.lineTo(Math.round(gexDexZeroX) + 0.5, padTop + plotH - 6);
-      ctx.stroke();
-
-      // Unboxed, quiet monospace wing titles aligned beside the centerline
-      ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-      ctx.textBaseline = 'middle';
-      if (gexWingW > 0) {
-        ctx.textAlign = 'right';
-        ctx.fillStyle = isLight ? 'rgba(4, 120, 87, 0.85)' : 'rgba(52, 211, 153, 0.85)';
-        ctx.fillText('← GEX', gexDexZeroX - 6, padTop + 10);
-      }
-      if (dexWingW > 0) {
-        ctx.textAlign = 'left';
-        ctx.fillStyle = isLight ? 'rgba(2, 132, 199, 0.85)' : 'rgba(56, 189, 248, 0.85)';
-        ctx.fillText('DEX →', gexDexZeroX + 6, padTop + 10);
-      }
-      ctx.restore();
+      const wing0ZeroX = layout.gexZeroX;
+      const wing1ZeroX = layout.dexZeroX;
 
       const gexBaseRankSet = new Set(gexLevelFilter.ranks);
       const wingStrikeHideTol = Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
@@ -7802,179 +8146,101 @@ export function OrderflowFootprintChart({
         }
         return rankOk && (entry.row.dex >= 0 ? gexLevelFilter.showDexPos : gexLevelFilter.showDexNeg);
       };
-      const gexBaseBars = [
-        ...(effectiveGexDaily ? sideProfiles.allGexDailyRows : []),
-        ...(effectiveGex15m ? sideProfiles.allGex15mRows : []),
-      ].filter((e) => allowWingEntry(e, 'gex'));
-      const dexBaseBars = [
-        ...(effectiveDexDaily ? sideProfiles.allDexDailyRows : []),
-        ...(effectiveDex15m ? sideProfiles.allDex15mRows : []),
-      ].filter((e) => allowWingEntry(e, 'dex'));
 
-      const gexUniqueCount = new Set(gexBaseBars.map((e) => e.row.nq_strike)).size;
-      const dexUniqueCount = new Set(dexBaseBars.map((e) => e.row.nq_strike)).size;
-      const sampleCount = Math.max(gexUniqueCount, dexUniqueCount, 8);
+      const rowsForCloudId = (id: ButterflyCloudId) => {
+        const meta = getButterflyCloudMeta(id);
+        const raw =
+          id === '15m_gex'
+            ? sideProfiles.allGex15mRows
+            : id === 'daily_gex'
+              ? sideProfiles.allGexDailyRows
+              : id === '15m_dex'
+                ? sideProfiles.allDex15mRows
+                : sideProfiles.allDexDailyRows;
+        return { meta, bars: raw.filter((e) => allowWingEntry(e, meta.metric)) };
+      };
+
+      const w0 = rowsForCloudId(activeButterflyPair[0]);
+      const w1 = rowsForCloudId(activeButterflyPair[1]);
+
+      const sampleCount = Math.max(w0.bars.length, w1.bars.length, 16);
       const strikePitchPx = Math.abs(
-        priceToY(sideProfiles.visibleGexRows[0]?.nq_strike ?? spotRef) -
-          priceToY((sideProfiles.visibleGexRows[0]?.nq_strike ?? spotRef) + sideProfiles.gexStrikeStep),
+        priceToY(sideProfiles.visibleGexRows[0]?.nq_strike ?? 100) -
+          priceToY((sideProfiles.visibleGexRows[0]?.nq_strike ?? 100) + sideProfiles.gexStrikeStep),
       );
-      const maxCleanPitchH = Math.max(4, Math.min(18, strikePitchPx * 0.72));
-      const baseCompactH = Math.max(2.5, Math.min((plotH / Math.max(sampleCount, 8)) * 0.68, maxCleanPitchH));
-      const dualMode = (effectiveGexDaily && effectiveGex15m) || (effectiveDexDaily && effectiveDex15m);
-      const singleBarH = Math.max(2.5, dualMode ? Math.min(baseCompactH * 0.56, 7) : Math.min(baseCompactH * 0.85, 10));
+      // Thinner, razor-clean bars like the Unusual Whales reference
+      const singleBarH = Math.max(2, Math.min(4.8, strikePitchPx * 0.44, (plotH / Math.max(sampleCount, 12)) * 0.5));
+      const netBarH = Math.max(1.2, singleBarH * 0.52);
 
-      const gexMaxAbsWing = Math.max(...gexBaseBars.map((e) => Math.abs(e.row.gex)), 1);
-      const dexMaxAbsWing = Math.max(...dexBaseBars.map((e) => Math.abs(e.row.dex)), 1);
+      const drawCleanButterflyWing = (
+        cloudId: ButterflyCloudId,
+        bars: typeof w0.bars,
+        metric: 'gex' | 'dex',
+        zeroX: number,
+        wingW: number,
+      ) => {
+        const halfW = wingW * 0.49;
+        // Faint center hairline only (no text or headers)
+        ctx.save();
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.28)' : 'rgba(148, 163, 184, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(zeroX) + 0.5, padTop + 6);
+        ctx.lineTo(Math.round(zeroX) + 0.5, padTop + plotH - 6);
+        ctx.stroke();
 
-      const spotWingTol = Math.max(sideProfiles.binStep * 0.65, spotRef * 0.0006, 0.5);
-
-      if (gexWingW > 0 && effectiveShowGex) {
-        const gexPosCol = isLight ? 'rgba(5, 150, 105, 0.88)' : 'rgba(16, 185, 129, 0.88)';
-        const gexNegCol = isLight ? 'rgba(220, 38, 38, 0.88)' : 'rgba(244, 63, 94, 0.88)';
-
-        // 1) Draw ALL visible GEX bars (major walls strongest, secondary strikes crisp)
-        for (const entry of gexBaseBars) {
-          const row = entry.row;
-          const gyBase = priceToY(row.nq_strike);
-          const dualOffset = effectiveGexDaily && effectiveGex15m ? (entry.feedTag === 'DAILY' ? -Math.max(1.8, singleBarH * 0.58) : Math.max(1.8, singleBarH * 0.58)) : 0;
-          const gy = gyBase + dualOffset;
-          if (gy < padTop + 16 || gy > padTop + plotH - 6) continue;
-          const inSpotWall = spotRef > 0 && Math.abs(spotRef - row.nq_strike) <= spotWingTol;
-          const isMajor = inSpotWall || entry.isCw || entry.isPw || entry.rank <= 6;
-
-          drawButterflyBar(ctx, gexDexZeroX, gy, row.gex, gexMaxAbsWing, gexWingW, singleBarH, isLight, {
-            direction: 'left',
-            alpha: inSpotWall ? 1 : isMajor ? (entry.feedTag === 'DAILY' ? 0.84 : 0.92) : entry.feedTag === 'DAILY' ? 0.48 : 0.58,
-            posFill: gexPosCol,
-            negFill: gexNegCol,
-            isHighlighted: inSpotWall || entry.isCw || entry.isPw,
-            highlightColor: inSpotWall ? (isLight ? '#0f172a' : '#f8fafc') : entry.isCw ? '#10b981' : '#f43f5e',
-          });
+        let maxAbs = 1;
+        for (const e of bars) {
+          const r = e.row;
+          const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
+          const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
+          const netV = metric === 'gex' ? r.gex : r.dex;
+          if (putV !== null) maxAbs = Math.max(maxAbs, Math.abs(putV));
+          if (callV !== null) maxAbs = Math.max(maxAbs, Math.abs(callV));
+          maxAbs = Math.max(maxAbs, Math.abs(netV));
         }
 
-        // 2) Draw non-overlapping labels prioritizing active spot strike, CW/PW, and largest |GEX|
-        const placedGexLabelYs: number[] = [];
-        const labelCandidatesGex = [...gexBaseBars].sort((a, b) => {
-          const aSpot = spotRef > 0 && Math.abs(spotRef - a.row.nq_strike) <= spotWingTol ? 1 : 0;
-          const bSpot = spotRef > 0 && Math.abs(spotRef - b.row.nq_strike) <= spotWingTol ? 1 : 0;
-          if (aSpot !== bSpot) return bSpot - aSpot;
-          const aWall = a.isCw || a.isPw ? 1 : 0;
-          const bWall = b.isCw || b.isPw ? 1 : 0;
-          if (aWall !== bWall) return bWall - aWall;
-          return Math.abs(b.row.gex) - Math.abs(a.row.gex);
-        });
-        const wingFont = 'bold 8px ui-monospace, SFMono-Regular, monospace';
-        ctx.save();
-        ctx.font = wingFont;
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'middle';
-        ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.88)' : 'rgba(10,13,20,0.9)';
-        ctx.lineWidth = 2.5;
-        for (const entry of labelCandidatesGex) {
-          const row = entry.row;
-          const gyBase = priceToY(row.nq_strike);
-          const dualOffset = effectiveGexDaily && effectiveGex15m ? (entry.feedTag === 'DAILY' ? -Math.max(1.8, singleBarH * 0.58) : Math.max(1.8, singleBarH * 0.58)) : 0;
-          const gy = gyBase + dualOffset;
-          if (gy < padTop + 16 || gy > padTop + plotH - 6) continue;
-          if (placedGexLabelYs.some((py) => Math.abs(py - gy) < 10.5)) continue;
-          placedGexLabelYs.push(gy);
-          const isPosGex = row.gex >= 0;
-          const inSpotWall = spotRef > 0 && Math.abs(spotRef - row.nq_strike) <= spotWingTol;
-          const wallPrefix = entry.isCw ? 'CW ' : entry.isPw ? 'PW ' : '';
-          const txt = `${inSpotWall ? '● ' : ''}${entry.feedTag === 'DAILY' ? 'D' : '15'}#${entry.rank} ${wallPrefix}${fmtCompactMoney(row.gex)}`;
-          const barLen = Math.max((Math.abs(row.gex) / gexMaxAbsWing) * gexWingW, 4);
-          const tipX = gexDexZeroX - barLen;
-          const tw = measureCached(wingFont, txt);
-          const labelX = Math.max(padLeft + tw + 6, tipX - 4);
-          ctx.strokeText(txt, labelX, gy);
-          ctx.fillStyle = inSpotWall
-            ? isLight
-              ? '#0f172a'
-              : '#f8fafc'
-            : isPosGex
-              ? isLight
-                ? '#047857'
-                : '#6ee7b7'
-              : isLight
-                ? '#b91c1c'
-                : '#fda4af';
-          ctx.fillText(txt, labelX, gy);
+        const isHoveredWing = wingHover?.cloudId === cloudId;
+        for (const entry of bars) {
+          const r = entry.row;
+          const gy = priceToY(r.nq_strike);
+          if (gy < padTop + 6 || gy > padTop + plotH - 6) continue;
+          const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
+          const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
+          const netV = metric === 'gex' ? r.gex : r.dex;
+          const hasSplit = putV !== null || callV !== null;
+          const isHovBar = isHoveredWing && wingHover && Math.abs(wingHover.nqStrike - r.nq_strike) <= Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
+
+          if (isHovBar) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.10)';
+            ctx.fillRect(zeroX - halfW - 2, gy - Math.max(singleBarH, 4) * 0.75, halfW * 2 + 4, Math.max(singleBarH, 4) * 1.5);
+          }
+
+          ctx.globalAlpha = isHovBar ? 1 : 0.9;
+          if (putV !== null && putV < 0) {
+            const pw = Math.max(1.5, (Math.abs(putV) / maxAbs) * halfW);
+            ctx.fillStyle = PUT_COL;
+            ctx.fillRect(zeroX - pw, gy - singleBarH * 0.5, pw, singleBarH);
+          }
+          if (callV !== null && callV > 0) {
+            const cw = Math.max(1.5, (Math.abs(callV) / maxAbs) * halfW);
+            ctx.fillStyle = CALL_COL;
+            ctx.fillRect(zeroX, gy - singleBarH * 0.5, cw, singleBarH);
+          }
+          if (netV !== 0) {
+            const nw = Math.max(1.5, (Math.abs(netV) / maxAbs) * halfW);
+            const hUse = hasSplit ? netBarH : singleBarH;
+            ctx.fillStyle = NET_COL;
+            if (netV < 0) ctx.fillRect(zeroX - nw, gy - hUse * 0.5, nw, hUse);
+            else ctx.fillRect(zeroX, gy - hUse * 0.5, nw, hUse);
+          }
         }
         ctx.restore();
-      }
+      };
 
-      if (dexWingW > 0 && effectiveShowDex) {
-        const dexPosCol = isLight ? 'rgba(2, 132, 199, 0.88)' : 'rgba(56, 189, 248, 0.88)';
-        const dexNegCol = isLight ? 'rgba(126, 34, 206, 0.88)' : 'rgba(168, 85, 247, 0.88)';
-
-        // 1) Draw ALL visible DEX bars
-        for (const entry of dexBaseBars) {
-          const row = entry.row;
-          const gyBase = priceToY(row.nq_strike);
-          const dualOffset = effectiveDexDaily && effectiveDex15m ? (entry.feedTag === 'DAILY' ? -Math.max(1.8, singleBarH * 0.58) : Math.max(1.8, singleBarH * 0.58)) : 0;
-          const gy = gyBase + dualOffset;
-          if (gy < padTop + 16 || gy > padTop + plotH - 6) continue;
-          const inSpotWall = spotRef > 0 && Math.abs(spotRef - row.nq_strike) <= spotWingTol;
-          const isMajor = inSpotWall || entry.rank <= 6;
-
-          drawButterflyBar(ctx, gexDexZeroX, gy, row.dex, dexMaxAbsWing, dexWingW, singleBarH, isLight, {
-            direction: 'right',
-            alpha: inSpotWall ? 1 : isMajor ? (entry.feedTag === 'DAILY' ? 0.84 : 0.92) : entry.feedTag === 'DAILY' ? 0.48 : 0.58,
-            posFill: dexPosCol,
-            negFill: dexNegCol,
-            isHighlighted: inSpotWall,
-            highlightColor: isLight ? '#0f172a' : '#f8fafc',
-          });
-        }
-
-        // 2) Draw non-overlapping labels prioritizing active spot strike and largest |DEX|
-        const placedDexLabelYs: number[] = [];
-        const labelCandidatesDex = [...dexBaseBars].sort((a, b) => {
-          const aSpot = spotRef > 0 && Math.abs(spotRef - a.row.nq_strike) <= spotWingTol ? 1 : 0;
-          const bSpot = spotRef > 0 && Math.abs(spotRef - b.row.nq_strike) <= spotWingTol ? 1 : 0;
-          if (aSpot !== bSpot) return bSpot - aSpot;
-          return Math.abs(b.row.dex) - Math.abs(a.row.dex);
-        });
-        const dWingFont = 'bold 8px ui-monospace, SFMono-Regular, monospace';
-        ctx.save();
-        ctx.font = dWingFont;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.88)' : 'rgba(10,13,20,0.9)';
-        ctx.lineWidth = 2.5;
-        const maxRight = domLeft - 4;
-        for (const entry of labelCandidatesDex) {
-          const row = entry.row;
-          const gyBase = priceToY(row.nq_strike);
-          const dualOffset = effectiveDexDaily && effectiveDex15m ? (entry.feedTag === 'DAILY' ? -Math.max(1.8, singleBarH * 0.58) : Math.max(1.8, singleBarH * 0.58)) : 0;
-          const gy = gyBase + dualOffset;
-          if (gy < padTop + 16 || gy > padTop + plotH - 6) continue;
-          if (placedDexLabelYs.some((py) => Math.abs(py - gy) < 10.5)) continue;
-          placedDexLabelYs.push(gy);
-          const isPosDex = row.dex >= 0;
-          const inSpotWall = spotRef > 0 && Math.abs(spotRef - row.nq_strike) <= spotWingTol;
-          const dTxt = `${inSpotWall ? '● ' : ''}${entry.feedTag === 'DAILY' ? 'D' : '15'}#${entry.rank} ${fmtCompactMoney(row.dex)}`;
-          const dBarLen = Math.max((Math.abs(row.dex) / dexMaxAbsWing) * dexWingW, 4);
-          const dTipX = gexDexZeroX + dBarLen;
-          const dTw = measureCached(dWingFont, dTxt);
-          const drawRight = dTipX + dTw + 6 <= maxRight;
-          const dLabelX = drawRight ? dTipX + 4 : Math.max(gexDexZeroX + 4, maxRight - dTw);
-          ctx.strokeText(dTxt, dLabelX, gy);
-          ctx.fillStyle = inSpotWall
-            ? isLight
-              ? '#0f172a'
-              : '#f8fafc'
-            : isPosDex
-              ? isLight
-                ? '#0369a1'
-                : '#7dd3fc'
-              : isLight
-                ? '#6d28d9'
-                : '#d8b4fe';
-          ctx.fillText(dTxt, dLabelX, gy);
-        }
-        ctx.restore();
-      }
+      drawCleanButterflyWing(activeButterflyPair[0], w0.bars, w0.meta.metric, wing0ZeroX, gexWingW);
+      drawCleanButterflyWing(activeButterflyPair[1], w1.bars, w1.meta.metric, wing1ZeroX, dexWingW);
     }
 
     // 6c. Right-Edge Resting Orders (Green Buyers / Red Sellers flush left of Price Axis; read live from domBookRef to keep 1ms sweeps zero-overhead)
@@ -8146,32 +8412,6 @@ export function OrderflowFootprintChart({
         ctx.fillText(lbl, textX, entry.dy);
       }
 
-      // #24 Spoof / Pulled Wall Visual Diamond Markers on DOM lane
-      if (domCfg.showSpoofAlerts && spoofEventsRef.current.length > 0) {
-        for (const sp of spoofEventsRef.current) {
-          if (sp.price < chartStats.minP || sp.price > chartStats.maxP) continue;
-          const sy = priceToY(sp.price);
-          if (sy < padTop + 6 || sy > padTop + plotH - 6) continue;
-          const dx = domLeft + 8;
-          ctx.save();
-          ctx.fillStyle = sp.side === 'BID' ? '#f59e0b' : '#e879f9';
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(dx, sy - 4);
-          ctx.lineTo(dx + 4, sy);
-          ctx.lineTo(dx, sy + 4);
-          ctx.lineTo(dx - 4, sy);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-          ctx.font = 'bold 7.5px ui-monospace, SFMono-Regular, monospace';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(`-${sp.lostSize}`, dx + 6, sy);
-          ctx.restore();
-        }
-      }
       ctx.restore();
     }
 
@@ -8941,7 +9181,11 @@ export function OrderflowFootprintChart({
     overlaySeries,
     sessionLevelsCfg,
     computedSessionLevels,
+    showGexLevelLines,
     showWallLines,
+    activeButterflyPair,
+    wingHover?.cloudId,
+    wingHover?.nqStrike,
     showGexZones,
     showDexZones,
     showGex15mWalls,
@@ -8951,6 +9195,7 @@ export function OrderflowFootprintChart({
     gexHistoricDays,
     vaultHistoryDays,
     gexFramesVersion,
+    gexStabCfg,
     showDex15mWalls,
     showDexDailyWalls,
     gexVisible,
@@ -9727,6 +9972,7 @@ export function OrderflowFootprintChart({
     const vis = visibleWindow.slice;
     if (!vis.length || x < layout.padLeft || x > rect.width || y < layout.padTop || y > layout.padTop + plotH) {
       setHoverInfo(null);
+      setWingHover(null);
       onHoverPriceChangeRef.current?.(null);
       return;
     }
@@ -9747,9 +9993,9 @@ export function OrderflowFootprintChart({
           ? 'tpo'
           : showDomCol && layout.domEdgeW > 0 && x >= layout.domLeft && x <= layout.domRight
             ? 'dom'
-            : showGexDeltaCol && layout.dexWingW > 0 && x > layout.gexDexZeroX && x <= layout.gexDexZeroX + layout.dexWingW + 4
+            : showGexDeltaCol && layout.dexWingW > 0 && x >= layout.dexZeroX - layout.dexWingW * 0.5 - 3 && x <= layout.dexZeroX + layout.dexWingW * 0.5 + 3
               ? 'dex'
-              : showGexDeltaCol && layout.gexWingW > 0 && x >= layout.gexDexZeroX - layout.gexWingW - 4 && x <= layout.gexDexZeroX
+              : showGexDeltaCol && layout.gexWingW > 0 && x >= layout.gexZeroX - layout.gexWingW * 0.5 - 3 && x <= layout.gexZeroX + layout.gexWingW * 0.5 + 3
                 ? 'gex'
                 : inFixedVp
                   ? 'vp'
@@ -9759,6 +10005,62 @@ export function OrderflowFootprintChart({
     const rawIdx = Math.floor((Math.min(x, layout.candleRight - 1) - layout.candleLeft) / Math.max(colW, 1) - visibleWindow.firstBarSlot);
     const candle = rawIdx >= 0 && rawIdx < vis.length ? vis[rawIdx] : null;
     const priceAtCursor = chartStats.maxP - ((y - layout.padTop) / plotH) * (chartStats.maxP - chartStats.minP);
+
+    // Exact bar hover lookup for the 2 zero-text butterfly clouds
+    if (showGexDeltaCol && gexVisible && activeButterflyPair && (colZone === 'gex' || colZone === 'dex')) {
+      const hoveredCloudId = colZone === 'gex' ? activeButterflyPair[0] : activeButterflyPair[1];
+      const hoveredMeta = getButterflyCloudMeta(hoveredCloudId);
+      const wingRows =
+        hoveredCloudId === '15m_gex'
+          ? sideProfiles.allGex15mRows
+          : hoveredCloudId === 'daily_gex'
+            ? sideProfiles.allGexDailyRows
+            : hoveredCloudId === '15m_dex'
+              ? sideProfiles.allDex15mRows
+              : sideProfiles.allDexDailyRows;
+      const flipRef = hoveredMeta.feed === 'daily' ? liveGexContext.allStaticWalls.flip : liveGexContext.allDelayedWalls.flip;
+      let bestBar: (typeof wingRows)[number] | null = null;
+      let bestPxDist = Number.POSITIVE_INFINITY;
+      for (const entry of wingRows) {
+        const barY = layout.padTop + ((chartStats.maxP - entry.row.nq_strike) / Math.max(chartStats.maxP - chartStats.minP, 1e-6)) * plotH;
+        const d = Math.abs(barY - y);
+        if (d < bestPxDist) {
+          bestPxDist = d;
+          bestBar = entry;
+        }
+      }
+      if (bestBar && bestPxDist <= 10) {
+        const r = bestBar.row;
+        const isGex = hoveredMeta.metric === 'gex';
+        const putVal = isGex ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
+        const callVal = isGex ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
+        const netVal = isGex ? r.gex : r.dex;
+        const confPct = isGex ? (r.gex_confidence_pct ?? null) : (r.dex_confidence_pct ?? null);
+        const flipTol = Math.max(sideProfiles.gexStrikeStep * 0.25, 0.5);
+        setWingHover({
+          cloudId: hoveredCloudId,
+          label: hoveredMeta.label,
+          metric: hoveredMeta.metric,
+          strike: r.strike,
+          nqStrike: r.nq_strike,
+          putVal,
+          callVal,
+          netVal,
+          callOi: r.call_oi,
+          putOi: r.put_oi,
+          confPct,
+          isCw: bestBar.isCw,
+          isPw: bestBar.isPw,
+          isFlip: flipRef !== null && Math.abs(r.nq_strike - flipRef) <= flipTol,
+          x: e.clientX,
+          y: e.clientY,
+        });
+      } else {
+        setWingHover(null);
+      }
+    } else if (wingHover !== null) {
+      setWingHover(null);
+    }
 
     const commitHoverState = () => {
       lastHoverCommitMsRef.current = Date.now();
@@ -10196,8 +10498,15 @@ export function OrderflowFootprintChart({
           </div>
         </div>
 
-        {/* Clean Right Utility Controls (TradingView-Style: Indicators · Drawings · Replay · Palette · Zoom · Live · Full) */}
+        {/* Clean Right Utility Controls (TradingView-Style: Clouds · Indicators · Drawings · Replay · Palette · Zoom · Live · Full) */}
         <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
+          {showGexDeltaCol && gexVisible && activeButterflyPair && (
+            <ButterflyCloudSelectorInline
+              compact
+              value={activeButterflyPair}
+              onChange={handleButterflyPairChange}
+            />
+          )}
           {/* Indicators Tab / Modal */}
           <div className="relative" ref={settingsRef}>
             {(() => {
@@ -10262,6 +10571,17 @@ export function OrderflowFootprintChart({
                     </button>
                   )}
                   <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setIndicatorsTab(indicatorsTab === 'pine' ? 'all' : 'pine')}
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                        indicatorsTab === 'pine'
+                          ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
+                          : 'border-[#1e2736] bg-[#151b26] text-emerald-300/90 hover:text-emerald-200'
+                      }`}
+                    >
+                      Pine v5 ({savedPineScripts.filter((s) => s.enabled).length})
+                    </button>
                     <button
                       type="button"
                       onClick={() => setIndicatorsTab(indicatorsTab === 'style' ? 'all' : 'style')}
@@ -10492,6 +10812,191 @@ export function OrderflowFootprintChart({
                             </div>
                           </div>
                         ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Custom PineScript v5 Indicators Editor & Library */}
+                {indicatorsTab === 'pine' && (
+                  <div className="space-y-3 font-mono text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-emerald-300">My Scripts (PineScript v5)</div>
+                        <div className="text-[9.5px] text-slate-400">
+                          Write custom indicators plotted directly on this chart &amp; shared with the Auto Backtester.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPineEditorId(null);
+                          setPineEditorName('');
+                          setPineEditorCode(PINE_V5_TEMPLATES[0].code);
+                          setPineEditorNotice(null);
+                        }}
+                        className="px-2 py-1 rounded border border-[#1e2736] bg-[#151b26] text-slate-200 hover:border-emerald-500/60 text-[10px]"
+                      >
+                        + New
+                      </button>
+                    </div>
+
+                    {/* Starter Templates */}
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[9.5px] text-slate-500 mr-1">Templates:</span>
+                      {PINE_V5_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => {
+                            setPineEditorId(null);
+                            setPineEditorName(tpl.name);
+                            setPineEditorCode(tpl.code);
+                            setPineEditorNotice(`Loaded template "${tpl.name}". Click Save & Add to Chart.`);
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#0b0e14] text-[9.5px] text-sky-300 hover:border-sky-500/60"
+                        >
+                          {tpl.name}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Editor */}
+                    <div className="space-y-1.5">
+                      <input
+                        type="text"
+                        value={pineEditorName}
+                        onChange={(e) => setPineEditorName(e.target.value)}
+                        placeholder="Script name (optional — reads indicator/strategy title)"
+                        className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200 placeholder:text-slate-500 text-[10.5px] focus:outline-none focus:border-emerald-500"
+                      />
+                      <textarea
+                        value={pineEditorCode}
+                        onChange={(e) => setPineEditorCode(e.target.value)}
+                        rows={10}
+                        spellCheck={false}
+                        className="w-full p-2 rounded border border-[#1e2736] bg-[#090d14] text-emerald-200 text-[10.5px] leading-relaxed font-mono focus:outline-none focus:border-emerald-500 resize-y"
+                        placeholder={`//@version=5\nindicator("My EMA", overlay=true)\ne = ta.ema(close, 21)\nplot(e, title="EMA 21", color=color.aqua)`}
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[9.5px] text-slate-500">
+                          Supports ta.sma/ema/wma/rsi/atr/highest/lowest/stdev, crossover, vwap, net_gex, net_dex, call_wall, put_wall, gamma_flip, plot(), hline().
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const trimmed = pineEditorCode.trim();
+                            if (!trimmed) {
+                              setPineEditorNotice('Enter PineScript v5 code first.');
+                              return;
+                            }
+                            const header = parsePineHeader(trimmed);
+                            const check = evaluatePineIndicator('preview', trimmed, indicatorSlice.slice(-120), {
+                              netGex: liveGexContext.delayedWalls.netGex ?? 0,
+                              netDex: liveGexContext.delayedWalls.netDex ?? 0,
+                              callWall: liveGexContext.delayedWalls.cw,
+                              putWall: liveGexContext.delayedWalls.pw,
+                              gammaFlip: liveGexContext.delayedWalls.flip,
+                            });
+                            if (check.errors.length > 0) {
+                              setPineEditorNotice(`Error: ${check.errors[0]}`);
+                              return;
+                            }
+                            const id = pineEditorId ?? `pine_${Date.now()}`;
+                            const entry: SavedPineIndicator = {
+                              id,
+                              name: pineEditorName.trim() || header.title,
+                              code: trimmed,
+                              enabled: true,
+                              overlay: header.overlay,
+                              updatedAt: Date.now(),
+                            };
+                            const next = pineEditorId
+                              ? savedPineScripts.map((s) => (s.id === pineEditorId ? entry : s))
+                              : [entry, ...savedPineScripts];
+                            setSavedPineScripts(next);
+                            savePineIndicators(next);
+                            setPineEditorId(id);
+                            setPineEditorNotice(
+                              `Saved "${entry.name}" (${check.series.length} plot${check.series.length === 1 ? '' : 's'}${check.warnings.length ? `, ${check.warnings.length} note(s)` : ''}).`,
+                            );
+                          }}
+                          className="shrink-0 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold"
+                        >
+                          {pineEditorId ? 'Update & Plot' : 'Save & Add to Chart'}
+                        </button>
+                      </div>
+                      {pineEditorNotice && (
+                        <div className="px-2 py-1 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-200 text-[10px]">
+                          {pineEditorNotice}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Saved Scripts Library */}
+                    <div className="space-y-1 pt-2 border-t border-[#1e2736]">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                        Saved Scripts ({savedPineScripts.length})
+                      </div>
+                      {savedPineScripts.length === 0 ? (
+                        <div className="text-[10px] text-slate-500 py-2">No custom scripts saved yet.</div>
+                      ) : (
+                        <div className="space-y-1 max-h-40 overflow-y-auto">
+                          {savedPineScripts.map((sc) => (
+                            <div
+                              key={sc.id}
+                              className="flex items-center justify-between gap-2 px-2 py-1.5 rounded border border-[#1e2736] bg-[#0b0e14]"
+                            >
+                              <label className="flex items-center gap-2 cursor-pointer min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={sc.enabled}
+                                  onChange={() => {
+                                    const next = savedPineScripts.map((x) =>
+                                      x.id === sc.id ? { ...x, enabled: !x.enabled } : x,
+                                    );
+                                    setSavedPineScripts(next);
+                                    savePineIndicators(next);
+                                  }}
+                                  className="accent-emerald-500 shrink-0"
+                                />
+                                <span className="truncate text-slate-200">{sc.name}</span>
+                                <span className="text-[9px] text-slate-500 shrink-0">
+                                  {sc.overlay ? 'overlay' : 'sub-pane'}
+                                </span>
+                              </label>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPineEditorId(sc.id);
+                                    setPineEditorName(sc.name);
+                                    setPineEditorCode(sc.code);
+                                    setPineEditorNotice(null);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-sky-300 hover:border-sky-500/60"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = savedPineScripts.filter((x) => x.id !== sc.id);
+                                    setSavedPineScripts(next);
+                                    savePineIndicators(next);
+                                    if (pineEditorId === sc.id) {
+                                      setPineEditorId(null);
+                                      setPineEditorName('');
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-rose-400 hover:border-rose-500/60"
+                                >
+                                  Del
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -11622,32 +12127,7 @@ export function OrderflowFootprintChart({
                         </div>
                       )}
 
-                      {/* Display Mode: Lines vs Luminous Gamma Zones */}
-                      <div className="space-y-1">
-                        <span className="block text-[10px] text-slate-400 uppercase tracking-wider">GEX Displayer Style</span>
-                        <div className="grid grid-cols-3 rounded border border-[#1e2736] bg-[#0b0e14] overflow-hidden">
-                          {(
-                            [
-                              { id: 'lines', label: 'Lines' },
-                              { id: 'zones', label: 'Gamma Zones' },
-                              { id: 'both', label: 'Both' },
-                            ] as const
-                          ).map((opt, idx) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setGexDisplayMode(opt.id)}
-                              className={`py-1.5 transition-colors ${idx > 0 ? 'border-l border-[#1e2736]' : ''} ${
-                                gexDisplayMode === opt.id
-                                  ? 'bg-emerald-600/90 text-white font-semibold'
-                                  : 'text-slate-400 hover:text-slate-200'
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
+                      {/* GEX Highlights (ribbons behind candles) removed — strike lines & right-hand butterfly clouds remain active */}
 
                       {/* Selective Level Filter */}
                       <div className="space-y-1.5 p-2 rounded border border-[#1e2736] bg-[#0b0e14]">
@@ -11899,13 +12379,26 @@ export function OrderflowFootprintChart({
                       </div>
 
                       {/* Display Toggles */}
-                      <div className="space-y-1 pt-1 border-t border-[#1e2736]">
+                      <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
+                        <div className="space-y-1 pb-1.5 border-b border-[#1e2736]/80">
+                          <span className="block text-[10px] text-slate-400 uppercase tracking-wider">
+                            Butterfly Clouds (Pick 2)
+                          </span>
+                          <ButterflyCloudSelectorInline
+                            value={activeButterflyPair}
+                            onChange={handleButterflyPairChange}
+                          />
+                        </div>
                         <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
-                          <span>GEX Exposure ({gexDisplayMode === 'zones' ? 'Zones' : gexDisplayMode === 'both' ? 'Zones + Lines' : 'Walls #1–6'})</span>
-                          <input type="checkbox" checked={showGexZones} onChange={(e) => setShowGexZones(e.target.checked)} className="accent-emerald-500" />
+                          <span>GEX / DEX Level Lines</span>
+                          <input type="checkbox" checked={showGexLevelLines} onChange={(e) => setShowGexLevelLines(e.target.checked)} className="accent-emerald-500" />
                         </label>
                         <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
-                          <span>DEX Zones (Cyan / Violet) &amp; Walls</span>
+                          <span>GEX Feed (Levels / Axis Flags)</span>
+                          <input type="checkbox" checked={showGexZones} onChange={(e) => setShowGexZones(e.target.checked)} className="accent-rose-500" />
+                        </label>
+                        <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
+                          <span>DEX Feed (Levels / Axis Flags)</span>
                           <input
                             type="checkbox"
                             checked={showDexZones && gexTrailCfg.showDexZones !== false}
@@ -11914,7 +12407,7 @@ export function OrderflowFootprintChart({
                               setShowDexZones(next);
                               setGexTrailCfg((p) => ({ ...p, showDexZones: next }));
                             }}
-                            className="accent-sky-500"
+                            className="accent-purple-500"
                           />
                         </label>
                         <div className="flex items-center justify-between py-0.5 text-slate-200">
@@ -11929,8 +12422,205 @@ export function OrderflowFootprintChart({
                             <option value={1.6}>Strong (1.6x)</option>
                           </select>
                         </div>
+
+                        {/* GEX Movement & Update Thresholds */}
+                        <div className="p-2 rounded border border-[#1e2736] bg-[#0b0e14] space-y-2 mt-1">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                              Movement Thresholds
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              {[
+                                {
+                                  label: 'Live',
+                                  cfg: { spotPct: 0, wallPct: 0, netGexPct: 0, softRefreshSec: 1, softSpotPct: 0, softWallPct: 0, softNetGexPct: 0, checkIntervalSec: 1 },
+                                },
+                                {
+                                  label: 'Responsive',
+                                  cfg: { spotPct: 0.04, wallPct: 0.03, netGexPct: 2, softRefreshSec: 15, softSpotPct: 0.02, softWallPct: 0.02, softNetGexPct: 1, checkIntervalSec: 1.5 },
+                                },
+                                {
+                                  label: 'Balanced',
+                                  cfg: { spotPct: 0.12, wallPct: 0.10, netGexPct: 6, softRefreshSec: 45, softSpotPct: 0.05, softWallPct: 0.04, softNetGexPct: 2.5, checkIntervalSec: 3 },
+                                },
+                                {
+                                  label: 'Stable',
+                                  cfg: { spotPct: 0.25, wallPct: 0.20, netGexPct: 12, softRefreshSec: 90, softSpotPct: 0.12, softWallPct: 0.10, softNetGexPct: 6, checkIntervalSec: 4 },
+                                },
+                                {
+                                  label: 'Locked',
+                                  cfg: { spotPct: 0.50, wallPct: 0.35, netGexPct: 20, softRefreshSec: 180, softSpotPct: 0.30, softWallPct: 0.25, softNetGexPct: 15, checkIntervalSec: 5 },
+                                },
+                              ].map((preset) => {
+                                const isActive =
+                                  Math.abs(gexStabCfg.spotPct - preset.cfg.spotPct) < 0.001 &&
+                                  Math.abs(gexStabCfg.wallPct - preset.cfg.wallPct) < 0.001 &&
+                                  Math.abs(gexStabCfg.netGexPct - preset.cfg.netGexPct) < 0.05 &&
+                                  gexStabCfg.softRefreshSec === preset.cfg.softRefreshSec;
+                                return (
+                                  <button
+                                    key={preset.label}
+                                    type="button"
+                                    onClick={() => {
+                                      setGexStabCfg(preset.cfg);
+                                      void saveGexStability(preset.cfg);
+                                    }}
+                                    className={`px-1.5 py-0.5 rounded border text-[9.5px] transition-colors ${
+                                      isActive
+                                        ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200 font-semibold'
+                                        : 'border-[#1e2736] bg-[#111621] text-slate-300 hover:text-white hover:border-emerald-500/60'
+                                    }`}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400 px-1 py-0.5 rounded bg-[#111621] border border-[#1e2736]">
+                            <span>Wall updates in view</span>
+                            <span className="text-emerald-300 font-semibold">
+                              {gexStepStats.steps} step{gexStepStats.steps === 1 ? '' : 's'} / {gexStepStats.total} bars
+                            </span>
+                          </div>
+
+                          {(() => {
+                            const refSpot = liveSpot > 0 ? liveSpot : activeCandles[activeCandles.length - 1]?.c || 0;
+                            const fmtPts = (pct: number) =>
+                              pct === 0
+                                ? 'Live (no gate)'
+                                : refSpot > 0
+                                  ? `~${((refSpot * pct) / 100).toFixed(refSpot < 100 ? 2 : 1)} pts`
+                                  : `${pct}%`;
+                            return (
+                              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Spot Move (%) · <span className="text-sky-400">{fmtPts(gexStabCfg.spotPct)}</span></span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={5}
+                                    step={0.01}
+                                    value={gexStabCfg.spotPct}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, spotPct: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Wall / Flip (%) · <span className="text-sky-400">{fmtPts(gexStabCfg.wallPct)}</span></span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={5}
+                                    step={0.01}
+                                    value={gexStabCfg.wallPct}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, wallPct: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Net GEX Shift (%)</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    step={0.5}
+                                    value={gexStabCfg.netGexPct}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, netGexPct: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Check Cadence (s)</span>
+                                  <input
+                                    type="number"
+                                    min={0.5}
+                                    max={30}
+                                    step={0.5}
+                                    value={gexStabCfg.checkIntervalSec}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, checkIntervalSec: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Drift Catch-Up (s)</span>
+                                  <input
+                                    type="number"
+                                    min={5}
+                                    max={900}
+                                    step={5}
+                                    value={gexStabCfg.softRefreshSec}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softRefreshSec: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Drift Spot (%) · <span className="text-emerald-400">{fmtPts(gexStabCfg.softSpotPct)}</span></span>
+                                  <input
+                                    type="number"
+                                    min={0.005}
+                                    max={5}
+                                    step={0.005}
+                                    value={gexStabCfg.softSpotPct}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softSpotPct: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Drift Wall (%) · <span className="text-emerald-400">{fmtPts(gexStabCfg.softWallPct)}</span></span>
+                                  <input
+                                    type="number"
+                                    min={0.005}
+                                    max={5}
+                                    step={0.005}
+                                    value={gexStabCfg.softWallPct}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softWallPct: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-0.5">
+                                  <span className="text-slate-400">Drift Net GEX (%)</span>
+                                  <input
+                                    type="number"
+                                    min={0.1}
+                                    max={50}
+                                    step={0.25}
+                                    value={gexStabCfg.softNetGexPct}
+                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softNetGexPct: Number(e.target.value) }))}
+                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
+                                  />
+                                </label>
+                              </div>
+                            );
+                          })()}
+
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <span className="text-[9.5px] font-mono text-emerald-400 truncate">
+                              {gexStabNote || 'Persists on server'}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={gexStabBusy}
+                                onClick={() => void saveGexStability({ reset: true })}
+                                className="px-2 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-[10px] text-slate-300 hover:text-white disabled:opacity-50"
+                              >
+                                Reset
+                              </button>
+                              <button
+                                type="button"
+                                disabled={gexStabBusy}
+                                onClick={() => void saveGexStability(gexStabCfg)}
+                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold disabled:opacity-50"
+                              >
+                                {gexStabBusy ? 'Saving...' : 'Save'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
                         <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
-                          <span>Floating Right GEX | DEX Butterfly</span>
+                          <span>Show Floating Butterfly Clouds (2)</span>
                           <input type="checkbox" checked={showGexDeltaCol} onChange={(e) => setShowGexDeltaCol(e.target.checked)} className="accent-emerald-500" />
                         </label>
                         <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
@@ -12222,15 +12912,6 @@ export function OrderflowFootprintChart({
                           checked={domCfg.showPullStack}
                           onChange={(e) => setDomCfg((p) => ({ ...p, showPullStack: e.target.checked }))}
                           className="accent-cyan-500"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Spoof &amp; Pulled Wall Diamonds</span>
-                        <input
-                          type="checkbox"
-                          checked={domCfg.showSpoofAlerts}
-                          onChange={(e) => setDomCfg((p) => ({ ...p, showSpoofAlerts: e.target.checked }))}
-                          className="accent-amber-500"
                         />
                       </label>
                     </div>
@@ -13789,6 +14470,7 @@ export function OrderflowFootprintChart({
                 pointerPosRef.current = null;
                 paintCrosshairOverlayRef.current();
                 setHoverInfo(null);
+                setWingHover(null);
                 setHoveredPriceLineId(null);
                 setHoveredVpEdge(null);
                 setHoveredDrwCursor(null);
@@ -13829,8 +14511,62 @@ export function OrderflowFootprintChart({
             ref={crosshairCanvasRef}
             className="pointer-events-none absolute inset-0 block w-full h-full z-[5]"
           />
+          {showGexDeltaCol && gexVisible && !activeButterflyPair && (
+            <div
+              className="absolute z-20 top-1/2 -translate-y-1/2 w-[256px]"
+              style={{ right: `${(effectiveDomActive ? domCfg.maxWidthPx : 0) + (showTpoCol ? 64 : 0) + 84}px` }}
+            >
+              <ButterflyCloudInlineSetup compact onConfirm={handleButterflyPairChange} />
+            </div>
+          )}
         </div>
       </div>
+      {wingHover && (
+        <div
+          className="fixed z-[130] pointer-events-none rounded-lg border border-slate-600/80 bg-[#0b0f17]/95 backdrop-blur-sm px-3 py-2 text-[10.5px] font-mono tabular-nums shadow-2xl min-w-[205px]"
+          style={{
+            left: Math.min(typeof window !== 'undefined' ? window.innerWidth - 230 : wingHover.x + 14, wingHover.x + 14),
+            top: Math.max(12, Math.min(typeof window !== 'undefined' ? window.innerHeight - 145 : wingHover.y - 24, wingHover.y - 24)),
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 pb-1 mb-1 border-b border-slate-700/70">
+            <span className="font-semibold text-slate-100">{wingHover.label}</span>
+            <span className="text-slate-300">
+              {fmtAxisPrice(wingHover.nqStrike)}
+              <span className="text-slate-500 ml-1">({wingHover.strike})</span>
+            </span>
+          </div>
+          <div className="space-y-0.5">
+            {wingHover.isCw && <div className="text-[9.5px] text-emerald-400 font-semibold">Call Wall</div>}
+            {wingHover.isPw && <div className="text-[9.5px] text-rose-400 font-semibold">Put Wall</div>}
+            {wingHover.isFlip && <div className="text-[9.5px] text-amber-400 font-semibold">Gamma Flip</div>}
+            {wingHover.putVal !== null && (
+              <div className="flex justify-between gap-3">
+                <span style={{ color: '#c084fc' }}>{wingHover.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}</span>
+                <span className="text-slate-100">{fmtCompactMoney(wingHover.putVal)}</span>
+              </div>
+            )}
+            {wingHover.callVal !== null && (
+              <div className="flex justify-between gap-3">
+                <span style={{ color: '#fcd34d' }}>{wingHover.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}</span>
+                <span className="text-slate-100">{fmtCompactMoney(wingHover.callVal)}</span>
+              </div>
+            )}
+            <div className="flex justify-between gap-3">
+              <span style={{ color: '#fb7185' }}>{wingHover.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}</span>
+              <span className="text-slate-100 font-semibold">{fmtCompactMoney(wingHover.netVal)}</span>
+            </div>
+            <div className="flex justify-between gap-3 pt-1 mt-1 border-t border-slate-800 text-slate-400">
+              <span>OI C:{wingHover.callOi.toLocaleString()} P:{wingHover.putOi.toLocaleString()}</span>
+              {wingHover.confPct !== null && (
+                <span className={wingHover.confPct >= 85 ? 'text-emerald-400' : wingHover.confPct >= 70 ? 'text-sky-400' : 'text-amber-400'}>
+                  {wingHover.confPct.toFixed(0)}%
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

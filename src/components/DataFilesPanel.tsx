@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
+import { OrderflowBackfillCard } from './OrderflowBackfillCard';
 
 interface DataTreeNode {
   name: string;
@@ -266,6 +267,8 @@ export const DataFilesPanel: React.FC = () => {
           </a>
         </div>
       </div>
+
+      <OrderflowBackfillCard onImported={() => void fetchTree()} />
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="relative flex-1 min-w-[200px] max-w-md">

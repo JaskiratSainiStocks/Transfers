@@ -907,13 +907,47 @@ async function backfillDoltHubVolatilityAndGreeks(
   };
 
   try {
-    const rows = await querySql(
-      `SELECT date, expiration, strike, call_put, vol, delta, gamma FROM option_chain WHERE act_symbol = '${etfTicker}' AND date >= '${sinceDate}' ORDER BY date DESC LIMIT 400`,
-      25_000,
-    );
-    if (!rows.length) return 0;
+    // Primary key of option_chain is (date, act_symbol, expiration, strike, call_put).
+    // Filtering by explicit date IN (...) avoids DoltHub full-table scan timeouts.
+    const existing = getDaysMap(sym);
+    const candidateDates: string[] = [];
+    const nowMs = Date.now();
+    const minMs = Date.parse(`${sinceDate}T00:00:00Z`);
+    const maxSampleDays = 18;
+    // Pick recent Mon/Wed/Fri trading dates working backwards from yesterday
+    for (let d = 1; d <= 120 && candidateDates.length < maxSampleDays; d++) {
+      const t = nowMs - d * 86_400_000;
+      if (t < minMs) break;
+      const dt = new Date(t);
+      const dow = dt.getUTCDay();
+      if (dow === 0 || dow === 6) continue;
+      if (dow === 1 || dow === 3 || dow === 5) {
+        const ds = dt.toISOString().slice(0, 10);
+        const prev = existing.get(ds);
+        if (!prev || prev.strikes.length < 4) candidateDates.push(ds);
+      }
+    }
+    if (candidateDates.length === 0) {
+      markSourceCompleted(manifestKey, 0);
+      return 0;
+    }
 
-    type StrikeMap = Map<number, { g: number; d: number; ivSum: number; ivCnt: number }>;
+    const rows: any[] = [];
+    for (let i = 0; i < candidateDates.length; i += 6) {
+      const chunk = candidateDates.slice(i, i + 6);
+      const inList = chunk.map((d) => `'${d}'`).join(',');
+      const batchRows = await querySql(
+        `SELECT date, expiration, strike, call_put, vol, delta, gamma FROM option_chain WHERE date IN (${inList}) AND act_symbol = '${etfTicker}' LIMIT 1200`,
+        22_000,
+      );
+      if (batchRows.length > 0) rows.push(...batchRows);
+    }
+    if (!rows.length) {
+      markSourceCompleted(manifestKey, 0);
+      return 0;
+    }
+
+    type StrikeMap = Map<number, { g: number; d: number; cg: number; pg: number; cd: number; pd: number; ivSum: number; ivCnt: number }>;
     const byDate = new Map<string, StrikeMap>();
     for (const r of rows) {
       const dateStr = String(r?.date || '').slice(0, 10);
@@ -931,9 +965,18 @@ async function backfillDoltHubVolatilityAndGreeks(
         sm = new Map();
         byDate.set(dateStr, sm);
       }
-      const prev = sm.get(strike) ?? { g: 0, d: 0, ivSum: 0, ivCnt: 0 };
-      prev.g += Number.isFinite(gamma) ? sign * gamma : 0;
-      prev.d += Number.isFinite(delta) ? delta : 0;
+      const prev = sm.get(strike) ?? { g: 0, d: 0, cg: 0, pg: 0, cd: 0, pd: 0, ivSum: 0, ivCnt: 0 };
+      const gTerm = Number.isFinite(gamma) ? sign * gamma : 0;
+      const dTerm = Number.isFinite(delta) ? delta : 0;
+      prev.g += gTerm;
+      prev.d += dTerm;
+      if (isCall) {
+        prev.cg += gTerm;
+        prev.cd += dTerm;
+      } else {
+        prev.pg += gTerm;
+        prev.pd += dTerm;
+      }
       if (Number.isFinite(iv) && iv > 0.02 && iv < 3) {
         prev.ivSum += iv;
         prev.ivCnt += 1;
@@ -941,7 +984,6 @@ async function backfillDoltHubVolatilityAndGreeks(
       sm.set(strike, prev);
     }
 
-    const existing = getDaysMap(sym);
     const built: ArchivedGexDay[] = [];
     for (const [dateStr, sm] of byDate.entries()) {
       // Never overwrite a real OI-backed archive day with DoltHub Greek-density-only data
@@ -1157,7 +1199,6 @@ export function ensureHistoricalGexBackfill(
         await Promise.all([
           backfillBullflowLatest('NQ', 'QQQ', futMap, fallbackRatio),
           backfillEunhoonSnapshots(futMap, new Map()),
-          backfillDoltHubVolatilityAndGreeks('NQ', 'QQQ', futMap, fallbackRatio, '2026-01-01'),
         ]);
         // Un-capped full QQQ real OI parquet archive: 2025 -> 2011 (15 years)
         for (const yr of QQQ_PARQUET_YEARS) {
@@ -1184,7 +1225,6 @@ export function ensureHistoricalGexBackfill(
         const futMap = await fetchYahooDailyCloseMap('GC=F');
         await Promise.all([
           backfillBullflowLatest('GC', 'GLD', futMap, 10.82),
-          backfillDoltHubVolatilityAndGreeks('GC', 'GLD', futMap, 10.82, '2019-01-01'),
         ]);
       } else if (sym === 'BTC' && fetchDeribitFn) {
         await backfillDeribitBtcDays(fetchDeribitFn, 3200);

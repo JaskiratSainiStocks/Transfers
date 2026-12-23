@@ -28,6 +28,8 @@ export interface GreeksWorkspaceProps {
   pinnedStrikes: number[];
   onTogglePinStrike: (strike: number) => void;
   onClearPinnedStrikes: () => void;
+  cloudPrefs?: Record<string, unknown>;
+  onCloudPrefsChange?: (prefs: Record<string, unknown>) => void;
 }
 
 function fmtCompactMoney(val: number | null | undefined): string {
@@ -57,6 +59,8 @@ export function GreeksWorkspace({
   pinnedStrikes,
   onTogglePinStrike,
   onClearPinnedStrikes,
+  cloudPrefs,
+  onCloudPrefsChange,
 }: GreeksWorkspaceProps) {
   const [historicalGexReplay, setHistoricalGexReplay] = useState<HistoricalGexLookup | null>(null);
   const [show3dHeatmap, setShow3dHeatmap] = useState<boolean>(true);
@@ -70,9 +74,17 @@ export function GreeksWorkspace({
 
   const hasStrikeReplay = Boolean(historicalGexReplay && historicalGexReplay.gex_levels_top.length > 0);
   const correlatedGex = useMemo(() => resolveActiveGexView(snapshot, gexFeedMode), [snapshot, gexFeedMode]);
+  const delayedView = useMemo(() => resolveActiveGexView(snapshot, 'delayed'), [snapshot]);
+  const staticView = useMemo(() => resolveActiveGexView(snapshot, 'static'), [snapshot]);
 
-  const mappedSpot = snapshot?.spots?.NQ?.price || 0;
-  const underlyingSpot = snapshot?.dealer_exposure?.spot_used || snapshot?.spots?.QQQ?.price || 0;
+  const mappedSpot =
+    snapshot?.spots_by_symbol?.[symbol]?.price ||
+    (snapshot?.active_symbol === symbol ? snapshot?.spots?.NQ?.price : 0) ||
+    0;
+  const underlyingSpot =
+    snapshot?.active_symbol === symbol
+      ? snapshot?.dealer_exposure?.spot_used || snapshot?.spots?.QQQ?.price || 0
+      : 0;
   const activeMappedSpot = hasStrikeReplay && historicalGexReplay!.spot > 0 ? historicalGexReplay!.spot : mappedSpot;
   const activeCallWall = hasStrikeReplay ? historicalGexReplay!.call_wall_nq : correlatedGex.callWallNq;
   const activePutWall = hasStrikeReplay ? historicalGexReplay!.put_wall_nq : correlatedGex.putWallNq;
@@ -87,16 +99,84 @@ export function GreeksWorkspace({
   const activeFeedBadge = hasStrikeReplay ? 'HISTORICAL REPLAY' : correlatedGex.feedBadge;
 
   const gp = snapshot?.greeks_profile;
+  const isCustomFeedOrReplay = hasStrikeReplay || gexFeedMode === 'static';
+
+  // Correlate higher-order Greek KPIs and expiry buckets directly with activeGexRows / activeGexSurface
+  const derivedGreeks = useMemo(() => {
+    const hasPerStrike = activeGexRows.some(
+      (r) => typeof r.vanna === 'number' || typeof r.charm === 'number' || typeof r.speed === 'number',
+    );
+    const vannaNet = hasPerStrike
+      ? activeGexRows.reduce((s, r) => s + (r.vanna ?? 0), 0)
+      : isCustomFeedOrReplay
+        ? null
+        : (gp?.vanna_net ?? null);
+    const charmNet = hasPerStrike
+      ? activeGexRows.reduce((s, r) => s + (r.charm ?? 0), 0)
+      : isCustomFeedOrReplay
+        ? null
+        : (gp?.charm_net ?? null);
+    const speedNet = activeGexRows.some((r) => typeof r.speed === 'number')
+      ? activeGexRows.reduce((s, r) => s + (r.speed ?? 0), 0)
+      : isCustomFeedOrReplay
+        ? null
+        : (gp?.speed_net ?? null);
+
+    let zeroDteGex: number | null = gp?.zero_dte_gex ?? null;
+    let weeklyGex: number | null = gp?.weekly_gex ?? null;
+    let monthlyGex: number | null = gp?.monthly_gex ?? null;
+    let byExpiry = gp?.by_expiry_stack || [];
+
+    if (activeGexSurface.length > 0) {
+      let z0 = 0;
+      let wk = 0;
+      let mo = 0;
+      const map = new Map<number, { strike: number; nq_strike: number; dte0: number; weekly: number; monthly: number }>();
+      for (const pt of activeGexSurface) {
+        const cur = map.get(pt.strike) || { strike: pt.strike, nq_strike: pt.nq_strike, dte0: 0, weekly: 0, monthly: 0 };
+        if (pt.dte_days <= 1) {
+          z0 += pt.net_gex;
+          cur.dte0 += pt.net_gex;
+        } else if (pt.dte_days <= 8) {
+          wk += pt.net_gex;
+          cur.weekly += pt.net_gex;
+        } else {
+          mo += pt.net_gex;
+          cur.monthly += pt.net_gex;
+        }
+        map.set(pt.strike, cur);
+      }
+      zeroDteGex = z0;
+      weeklyGex = wk;
+      monthlyGex = mo;
+      byExpiry = [...map.values()].map((s) => ({
+        strike: s.strike,
+        nq_strike: s.nq_strike,
+        dte0_gex: Number(s.dte0.toFixed(2)),
+        weekly_gex: Number(s.weekly.toFixed(2)),
+        monthly_gex: Number(s.monthly.toFixed(2)),
+        total_gex: Number((s.dte0 + s.weekly + s.monthly).toFixed(2)),
+      }));
+    } else if (isCustomFeedOrReplay) {
+      zeroDteGex = null;
+      weeklyGex = null;
+      monthlyGex = null;
+      byExpiry = [];
+    }
+
+    return { vannaNet, charmNet, speedNet, zeroDteGex, weeklyGex, monthlyGex, byExpiry };
+  }, [activeGexRows, activeGexSurface, isCustomFeedOrReplay, gp]);
+
   const pressure = gp?.dealer_hedging_pressure ?? 0;
   const pressureClamped = Math.max(-100, Math.min(100, pressure));
   const pressurePct = ((pressureClamped + 100) / 200) * 100;
 
   const expiryStack = useMemo(() => {
-    const raw = gp?.by_expiry_stack || [];
+    const raw = derivedGreeks.byExpiry;
     if (!raw.length) return [];
     const sorted = [...raw].sort((a, b) => Math.abs(a.nq_strike - activeMappedSpot) - Math.abs(b.nq_strike - activeMappedSpot));
     return sorted.slice(0, 18).sort((a, b) => b.nq_strike - a.nq_strike);
-  }, [gp?.by_expiry_stack, activeMappedSpot]);
+  }, [derivedGreeks.byExpiry, activeMappedSpot]);
 
   const maxStackTotal = useMemo(() => {
     let m = 1;
@@ -208,12 +288,12 @@ export function GreeksWorkspace({
           {[
             { label: 'Net Gamma (GEX)', val: fmtCompactMoney(activeNetGex), tone: (activeNetGex ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400' },
             { label: 'Net Delta (DEX)', val: fmtCompactMoney(activeNetDex), tone: (activeNetDex ?? 0) >= 0 ? 'text-sky-400' : 'text-amber-400' },
-            { label: 'Net Vanna', val: fmtCompactMoney(gp?.vanna_net), tone: (gp?.vanna_net ?? 0) >= 0 ? 'text-cyan-300' : 'text-rose-300' },
-            { label: 'Net Charm', val: fmtCompactMoney(gp?.charm_net), tone: (gp?.charm_net ?? 0) >= 0 ? 'text-violet-300' : 'text-orange-300' },
-            { label: 'Net Speed', val: fmtCompactMoney(gp?.speed_net), tone: (gp?.speed_net ?? 0) >= 0 ? 'text-teal-300' : 'text-pink-300' },
-            { label: '0DTE GEX', val: fmtCompactMoney(gp?.zero_dte_gex), tone: (gp?.zero_dte_gex ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300' },
-            { label: 'Weekly GEX', val: fmtCompactMoney(gp?.weekly_gex), tone: (gp?.weekly_gex ?? 0) >= 0 ? 'text-sky-300' : 'text-rose-300' },
-            { label: 'Monthly GEX', val: fmtCompactMoney(gp?.monthly_gex), tone: (gp?.monthly_gex ?? 0) >= 0 ? 'text-indigo-300' : 'text-rose-300' },
+            { label: 'Net Vanna', val: fmtCompactMoney(derivedGreeks.vannaNet), tone: (derivedGreeks.vannaNet ?? 0) >= 0 ? 'text-cyan-300' : 'text-rose-300' },
+            { label: 'Net Charm / Day', val: fmtCompactMoney(derivedGreeks.charmNet), tone: (derivedGreeks.charmNet ?? 0) >= 0 ? 'text-violet-300' : 'text-orange-300' },
+            { label: 'Net Speed', val: fmtCompactMoney(derivedGreeks.speedNet), tone: (derivedGreeks.speedNet ?? 0) >= 0 ? 'text-teal-300' : 'text-pink-300' },
+            { label: '0DTE GEX', val: fmtCompactMoney(derivedGreeks.zeroDteGex), tone: (derivedGreeks.zeroDteGex ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300' },
+            { label: 'Weekly GEX', val: fmtCompactMoney(derivedGreeks.weeklyGex), tone: (derivedGreeks.weeklyGex ?? 0) >= 0 ? 'text-sky-300' : 'text-rose-300' },
+            { label: 'Monthly GEX', val: fmtCompactMoney(derivedGreeks.monthlyGex), tone: (derivedGreeks.monthlyGex ?? 0) >= 0 ? 'text-indigo-300' : 'text-rose-300' },
           ].map((k) => (
             <div key={k.label} className="px-3 py-2.5 min-w-0">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 truncate">{k.label}</div>
@@ -261,7 +341,7 @@ export function GreeksWorkspace({
               {[
                 { label: 'Multi-Expiry Matrix', active: showGammaMatrix, toggle: () => setShowGammaMatrix((v) => !v) },
                 { label: '3D GEX Heatmap', active: show3dHeatmap, toggle: () => setShow3dHeatmap((v) => !v) },
-                { label: 'GEX · DEX Profile', active: showGreekProfile, toggle: () => setShowGreekProfile((v) => !v) },
+                { label: 'GEX · DEX Clouds', active: showGreekProfile, toggle: () => setShowGreekProfile((v) => !v) },
                 { label: 'Cross-Proxy Basis', active: showBasisTracker, toggle: () => setShowBasisTracker((v) => !v) },
                 { label: 'Wall Migration', active: showMigration, toggle: () => setShowMigration((v) => !v) },
                 { label: 'Historical GEX', active: showHistGex, toggle: () => setShowHistGex((v) => !v) },
@@ -480,6 +560,30 @@ export function GreeksWorkspace({
           underlyingSpot={hasStrikeReplay ? activeMappedSpot : underlyingSpot}
           symbolLabel={hasStrikeReplay ? `${symbol} (REPLAY)` : symbol}
           feedModeBadge={activeFeedBadge}
+          delayedData={
+            hasStrikeReplay
+              ? undefined
+              : {
+                  rows: delayedView.gexLevelsTop,
+                  surface: delayedView.gexSurface,
+                  callWallNq: delayedView.callWallNq,
+                  putWallNq: delayedView.putWallNq,
+                  gammaFlipNq: delayedView.gammaFlipNq,
+                }
+          }
+          staticData={
+            hasStrikeReplay
+              ? undefined
+              : {
+                  rows: staticView.gexLevelsTop,
+                  surface: staticView.gexSurface,
+                  callWallNq: staticView.callWallNq,
+                  putWallNq: staticView.putWallNq,
+                  gammaFlipNq: staticView.gammaFlipNq,
+                }
+          }
+          cloudPrefs={cloudPrefs}
+          onCloudPrefsChange={onCloudPrefsChange}
         />
       )}
 

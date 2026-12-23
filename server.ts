@@ -12,6 +12,7 @@ import {
   parseOccSymbol,
   solveBsmIv,
   yearsToExpiry,
+  type BacktestDataSummary,
   type BacktestSessionResponse,
   type BasisHistoryPoint,
   type BasisHistoryResponse,
@@ -42,9 +43,11 @@ import {
   getGexVaultStats,
   getRecordedGexVaultHistory,
   getRecordedGexZoneFrames,
+  listCachedBinanceAggDays,
   lookupHistoricalGexAt,
   recordGexVaultSnapshot,
   recordGexZoneFrame,
+  syncBinanceAggTradesRange,
 } from './server/historicalArchive.ts';
 import { loadArchivedGexDays, startBackgroundFreeGexWarmup } from './server/freeGexBackfill.ts';
 import {
@@ -54,10 +57,24 @@ import {
   loadCachedAlpacaFrames,
 } from './server/alpacaOptions.ts';
 import {
+  DUKASCOPY_MARKET_MAP,
+  importDukascopyRange,
+  listCachedDukascopyDays,
+} from './server/dukascopyTicks.ts';
+import {
+  ALPACA_ORDERFLOW_MAP,
+  importAlpacaOrderflowRange,
+  listCachedAlpacaOrderflowDays,
+} from './server/alpacaOrderflow.ts';
+import {
   DATA_ROOT,
   ensureDataDirs,
   getBacktestDir,
+  getCandleAggTradesDir,
+  getCandleAlpacaOrderflowDir,
+  getCandleDukascopyDir,
   getDomExportDir,
+  getGexMarketDir,
   getGreeksExportDir,
   migrateLegacyStateToData,
   replaceDatedFile,
@@ -446,6 +463,81 @@ function selectExpirationsForFilter(allExpsSorted: string[], filter: GexExpiryFi
   return pool.slice(0, 7);
 }
 
+function solveGammaFlipUnderlying(
+  contracts: Array<{ expiration: string; strike: number; right: 'C' | 'P'; iv: number; effOi: number }>,
+  gexSpot: number,
+  gexRows: Array<{ strike: number; gex: number }>,
+  nowMs: number,
+  rf1m: number,
+  gexDiv: number,
+  fallbackIv: number,
+): number | null {
+  if (!(gexSpot > 0)) return null;
+
+  // 1) Wide cumulative dealer GEX zero-crossing sweep (±28% spot, contracts within ±30%)
+  // Fixes high-IV assets like BTC/IBIT where ±6% stays strictly one-sided.
+  if (contracts.length > 0) {
+    const nearContracts = contracts.filter((c) => Math.abs(c.strike - gexSpot) / gexSpot <= 0.30);
+    if (nearContracts.length > 0) {
+      const steps = 65;
+      const gridTotals: { s: number; gex: number }[] = [];
+      for (let i = 0; i < steps; i++) {
+        const sTest = gexSpot * (0.72 + (0.56 * i) / (steps - 1));
+        let total = 0;
+        for (const c of nearContracts) {
+          const tau = yearsToExpiry(c.expiration, nowMs);
+          const ivEff = c.iv > 0.04 ? c.iv : fallbackIv > 0.04 ? fallbackIv : 0.25;
+          const { gamma } = computeBsmGreeks(sTest, c.strike, tau, ivEff, c.right === 'C', rf1m, gexDiv);
+          total += (c.right === 'C' ? 1 : -1) * c.effOi * gamma * 100 * sTest;
+        }
+        gridTotals.push({ s: sTest, gex: total });
+      }
+      let bestCross: number | null = null;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < gridTotals.length - 1; i++) {
+        const a = gridTotals[i];
+        const b = gridTotals[i + 1];
+        if ((a.gex < 0 && b.gex > 0) || (a.gex > 0 && b.gex < 0)) {
+          const frac = -a.gex / (b.gex - a.gex);
+          const cross = a.s + frac * (b.s - a.s);
+          const dist = Math.abs(cross - gexSpot);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestCross = cross;
+          }
+        }
+      }
+      if (bestCross !== null) return bestCross;
+    }
+  }
+
+  // 2) Honest local fallback: if cumulative curve never flips within ±28% (e.g. heavy call-wall skew on IBIT),
+  // check the actual per-strike net GEX profile within ±15% of spot for a genuine sign change.
+  const local = gexRows
+    .filter((r) => Math.abs(r.strike - gexSpot) / gexSpot <= 0.15 && Number.isFinite(r.gex) && r.gex !== 0)
+    .sort((a, b) => a.strike - b.strike);
+  if (local.length >= 2) {
+    let bestCross: number | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < local.length - 1; i++) {
+      const a = local[i];
+      const b = local[i + 1];
+      if ((a.gex < 0 && b.gex > 0) || (a.gex > 0 && b.gex < 0)) {
+        const frac = -a.gex / (b.gex - a.gex);
+        const cross = a.strike + frac * (b.strike - a.strike);
+        const dist = Math.abs(cross - gexSpot);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestCross = cross;
+        }
+      }
+    }
+    if (bestCross !== null) return bestCross;
+  }
+
+  return null;
+}
+
 function computeExposureAggregate(
   gexChain: OptionRow[],
   gexSpot: number,
@@ -464,6 +556,10 @@ function computeExposureAggregate(
       putOi: number;
       gex: number;
       dex: number;
+      callGex: number;
+      putGex: number;
+      callDex: number;
+      putDex: number;
       vanna: number;
       charm: number;
       speed: number;
@@ -490,6 +586,7 @@ function computeExposureAggregate(
       callOi: number;
       putOi: number;
       netGex: number;
+      netDex: number;
       ivSum: number;
       ivCnt: number;
     }
@@ -551,6 +648,10 @@ function computeExposureAggregate(
       putOi: 0,
       gex: 0,
       dex: 0,
+      callGex: 0,
+      putGex: 0,
+      callDex: 0,
+      putDex: 0,
       vanna: 0,
       charm: 0,
       speed: 0,
@@ -564,13 +665,21 @@ function computeExposureAggregate(
     const gexContribution = sign * effOi * useGamma * 100 * gexSpot;
     const dexContribution = effOi * useDelta * 100 * gexSpot;
     const vannaContribution = sign * effOi * useVanna * 100 * gexSpot * 0.01;
-    const charmContribution = sign * effOi * useCharm * 100 * gexSpot;
+    // computeBsmGreeks returns annualized charm (dDelta/dYear); convert to daily Dollar Charm (/ 365)
+    const charmContribution = (sign * effOi * useCharm * 100 * gexSpot) / 365;
     const speedContribution = sign * effOi * useSpeed * 100 * gexSpot * gexSpot * 0.01;
     const vegaContribution = effOi * useVega * 100;
     const thetaContribution = effOi * useTheta * 100;
 
-    if (row.right === 'C') b.callOi += effOi;
-    else b.putOi += effOi;
+    if (row.right === 'C') {
+      b.callOi += effOi;
+      b.callGex += gexContribution;
+      b.callDex += dexContribution;
+    } else {
+      b.putOi += effOi;
+      b.putGex += gexContribution;
+      b.putDex += dexContribution;
+    }
     b.gex += gexContribution;
     b.dex += dexContribution;
     b.vanna += vannaContribution;
@@ -594,12 +703,14 @@ function computeExposureAggregate(
         callOi: 0,
         putOi: 0,
         netGex: 0,
+        netDex: 0,
         ivSum: 0,
         ivCnt: 0,
       };
       if (row.right === 'C') cell.callOi += effOi;
       else cell.putOi += effOi;
       cell.netGex += gexContribution;
+      cell.netDex += dexContribution;
       if (row.iv > 0) {
         cell.ivSum += row.iv;
         cell.ivCnt += 1;
@@ -644,6 +755,10 @@ function computeExposureAggregate(
       put_oi: Math.round(b.putOi),
       gex: Number(b.gex.toFixed(2)),
       dex: Number(b.dex.toFixed(2)),
+      call_gex: Number(b.callGex.toFixed(2)),
+      put_gex: Number(b.putGex.toFixed(2)),
+      call_dex: Number(b.callDex.toFixed(2)),
+      put_dex: Number(b.putDex.toFixed(2)),
       vanna: Number(b.vanna.toFixed(2)),
       charm: Number(b.charm.toFixed(2)),
       speed: Number(b.speed.toFixed(2)),
@@ -654,31 +769,21 @@ function computeExposureAggregate(
     });
   }
 
-  let gammaFlipUnderlying: number | null = null;
-  if (activeContracts.length > 0 && gexSpot > 0) {
-    const nearContracts = activeContracts.filter((ac) => Math.abs(ac.row.strike - gexSpot) / gexSpot <= 0.12);
-    const steps = 25;
-    const gridTotals: { s: number; gex: number }[] = [];
-    for (let i = 0; i < steps; i++) {
-      const sTest = gexSpot * (0.94 + (0.12 * i) / (steps - 1));
-      let total = 0;
-      for (const ac of nearContracts) {
-        const tau = yearsToExpiry(ac.row.expiration, nowMs);
-        const { gamma } = computeBsmGreeks(sTest, ac.row.strike, tau, ac.row.iv > 0.04 ? ac.row.iv : 0.25, ac.row.right === 'C', rf1m, gexDiv);
-        total += (ac.row.right === 'C' ? 1 : -1) * ac.effOi * gamma * 100 * sTest;
-      }
-      gridTotals.push({ s: sTest, gex: total });
-    }
-    for (let i = 0; i < gridTotals.length - 1; i++) {
-      const a = gridTotals[i];
-      const b = gridTotals[i + 1];
-      if ((a.gex < 0 && b.gex > 0) || (a.gex > 0 && b.gex < 0)) {
-        const frac = -a.gex / (b.gex - a.gex);
-        gammaFlipUnderlying = a.s + frac * (b.s - a.s);
-        break;
-      }
-    }
-  }
+  const gammaFlipUnderlying = solveGammaFlipUnderlying(
+    activeContracts.map((ac) => ({
+      expiration: ac.row.expiration,
+      strike: ac.row.strike,
+      right: ac.row.right,
+      iv: ac.row.iv,
+      effOi: ac.effOi,
+    })),
+    gexSpot,
+    gexRows,
+    nowMs,
+    rf1m,
+    gexDiv,
+    fallbackIv,
+  );
 
   const maxRowGex = Math.max(...gexRows.map((r) => Math.abs(r.gex)), 1);
   const maxRowDex = Math.max(...gexRows.map((r) => Math.abs(r.dex)), 1);
@@ -701,6 +806,7 @@ function computeExposureAggregate(
       call_oi: Math.round(cell.callOi),
       put_oi: Math.round(cell.putOi),
       net_gex: Number(cell.netGex.toFixed(2)),
+      net_dex: Number(cell.netDex.toFixed(2)),
       iv: cell.ivCnt > 0 ? Number((cell.ivSum / cell.ivCnt).toFixed(4)) : 0,
     }));
 
@@ -884,12 +990,94 @@ const liveBsmAggCache = new Map<
   string,
   {
     computedAtMs: number;
+    anchoredAtMs: number;
     slowUpdatedAt: number;
     spotUsed: number;
+    anchorRatio: number;
+    anchorBasis: number;
+    lastFrameRecordedMs: number;
     rev: number;
     agg: ReturnType<typeof computeExposureAggregate>;
   }
 >();
+
+interface GexStabilityConfig {
+  spotPct: number;
+  wallPct: number;
+  netGexPct: number;
+  softRefreshSec: number;
+  softSpotPct: number;
+  softWallPct: number;
+  softNetGexPct: number;
+  checkIntervalSec: number;
+}
+
+const DEFAULT_GEX_STABILITY_CONFIG: GexStabilityConfig = {
+  spotPct: 0.12, // 0.12% (~34 pts on NQ)
+  wallPct: 0.10, // 0.10% (~28 pts on NQ)
+  netGexPct: 6.0, // 6% Net GEX shift
+  softRefreshSec: 45, // 45s gentle catch-up
+  softSpotPct: 0.05, // 0.05% (~14 pts on NQ)
+  softWallPct: 0.04, // 0.04% (~11 pts on NQ)
+  softNetGexPct: 2.5, // 2.5% Net GEX drift
+  checkIntervalSec: 3, // evaluate BSM every 3s
+};
+
+const GEX_STABILITY_FILE = path.join(STATE_DIR, 'gex_stability_config.json');
+
+function clampNum(v: unknown, fallback: number, min: number, max: number, decimals = 3): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(min, Math.min(max, n));
+  const f = 10 ** decimals;
+  return Math.round(clamped * f) / f;
+}
+
+function sanitizeGexStabilityConfig(raw: Partial<GexStabilityConfig> | null | undefined): GexStabilityConfig {
+  const d = DEFAULT_GEX_STABILITY_CONFIG;
+  return {
+    spotPct: clampNum(raw?.spotPct, d.spotPct, 0, 5, 3),
+    wallPct: clampNum(raw?.wallPct, d.wallPct, 0, 5, 3),
+    netGexPct: clampNum(raw?.netGexPct, d.netGexPct, 0, 100, 2),
+    softRefreshSec: clampNum(raw?.softRefreshSec, d.softRefreshSec, 1, 900, 0),
+    softSpotPct: clampNum(raw?.softSpotPct, d.softSpotPct, 0, 5, 3),
+    softWallPct: clampNum(raw?.softWallPct, d.softWallPct, 0, 5, 3),
+    softNetGexPct: clampNum(raw?.softNetGexPct, d.softNetGexPct, 0, 50, 2),
+    checkIntervalSec: clampNum(raw?.checkIntervalSec, d.checkIntervalSec, 0.5, 30, 1),
+  };
+}
+
+function loadGexStabilityConfig(): GexStabilityConfig {
+  try {
+    if (fs.existsSync(GEX_STABILITY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(GEX_STABILITY_FILE, 'utf8'));
+      return sanitizeGexStabilityConfig(parsed);
+    }
+  } catch {
+    // fall back to defaults
+  }
+  return { ...DEFAULT_GEX_STABILITY_CONFIG };
+}
+
+function saveGexStabilityConfig(next: Partial<GexStabilityConfig>): GexStabilityConfig {
+  const sanitized = sanitizeGexStabilityConfig({ ...gexStabilityConfig, ...next });
+  gexStabilityConfig = sanitized;
+  try {
+    fs.writeFileSync(GEX_STABILITY_FILE, JSON.stringify(sanitized, null, 2), 'utf8');
+  } catch {
+    // non-fatal on read-only FS
+  }
+  // Immediately re-evaluate and re-anchor active caches against the new threshold
+  for (const entry of liveBsmAggCache.values()) {
+    entry.computedAtMs = 0;
+    entry.anchoredAtMs = 0;
+  }
+  lastSseBsmRev.clear();
+  return sanitized;
+}
+
+let gexStabilityConfig: GexStabilityConfig = loadGexStabilityConfig();
+const GEX_HEARTBEAT_FRAME_MS = 10_000; // heartbeat zone frame max cadence
 
 function buildSsePayload(
   snapshot: PublicSnapshot,
@@ -919,7 +1107,7 @@ function buildSsePayload(
     basis: snapshot.basis,
     dealer_exposure: snapshot.dealer_exposure,
     gex_key_levels: snapshot.gex_key_levels,
-    ...(includeUpdatedLevels ? { gex_levels_top: snapshot.gex_levels_top.slice(0, 48) } : {}),
+    ...(includeUpdatedLevels ? { gex_levels_top: snapshot.gex_levels_top.slice(0, 160) } : {}),
     orderflow: compactOrderflow,
   };
 }
@@ -972,7 +1160,7 @@ function broadcastSseForSymbol(symbol: string, snapshot: PublicSnapshot) {
       .join(','),
   ].join('|');
   if (!slowChanged && !bsmChanged && lastSseFingerprint.get(symbol) === fp && now - prevMs < 2500) return;
-  if (!slowChanged && !bsmChanged && now - prevMs < 350) return;
+  if (!slowChanged && !bsmChanged && now - prevMs < 250) return;
   lastSseBroadcastMs.set(symbol, now);
   lastSseFingerprint.set(symbol, fp);
   if (slowChanged) lastSseSlowUpdatedAt.set(symbol, slowUpdatedAt);
@@ -1109,16 +1297,17 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   const liveSpotInput = liveUnderlyingApprox > 0 ? liveUnderlyingApprox : sc.gexSpot;
   const bsmCacheKey = `${spec.id}:${expiryFilter}`;
   let cachedLiveBsm = liveBsmAggCache.get(bsmCacheKey);
-  const shouldRefreshLiveBsm =
+  const needsInitialAnchor = !cachedLiveBsm;
+  const shouldEvaluateCandidate =
     gexChainForLive.length > 0 &&
     liveSpotInput > 0 &&
-    (!cachedLiveBsm ||
-      cachedLiveBsm.slowUpdatedAt !== sc.updatedAt ||
-      nowMs - cachedLiveBsm.computedAtMs >= 900);
+    (needsInitialAnchor ||
+      cachedLiveBsm!.slowUpdatedAt !== sc.updatedAt ||
+      nowMs - cachedLiveBsm!.computedAtMs >= gexStabilityConfig.checkIntervalSec * 1000);
 
-  if (shouldRefreshLiveBsm) {
+  if (shouldEvaluateCandidate) {
     const fallbackIvEff = sc.vxnProxy > 5 ? sc.vxnProxy / 100 : 0.25;
-    const liveAgg = computeExposureAggregate(
+    const candAgg = computeExposureAggregate(
       gexChainForLive,
       liveSpotInput,
       sc.rf1m,
@@ -1129,29 +1318,115 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       true,
       fallbackIvEff,
     );
-    if (liveAgg.gexRows.length > 0) {
-      cachedLiveBsm = {
-        computedAtMs: nowMs,
-        slowUpdatedAt: sc.updatedAt,
-        spotUsed: liveSpotInput,
-        rev: ((cachedLiveBsm?.rev ?? 0) + 1) % 1_000_000,
-        agg: liveAgg,
-      };
-      liveBsmAggCache.set(bsmCacheKey, cachedLiveBsm);
+    if (candAgg.gexRows.length > 0) {
+      if (!cachedLiveBsm) {
+        cachedLiveBsm = {
+          computedAtMs: nowMs,
+          anchoredAtMs: nowMs,
+          slowUpdatedAt: sc.updatedAt,
+          spotUsed: liveSpotInput,
+          anchorRatio: ratio,
+          anchorBasis: basis,
+          lastFrameRecordedMs: 0,
+          rev: 1,
+          agg: candAgg,
+        };
+        liveBsmAggCache.set(bsmCacheKey, cachedLiveBsm);
+      } else {
+        // Balanced significance gate: calm during tick noise, yet still tracks real intraday moves & slow drifts
+        const prev = cachedLiveBsm;
+        const baseSpot = Math.max(prev.spotUsed, liveSpotInput, 1);
+        const spotShiftPct = Math.abs(liveSpotInput - prev.spotUsed) / baseSpot;
+        const netDenom = Math.max(Math.abs(prev.agg.netGex), 1_000_000);
+        const netShiftPct = Math.abs(candAgg.netGex - prev.agg.netGex) / netDenom;
+        const wallMovedBy = (a: number | null, b: number | null, pct: number) => {
+          if (a === null && b === null) return false;
+          if (a === null || b === null) return true;
+          return Math.abs(a - b) / baseSpot >= pct;
+        };
+        const mapWith = (lvl: number, r: number, b: number) =>
+          sc.gexUnderlying === spec.cboePrimary ? (r > 0 ? lvl * r + b : lvl) : lvl + b;
+        const rawMappedSpot = mapWith(prev.spotUsed, ratio, basis);
+        const anchoredMappedSpot = mapWith(prev.spotUsed, prev.anchorRatio, prev.anchorBasis);
+        const basisShiftPct = Math.abs(rawMappedSpot - anchoredMappedSpot) / Math.max(targetSpot, anchoredMappedSpot, 1);
+
+        const cfg = gexStabilityConfig;
+        const isPureLive = cfg.spotPct <= 0 && cfg.wallPct <= 0 && cfg.netGexPct <= 0;
+        const spotThresh = cfg.spotPct / 100;
+        const wallThresh = cfg.wallPct / 100;
+        const netThresh = cfg.netGexPct / 100;
+        const softSpotThresh = cfg.softSpotPct / 100;
+        const softWallThresh = cfg.softWallPct / 100;
+        const softNetThresh = cfg.softNetGexPct / 100;
+
+        const isImmediateMove =
+          isPureLive ||
+          (spotThresh > 0 && spotShiftPct >= spotThresh) ||
+          (netThresh > 0 && netShiftPct >= netThresh) ||
+          (wallThresh > 0 &&
+            (basisShiftPct >= wallThresh ||
+              wallMovedBy(candAgg.callWallUnderlying, prev.agg.callWallUnderlying, wallThresh) ||
+              wallMovedBy(candAgg.putWallUnderlying, prev.agg.putWallUnderlying, wallThresh) ||
+              wallMovedBy(candAgg.gammaFlipUnderlying, prev.agg.gammaFlipUnderlying, wallThresh)));
+
+        const isSoftDriftMove =
+          !isPureLive &&
+          nowMs - prev.anchoredAtMs >= cfg.softRefreshSec * 1000 &&
+          ((softSpotThresh > 0 && spotShiftPct >= softSpotThresh) ||
+            (softNetThresh > 0 && netShiftPct >= softNetThresh) ||
+            (softWallThresh > 0 &&
+              (basisShiftPct >= softWallThresh ||
+                wallMovedBy(candAgg.callWallUnderlying, prev.agg.callWallUnderlying, softWallThresh) ||
+                wallMovedBy(candAgg.putWallUnderlying, prev.agg.putWallUnderlying, softWallThresh) ||
+                wallMovedBy(candAgg.gammaFlipUnderlying, prev.agg.gammaFlipUnderlying, softWallThresh))));
+
+        if (isImmediateMove || isSoftDriftMove) {
+          cachedLiveBsm = {
+            computedAtMs: nowMs,
+            anchoredAtMs: nowMs,
+            slowUpdatedAt: sc.updatedAt,
+            spotUsed: liveSpotInput,
+            anchorRatio: ratio,
+            anchorBasis: basis,
+            lastFrameRecordedMs: prev.lastFrameRecordedMs,
+            rev: (prev.rev + 1) % 1_000_000,
+            agg: candAgg,
+          };
+          liveBsmAggCache.set(bsmCacheKey, cachedLiveBsm);
+        } else {
+          // Hold anchored exposure, walls, flip, and ratio/basis steady until a meaningful move or soft drift interval
+          prev.computedAtMs = nowMs;
+          prev.slowUpdatedAt = sc.updatedAt;
+        }
+      }
     }
   } else if (expiryFilter !== 'all' && !cachedLiveBsm && gexChainForLive.length > 0) {
     const filt = computeExposureAggregate(gexChainForLive, sc.gexSpot, sc.rf1m, gexDivForLive, expiryFilter, nowMs, 'intraday_15m_flow');
     if (filt.gexRows.length > 0) {
       cachedLiveBsm = {
         computedAtMs: nowMs,
+        anchoredAtMs: nowMs,
         slowUpdatedAt: sc.updatedAt,
         spotUsed: sc.gexSpot,
+        anchorRatio: ratio,
+        anchorBasis: basis,
+        lastFrameRecordedMs: 0,
         rev: 1,
         agg: filt,
       };
       liveBsmAggCache.set(bsmCacheKey, cachedLiveBsm);
     }
   }
+
+  // Use the anchored ratio/basis so GEX strike prices stay rock-solid horizontal lines until a significant shift occurs
+  const stableRatio = cachedLiveBsm?.anchorRatio ?? ratio;
+  const stableBasis = cachedLiveBsm?.anchorBasis ?? basis;
+  const toTargetStable = (lvl: number) => {
+    if (sc.gexUnderlying === spec.cboePrimary) {
+      return stableRatio > 0 ? lvl * stableRatio + stableBasis : lvl;
+    }
+    return lvl + stableBasis;
+  };
 
   if (cachedLiveBsm && cachedLiveBsm.agg.gexRows.length > 0) {
     activeGexRows = cachedLiveBsm.agg.gexRows;
@@ -1184,7 +1459,7 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   let liveNetDexAcc = 0;
 
   const mappedGexRows: GexStrikeRow[] = activeGexRows.map((r) => {
-    const mappedStrike = Number(toTarget(r.strike).toFixed(2));
+    const mappedStrike = Number(toTargetStable(r.strike).toFixed(2));
     const liveGex = Number(r.gex.toFixed(2));
     const liveDex = Number(r.dex.toFixed(2));
 
@@ -1248,7 +1523,7 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
     fallbackConf: number,
   ) => {
     if (underlyingStrike === null || !Number.isFinite(underlyingStrike)) return;
-    const mappedStrike = Number(toTarget(underlyingStrike).toFixed(2));
+    const mappedStrike = Number(toTargetStable(underlyingStrike).toFixed(2));
     const matchRow = mappedRowByUnderlying.get(underlyingStrike);
     const hitInfo = evaluateLevelHitStatus(
       tracker,
@@ -1567,16 +1842,23 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       call_wall_underlying: stableCwUnderlying,
       put_wall_underlying: stablePwUnderlying,
       gamma_flip_underlying: stableFlipUnderlying !== null ? Number(stableFlipUnderlying.toFixed(2)) : null,
-      call_wall_nq: stableCwUnderlying !== null ? Number(toTarget(stableCwUnderlying).toFixed(2)) : null,
-      put_wall_nq: stablePwUnderlying !== null ? Number(toTarget(stablePwUnderlying).toFixed(2)) : null,
-      gamma_flip_nq: stableFlipUnderlying !== null ? Number(toTarget(stableFlipUnderlying).toFixed(2)) : null,
+      call_wall_nq: stableCwUnderlying !== null ? Number(toTargetStable(stableCwUnderlying).toFixed(2)) : null,
+      put_wall_nq: stablePwUnderlying !== null ? Number(toTargetStable(stablePwUnderlying).toFixed(2)) : null,
+      gamma_flip_nq: stableFlipUnderlying !== null ? Number(toTargetStable(stableFlipUnderlying).toFixed(2)) : null,
       cw_confidence_pct: cwKey?.confidence_pct,
       pw_confidence_pct: pwKey?.confidence_pct,
       flip_confidence_pct: flipKey?.confidence_pct,
       gex_overall_confidence_pct: overallAccAvg,
     },
     gex_key_levels: gexKeyLevels,
-    gex_levels_top: mappedGexRows.slice(0, 72),
+    gex_levels_top: (() => {
+      // Preserve complete dense strike coverage around spot (no arbitrary holes from small top-N caps)
+      if (mappedGexRows.length <= 160) return mappedGexRows;
+      const byNearSpot = [...mappedGexRows].sort(
+        (a, b) => Math.abs(a.nq_strike - targetSpot) - Math.abs(b.nq_strike - targetSpot),
+      );
+      return byNearSpot.slice(0, 160).sort((a, b) => Math.abs(b.gex) - Math.abs(a.gex));
+    })(),
     gex_surface: mappedSurface,
     premarket_static: premarketStaticSnap,
     intraday_gex_migration: intradayGexMigrationByMarket.get(spec.id)?.points || [],
@@ -1732,10 +2014,16 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
         net_gex: snap.dealer_exposure.net_gex,
         net_dex: snap.dealer_exposure.net_dex,
       });
-      if (snap.gex_levels_top.length > 0) {
+      const liveBsmEntry = liveBsmAggCache.get(bsmCacheKey);
+      const shouldRecordFrame =
+        !liveBsmEntry ||
+        nowMs - liveBsmEntry.lastFrameRecordedMs >= GEX_HEARTBEAT_FRAME_MS ||
+        (lastSseBsmRev.get(spec.id) ?? 0) !== liveBsmEntry.rev;
+      if (shouldRecordFrame && snap.gex_levels_top.length > 0) {
+        if (liveBsmEntry) liveBsmEntry.lastFrameRecordedMs = nowMs;
         const topZones = [...snap.gex_levels_top]
-          .sort((a, b) => Math.max(Math.abs(b.gex), Math.abs(b.dex) * 0.2) - Math.max(Math.abs(a.gex), Math.abs(a.dex) * 0.2))
-          .slice(0, 42);
+          .sort((a, b) => Math.abs(a.nq_strike - snap.spots.NQ.price) - Math.abs(b.nq_strike - snap.spots.NQ.price))
+          .slice(0, 120);
         recordGexZoneFrame(spec.id, {
           t: nowMs,
           feed: '15M',
@@ -2079,6 +2367,10 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         putOi: number;
         gex: number;
         dex: number;
+        callGex: number;
+        putGex: number;
+        callDex: number;
+        putDex: number;
         vanna: number;
         charm: number;
         vega: number;
@@ -2090,7 +2382,7 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
     >();
     const surfaceMap = new Map<
       string,
-      { expiration: string; dte_days: number; strike: number; callOi: number; putOi: number; netGex: number; ivSum: number; ivCnt: number }
+      { expiration: string; dte_days: number; strike: number; callOi: number; putOi: number; netGex: number; netDex: number; ivSum: number; ivCnt: number }
     >();
     const activeContracts: OptionRow[] = [];
     const nowMs = Date.now();
@@ -2118,6 +2410,10 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         putOi: 0,
         gex: 0,
         dex: 0,
+        callGex: 0,
+        putGex: 0,
+        callDex: 0,
+        putDex: 0,
         vanna: 0,
         charm: 0,
         vega: 0,
@@ -2131,12 +2427,20 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
       const gexContribution = sign * effOi * row.gamma * 100 * gexSpot;
       const dexContribution = effOi * row.delta * 100 * gexSpot;
       const vannaContribution = sign * effOi * row.vanna * 100 * gexSpot * 0.01;
-      const charmContribution = sign * effOi * row.charm * 100 * gexSpot;
+      // computeBsmGreeks returns annualized charm (dDelta/dYear); convert to daily Dollar Charm (/ 365)
+      const charmContribution = (sign * effOi * row.charm * 100 * gexSpot) / 365;
       const vegaContribution = effOi * (row.vega ?? 0) * 100;
       const thetaContribution = effOi * (row.theta ?? 0) * 100;
 
-      if (row.right === 'C') b.callOi += effOi;
-      else b.putOi += effOi;
+      if (row.right === 'C') {
+        b.callOi += effOi;
+        b.callGex += gexContribution;
+        b.callDex += dexContribution;
+      } else {
+        b.putOi += effOi;
+        b.putGex += gexContribution;
+        b.putDex += dexContribution;
+      }
       b.gex += gexContribution;
       b.dex += dexContribution;
       b.vanna += vannaContribution;
@@ -2159,12 +2463,14 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
           callOi: 0,
           putOi: 0,
           netGex: 0,
+          netDex: 0,
           ivSum: 0,
           ivCnt: 0,
         };
         if (row.right === 'C') cell.callOi += effOi;
         else cell.putOi += effOi;
         cell.netGex += gexContribution;
+        cell.netDex += dexContribution;
         if (row.iv > 0) {
           cell.ivSum += row.iv;
           cell.ivCnt += 1;
@@ -2207,6 +2513,10 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         put_oi: Math.round(b.putOi),
         gex: Number(b.gex.toFixed(2)),
         dex: Number(b.dex.toFixed(2)),
+        call_gex: Number(b.callGex.toFixed(2)),
+        put_gex: Number(b.putGex.toFixed(2)),
+        call_dex: Number(b.callDex.toFixed(2)),
+        put_dex: Number(b.putDex.toFixed(2)),
         vanna: Number(b.vanna.toFixed(2)),
         charm: Number(b.charm.toFixed(2)),
         vega: Number(b.vega.toFixed(2)),
@@ -2216,34 +2526,25 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
       });
     }
 
-    let gammaFlipUnderlying: number | null = null;
-    if (activeContracts.length > 0 && gexSpot > 0) {
-      const nearContracts = activeContracts.filter((c) => Math.abs(c.strike - gexSpot) / gexSpot <= 0.12);
-      const steps = 31;
-      const gridTotals: { s: number; gex: number }[] = [];
-      for (let i = 0; i < steps; i++) {
-        const sTest = gexSpot * (0.94 + (0.12 * i) / (steps - 1));
-        let total = 0;
-        for (const c of nearContracts) {
-          const expIdx = nearExps.indexOf(c.expiration);
-          const frontWeight = expIdx === 0 ? 1.5 : expIdx === 1 ? 1.15 : expIdx <= 3 ? 0.55 : 0.25;
-          const effOi = c.open_interest * frontWeight + 1.25 * c.volume;
-          const tau = yearsToExpiry(c.expiration, nowMs);
-          const { gamma } = computeBsmGreeks(sTest, c.strike, tau, c.iv > 0.04 ? c.iv : 0.25, c.right === 'C', rf1m, gexDiv);
-          total += (c.right === 'C' ? 1 : -1) * effOi * gamma * 100 * sTest;
-        }
-        gridTotals.push({ s: sTest, gex: total });
-      }
-      for (let i = 0; i < gridTotals.length - 1; i++) {
-        const a = gridTotals[i];
-        const b = gridTotals[i + 1];
-        if ((a.gex < 0 && b.gex > 0) || (a.gex > 0 && b.gex < 0)) {
-          const frac = -a.gex / (b.gex - a.gex);
-          gammaFlipUnderlying = a.s + frac * (b.s - a.s);
-          break;
-        }
-      }
-    }
+    const gammaFlipUnderlying = solveGammaFlipUnderlying(
+      activeContracts.map((c) => {
+        const expIdx = nearExps.indexOf(c.expiration);
+        const frontWeight = expIdx === 0 ? 1.5 : expIdx === 1 ? 1.15 : expIdx <= 3 ? 0.55 : 0.25;
+        return {
+          expiration: c.expiration,
+          strike: c.strike,
+          right: c.right,
+          iv: c.iv,
+          effOi: c.open_interest * frontWeight + 1.25 * c.volume,
+        };
+      }),
+      gexSpot,
+      gexRows,
+      nowMs,
+      rf1m,
+      gexDiv,
+      vxnProxy > 5 ? vxnProxy / 100 : 0.25,
+    );
 
     const maxRowGex = Math.max(...gexRows.map((r) => Math.abs(r.gex)), 1);
     const maxRowDex = Math.max(...gexRows.map((r) => Math.abs(r.dex)), 1);
@@ -2266,6 +2567,7 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         call_oi: Math.round(cell.callOi),
         put_oi: Math.round(cell.putOi),
         net_gex: Number(cell.netGex.toFixed(2)),
+        net_dex: Number(cell.netDex.toFixed(2)),
         iv: cell.ivCnt > 0 ? Number((cell.ivSum / cell.ivCnt).toFixed(4)) : 0,
       }));
 
@@ -2331,8 +2633,8 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
     if (builtSnap && builtSnap.gex_levels_top.length > 0 && builtSnap.spots.NQ.price > 0) {
       const capNowMs = Date.now();
       const topLiveZones = [...builtSnap.gex_levels_top]
-        .sort((a, b) => Math.max(Math.abs(b.gex), Math.abs(b.dex) * 0.2) - Math.max(Math.abs(a.gex), Math.abs(a.dex) * 0.2))
-        .slice(0, 42);
+        .sort((a, b) => Math.abs(a.nq_strike - builtSnap.spots.NQ.price) - Math.abs(b.nq_strike - builtSnap.spots.NQ.price))
+        .slice(0, 120);
       recordGexZoneFrame(spec.id, {
         t: capNowMs,
         feed: '15M',
@@ -2343,12 +2645,20 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         call_wall_nq: builtSnap.dealer_exposure.call_wall_nq,
         put_wall_nq: builtSnap.dealer_exposure.put_wall_nq,
         gamma_flip_nq: builtSnap.dealer_exposure.gamma_flip_nq,
-        strikes: topLiveZones.map((r) => ({ s: r.nq_strike, g: r.gex, d: r.dex })),
+        strikes: topLiveZones.map((r) => ({
+          s: r.nq_strike,
+          g: r.gex,
+          d: r.dex,
+          ...(r.call_gex !== undefined ? { cg: r.call_gex } : {}),
+          ...(r.put_gex !== undefined ? { pg: r.put_gex } : {}),
+          ...(r.call_dex !== undefined ? { cd: r.call_dex } : {}),
+          ...(r.put_dex !== undefined ? { pd: r.put_dex } : {}),
+        })),
       });
       if (builtSnap.premarket_static?.gex_levels_top?.length) {
         const topDailyZones = [...builtSnap.premarket_static.gex_levels_top]
-          .sort((a, b) => Math.max(Math.abs(b.gex), Math.abs(b.dex) * 0.2) - Math.max(Math.abs(a.gex), Math.abs(a.dex) * 0.2))
-          .slice(0, 42);
+          .sort((a, b) => Math.abs(a.nq_strike - builtSnap.spots.NQ.price) - Math.abs(b.nq_strike - builtSnap.spots.NQ.price))
+          .slice(0, 120);
         recordGexZoneFrame(spec.id, {
           t: capNowMs,
           feed: 'DAILY',
@@ -2464,7 +2774,7 @@ async function startServer() {
   feedManager.subscribeCoinUpdates((coin) => {
     if (scheduledCoinRecomputeTimers.has(coin)) return;
     const elapsed = Date.now() - (lastCoinRecomputeMs.get(coin) ?? 0);
-    const delayMs = elapsed >= 45 ? 0 : Math.max(8, 45 - elapsed);
+    const delayMs = elapsed >= 250 ? 0 : Math.max(40, 250 - elapsed);
     const tmr = setTimeout(() => {
       scheduledCoinRecomputeTimers.delete(coin);
       runCoinRecompute(coin);
@@ -2560,6 +2870,25 @@ async function startServer() {
   app.post('/api/feeds/cme-probe', (_req, res) => {
     const status = cmeAdapterManager.getStatus();
     res.json({ ok: true, detail: status.effectiveSource, status });
+  });
+
+  app.get('/api/gex/stability-config', (_req, res) => {
+    res.json({ config: gexStabilityConfig, defaults: DEFAULT_GEX_STABILITY_CONFIG });
+  });
+
+  app.post('/api/gex/stability-config', (req, res) => {
+    try {
+      const body = req.body || {};
+      const next = body.reset === true
+        ? saveGexStabilityConfig(DEFAULT_GEX_STABILITY_CONFIG)
+        : saveGexStabilityConfig(body.config ?? body);
+      for (const sym of snapshotByMarket.keys()) {
+        recomputeCachedSnapshot(sym);
+      }
+      res.json({ ok: true, config: next, defaults: DEFAULT_GEX_STABILITY_CONFIG });
+    } catch {
+      res.status(400).json({ error: 'Invalid GEX stability threshold payload' });
+    }
   });
 
   app.post('/api/feeds/ninjatrader-ingest', (req, res) => {
@@ -2740,7 +3069,7 @@ async function startServer() {
           premarket_static: undefined,
           feed_telemetry: [],
           intraday_gex_migration: [],
-          gex_levels_top: snapshot.gex_levels_top.slice(0, 36),
+          gex_levels_top: snapshot.gex_levels_top.slice(0, 160),
           orderflow: {
             ...snapshot.orderflow,
             dom_top_bids: snapshot.orderflow.dom_top_bids.slice(0, 200),
@@ -2864,6 +3193,117 @@ async function startServer() {
     }
   });
 
+  app.get('/api/orderflow/providers-status', (_req, res) => {
+    const alpacaConfigured = isAlpacaConfigured();
+    const alpacaFeed = (process.env.ALPACA_STOCKS_FEED || 'iex').trim().toLowerCase() === 'sip' ? 'sip' : 'iex';
+    const markets = ['NQ', 'ES', 'GC', 'BTC'] as const;
+    const coverage = markets.map((sym) => ({
+      symbol: sym,
+      dukascopy: DUKASCOPY_MARKET_MAP[sym]
+        ? {
+            supported: true,
+            instrument: DUKASCOPY_MARKET_MAP[sym].instrument,
+            earliestDate: DUKASCOPY_MARKET_MAP[sym].earliestDate,
+            cachedDays: listCachedDukascopyDays(sym),
+          }
+        : { supported: false, instrument: null, earliestDate: null, cachedDays: [] as string[] },
+      binanceAgg:
+        sym === 'BTC' || sym === 'GC'
+          ? {
+              supported: true,
+              pair: sym === 'BTC' ? 'BTCUSDT' : 'PAXGUSDT',
+              earliestDate: sym === 'BTC' ? '2017-08-17' : '2020-09-01',
+              cachedDays: listCachedBinanceAggDays(sym),
+            }
+          : { supported: false, pair: null, earliestDate: null, cachedDays: [] as string[] },
+      alpacaIex: ALPACA_ORDERFLOW_MAP[sym]
+        ? {
+            supported: true,
+            etf: ALPACA_ORDERFLOW_MAP[sym].etf,
+            earliestDate: ALPACA_ORDERFLOW_MAP[sym].earliestDate,
+            cachedDays: listCachedAlpacaOrderflowDays(sym),
+          }
+        : { supported: false, etf: null, earliestDate: null, cachedDays: [] as string[] },
+    }));
+    return res.json({
+      alpacaConfigured,
+      alpacaFeed,
+      coverage,
+    });
+  });
+
+  app.post('/api/orderflow/import-dukascopy', async (req, res) => {
+    if (!enforceRateLimit(req, res, 'import-dukascopy', 8, 60_000, 'Dukascopy import rate limit reached. Wait briefly before retrying.')) {
+      return;
+    }
+    try {
+      const symbol = String(req.body?.symbol || '').toUpperCase().trim();
+      const startDate = String(req.body?.startDate || '').trim();
+      const endDate = String(req.body?.endDate || startDate).trim();
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+      if (!DUKASCOPY_MARKET_MAP[symbol]) {
+        return res.status(400).json({ error: 'Dukascopy supports NQ, ES, and GC.' });
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+        return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD format.' });
+      }
+      const result = await importDukascopyRange(symbol, startDate, endDate, { forceRefresh });
+      return res.json({ status: 'ok', ...result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Dukascopy import failed.' });
+    }
+  });
+
+  app.post('/api/orderflow/import-binance-agg', async (req, res) => {
+    if (!enforceRateLimit(req, res, 'import-binance-agg', 8, 60_000, 'Binance aggTrades sync limit reached. Wait briefly before retrying.')) {
+      return;
+    }
+    try {
+      const symbol = String(req.body?.symbol || '').toUpperCase().trim();
+      const startDate = String(req.body?.startDate || '').trim();
+      const endDate = String(req.body?.endDate || startDate).trim();
+      const source = req.body?.source === 'futures_um' ? 'futures_um' : 'spot';
+      if (symbol !== 'BTC' && symbol !== 'ETH' && symbol !== 'GC') {
+        return res.status(400).json({ error: 'Binance Vision aggTrades supports BTC, ETH, and GC (PAXGUSDT).' });
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+        return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD format.' });
+      }
+      const result = await syncBinanceAggTradesRange(symbol, startDate, endDate, source);
+      return res.json({ status: 'ok', ...result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Binance aggTrades sync failed.' });
+    }
+  });
+
+  app.post('/api/orderflow/import-alpaca-iex', async (req, res) => {
+    if (!enforceRateLimit(req, res, 'import-alpaca-iex', 8, 60_000, 'Alpaca IEX import rate limit reached. Wait briefly before retrying.')) {
+      return;
+    }
+    try {
+      if (!isAlpacaConfigured()) {
+        return res.status(400).json({
+          error: 'ALPACA_API_KEY and ALPACA_API_SECRET are not configured on the server. Add your free Alpaca keys in Secrets / .env first.',
+        });
+      }
+      const symbol = String(req.body?.symbol || '').toUpperCase().trim();
+      const startDate = String(req.body?.startDate || '').trim();
+      const endDate = String(req.body?.endDate || startDate).trim();
+      const includeQuotes = req.body?.includeQuotes !== false;
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+      if (!ALPACA_ORDERFLOW_MAP[symbol]) {
+        return res.status(400).json({ error: 'Alpaca IEX orderflow supports NQ (QQQ), ES (SPY), and GC (GLD).' });
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+        return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD format.' });
+      }
+      const result = await importAlpacaOrderflowRange(symbol, startDate, endDate, { includeQuotes, forceRefresh });
+      return res.json({ status: 'ok', ...result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Alpaca IEX import failed.' });
+    }
+  });
+
   app.get('/api/gex/timeline', async (req, res) => {
     try {
       const spec = resolveMarketSpec(typeof req.query.symbol === 'string' ? req.query.symbol : 'NQ');
@@ -2935,9 +3375,21 @@ async function startServer() {
         { id: 'options_hist_qqq', market: 'NQ', ticker: 'QQQ', range: '2011–2025', resolution: 'Daily EOD', keyRequired: false, hasOi: true },
         { id: 'options_hist_spy', market: 'ES', ticker: 'SPY', range: '2008–2025', resolution: 'Daily EOD', keyRequired: false, hasOi: true },
         { id: 'dhawalc_spx', market: 'ES', ticker: 'SPX', range: '2026', resolution: 'Daily Gamma', keyRequired: false, hasOi: true },
-        { id: 'dolthub_gld', market: 'GC', ticker: 'GLD', range: '2019–2026', resolution: 'Daily IV/Greeks (no OI)', keyRequired: false, hasOi: false },
-        { id: 'dolthub_etf_2026', market: 'NQ/ES', ticker: 'QQQ/SPY', range: '2026', resolution: 'Daily IV/Greeks (no OI)', keyRequired: false, hasOi: false },
+        { id: 'dolthub_spy', market: 'ES', ticker: 'SPY', range: '2019–2026', resolution: 'Daily IV/Greeks (no OI)', keyRequired: false, hasOi: false },
+        { id: 'dolthub_gld_note', market: 'GC', ticker: 'GLD', range: 'Unavailable on DoltHub', resolution: 'GLD/QQQ absent from free DoltHub repo (live Cboe OI active)', keyRequired: false, hasOi: false, configured: false },
         { id: 'deribit_btc', market: 'BTC', ticker: 'BTC', range: '2018–2026', resolution: 'Daily Options', keyRequired: false, hasOi: true },
+        { id: 'dukascopy_ticks', market: 'NQ/ES/GC', ticker: 'USATECH/USA500/XAUUSD', range: '2003–2013→today', resolution: 'Tick Proxy Footprint', keyRequired: false, hasOi: false },
+        { id: 'binance_agg_trades', market: 'BTC/GC', ticker: 'BTCUSDT/PAXGUSDT', range: '2017/2020→today', resolution: 'Exact AggTrades Footprint', keyRequired: false, hasOi: false },
+        {
+          id: 'alpaca_iex_orderflow',
+          market: 'NQ/ES/GC',
+          ticker: 'QQQ/SPY/GLD',
+          range: '2016-01→today',
+          resolution: 'Free IEX Trades+Quotes',
+          keyRequired: true,
+          configured: alpacaConfigured,
+          hasOi: false,
+        },
         {
           id: 'alpaca_5m',
           market: 'NQ/ES/GC',
@@ -3270,7 +3722,9 @@ async function startServer() {
       const spec = resolveMarketSpec(typeof req.query.symbol === 'string' ? req.query.symbol : 'NQ');
       const rawTf = String(req.query.timeframe || '15m') as OrderflowTimeframe;
       const timeframe: OrderflowTimeframe = SUPPORTED_TIMEFRAMES.includes(rawTf) ? rawTf : '15m';
-      const bucket = Number(req.query.bucket || 0);
+      const rawBucket = Number(req.query.bucket || 0);
+      const bucket = Number.isFinite(rawBucket) && rawBucket >= 0 ? rawBucket : 0;
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
       const nowIso = new Date().toISOString().slice(0, 10);
       const defaultStart = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
       const startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.start || ''))
@@ -3282,18 +3736,44 @@ async function startServer() {
 
       const btDir = getBacktestDir(spec.id);
       fs.mkdirSync(btDir, { recursive: true });
-      const cacheKey = `${spec.id}_session_${timeframe}_${startDate}_to_${endDate}_b${bucket}.json.gz`;
+      const cacheKey = `${spec.id}_session_${timeframe}_${startDate}_to_${endDate}_b${bucket}_v3.json.gz`;
       const cacheFile = path.join(btDir, cacheKey);
       const isPurePast = endDate < nowIso;
 
-      if (fs.existsSync(cacheFile)) {
+      const getLatestArchiveMtimeMs = (): number => {
+        const dirs = [
+          getCandleDukascopyDir(spec.id),
+          getCandleAlpacaOrderflowDir(spec.id),
+          getCandleAggTradesDir(spec.id),
+          getGexMarketDir(spec.id),
+        ];
+        let latest = 0;
+        for (const d of dirs) {
+          try {
+            if (!fs.existsSync(d)) continue;
+            for (const entry of fs.readdirSync(d)) {
+              const p = path.join(d, entry);
+              const st = fs.statSync(p);
+              if (st.mtimeMs > latest) latest = st.mtimeMs;
+            }
+          } catch {
+            // ignore unreadable optional archive dir
+          }
+        }
+        return latest;
+      };
+
+      if (!forceRefresh && fs.existsSync(cacheFile)) {
         try {
           const stat = fs.statSync(cacheFile);
-          if (isPurePast || Date.now() - stat.mtimeMs < 180_000) {
+          const newestArchiveMtime = getLatestArchiveMtimeMs();
+          const cacheIsFresh =
+            (isPurePast || Date.now() - stat.mtimeMs < 180_000) && stat.mtimeMs >= newestArchiveMtime;
+          if (cacheIsFresh) {
             const cached: BacktestSessionResponse = JSON.parse(
               zlib.gunzipSync(fs.readFileSync(cacheFile)).toString('utf-8'),
             );
-            if (Array.isArray(cached.candles) && cached.candles.length > 0) {
+            if (Array.isArray(cached.candles) && cached.candles.length > 0 && cached.data_summary) {
               return res.json(cached);
             }
           }
@@ -3320,10 +3800,115 @@ async function startServer() {
       const [candleRes, greeksTimeline] = await Promise.all([
         feed.getFootprintCandlesInRange(timeframe, bucket, startMs, endMs, 2500),
         buildHistoricalGreeksTimelineRange(spec, startDate, endDate, rf1m),
-        Promise.race([alpacaWarmup, new Promise((r) => setTimeout(r, 2_500))]),
+        Promise.race([alpacaWarmup, new Promise((r) => setTimeout(r, 3_000))]),
       ]);
 
+      const lookbackDays = Math.max(1, Math.ceil((Date.now() - startMs) / 86_400_000) + 2);
+      const zoneRes = await getRecordedGexZoneFrames(spec, {
+        days: Math.min(7300, lookbackDays),
+        fromMs: startMs,
+        toMs: endMs,
+        feed: 'ALL',
+        maxFrames: 1800,
+      }).catch(() => ({ frames: [] as BacktestSessionResponse['intraday_gex_frames'] }));
+
+      const rawZoneFrames = (Array.isArray(zoneRes?.frames) ? zoneRes.frames : []).filter(
+        (f) => f && Number.isFinite(f.t) && f.t >= startMs && f.t <= endMs,
+      );
+      const MAX_SESSION_ZONES = 1500;
+      const intradayGexFrames =
+        rawZoneFrames.length <= MAX_SESSION_ZONES
+          ? rawZoneFrames
+          : rawZoneFrames.filter(
+              (_, i) => i === 0 || i === rawZoneFrames.length - 1 || i % Math.ceil(rawZoneFrames.length / MAX_SESSION_ZONES) === 0,
+            );
+
+      const rawDepthFrames = spec.hlCoin ? feed.getDepthHistory(startMs, endMs) : [];
+      const MAX_SESSION_DEPTH = 400;
+      const depthFrames =
+        rawDepthFrames.length <= MAX_SESSION_DEPTH
+          ? rawDepthFrames
+          : rawDepthFrames.filter(
+              (_, i) => i === 0 || i === rawDepthFrames.length - 1 || i % Math.ceil(rawDepthFrames.length / MAX_SESSION_DEPTH) === 0,
+            );
+
+      const hasProxyTicks =
+        candleRes.tick_sources.has_dukascopy_ticks ||
+        candleRes.tick_sources.has_alpaca_iex_ticks ||
+        (spec.id === 'GC' && candleRes.tick_sources.has_binance_agg_trades);
+
+      let exactFootprintBars = 0;
+      let proxyFootprintBars = 0;
+      let exchangeDeltaBars = 0;
+      let subBarProfileBars = 0;
+      let ohlcvOnlyBars = 0;
+      for (const c of candleRes.candles) {
+        if (c.isExactFootprint) {
+          if (hasProxyTicks && !candleRes.tick_sources.has_binance_agg_trades) {
+            proxyFootprintBars++;
+          } else if (spec.id === 'GC' && hasProxyTicks) {
+            proxyFootprintBars++;
+          } else {
+            exactFootprintBars++;
+          }
+        } else if (c.hasExchangeDelta) {
+          exchangeDeltaBars++;
+        } else if (c.hasSubBarProfile) {
+          subBarProfileBars++;
+        } else {
+          ohlcvOnlyBars++;
+        }
+      }
+
+      let gVault = 0;
+      let gEod = 0;
+      let gDeribit = 0;
+      let gVolOnly = 0;
+      for (const g of greeksTimeline) {
+        if (g.mode === 'vault_exact') gVault++;
+        else if (g.mode === 'eod_archive') gEod++;
+        else if (g.mode === 'deribit_flow') gDeribit++;
+        else gVolOnly++;
+      }
+
+      let alpaca5mCount = 0;
+      let liveRecordedCount = 0;
+      for (const f of intradayGexFrames) {
+        const src = String(f.source || '');
+        if (src === 'alpaca_5m') alpaca5mCount++;
+        else if (src === '1s' || src === 'chain_refresh' || src === 'candle_close' || src === 'candle_mid' || src === 'vault') {
+          liveRecordedCount++;
+        }
+      }
+
+      const dataSummary: BacktestDataSummary = {
+        total_bars: candleRes.candles.length,
+        exact_footprint_bars: exactFootprintBars,
+        proxy_footprint_bars: proxyFootprintBars,
+        exchange_delta_bars: exchangeDeltaBars,
+        sub_bar_profile_bars: subBarProfileBars,
+        ohlcv_only_bars: ohlcvOnlyBars,
+        greeks_days_total: greeksTimeline.length,
+        greeks_days_vault_exact: gVault,
+        greeks_days_eod_archive: gEod,
+        greeks_days_deribit_flow: gDeribit,
+        greeks_days_vol_only: gVolOnly,
+        intraday_gex_frames: intradayGexFrames.length,
+        alpaca_5m_frames: alpaca5mCount,
+        live_recorded_frames: liveRecordedCount,
+        depth_frames: depthFrames.length,
+        has_dukascopy_ticks: candleRes.tick_sources.has_dukascopy_ticks,
+        has_alpaca_iex_ticks: candleRes.tick_sources.has_alpaca_iex_ticks,
+        has_binance_agg_trades: candleRes.tick_sources.has_binance_agg_trades,
+      };
+
       const mult = spec.id === 'NQ' ? 20 : spec.id === 'ES' ? 50 : spec.id === 'GC' ? 100 : 1;
+      const fpNote =
+        exactFootprintBars > 0
+          ? `${exactFootprintBars} exact FP`
+          : proxyFootprintBars > 0
+            ? `${proxyFootprintBars} proxy FP`
+            : `${exchangeDeltaBars + subBarProfileBars} delta/vol bars`;
       const payload: BacktestSessionResponse = {
         symbol: spec.id,
         start_date: startDate,
@@ -3333,8 +3918,11 @@ async function startServer() {
         point_multiplier: mult,
         candles: candleRes.candles,
         greeks_timeline: greeksTimeline,
+        intraday_gex_frames: intradayGexFrames,
+        depth_frames: depthFrames,
+        data_summary: dataSummary,
         history_source: candleRes.history_source,
-        storage_note: `Cached locally (${candleRes.candles.length} bars · ${greeksTimeline.length} Greek/GEX/DEX daily frames)`,
+        storage_note: `Cached locally (${candleRes.candles.length} bars · ${fpNote} · ${greeksTimeline.length} daily Greek frames · ${intradayGexFrames.length} GEX/DEX frames${depthFrames.length ? ` · ${depthFrames.length} DOM frames` : ''})`,
       };
 
       if (payload.candles.length > 0) {

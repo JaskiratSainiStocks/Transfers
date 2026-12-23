@@ -78,21 +78,21 @@ export const OptionalApisModal: React.FC<OptionalApisModalProps> = ({ open, onCl
   const cards: OptionalApiCardSpec[] = [
     {
       id: 'alpaca',
-      name: 'Alpaca Basic Options API',
+      name: 'Alpaca Basic API (Options + IEX Orderflow)',
       badge: 'Free · Non-expiring',
       configured: alpacaOn,
       statusDetail: alpacaOn
-        ? `Connected (${status?.alpacaFeed || 'indicative'} feed)`
+        ? `Connected (${status?.alpacaFeed || 'indicative'} options · iex stocks)`
         : 'Not added yet',
       benefits: [
-        'Unlocks 5-minute intraday option snapshots from Feb 2024 to today',
-        'Covers NDX, QQQ, SPX, SPY, and GLD in both live charts and backtests',
-        'Caches downloaded days locally so historical replays load instantly',
+        'Unlocks free historical IEX trades & quotes for QQQ, SPY, and GLD back to 2016 (Lee-Ready footprints)',
+        'Unlocks 5-minute intraday option snapshots from Feb 2024 to today (NDX, QQQ, SPX, SPY, GLD)',
+        'Caches downloaded days locally so charts & historical replays load instantly',
       ],
       withoutIt:
-        'Daily archives still run free (QQQ 2011–2025, SPY 2008–2025, SPX 2026, GLD 2019–2026 without OI, BTC 2018–2026) plus live frames your app records.',
-      envVars: ['ALPACA_API_KEY', 'ALPACA_API_SECRET', 'ALPACA_OPTIONS_FEED=indicative'],
-      copyText: 'ALPACA_API_KEY=\nALPACA_API_SECRET=\nALPACA_OPTIONS_FEED=indicative',
+        'Zero-key sources still run free: Dukascopy tick proxies (NQ 2013+, ES 2012+, GC 2003+), Binance Vision aggTrades (BTC 2017+, GC/PAXG 2020+), and daily options archives.',
+      envVars: ['ALPACA_API_KEY', 'ALPACA_API_SECRET', 'ALPACA_OPTIONS_FEED=indicative', 'ALPACA_STOCKS_FEED=iex'],
+      copyText: 'ALPACA_API_KEY=\nALPACA_API_SECRET=\nALPACA_OPTIONS_FEED=indicative\nALPACA_STOCKS_FEED=iex',
       portalUrl: 'https://app.alpaca.markets/paper/dashboard/overview',
       portalLabel: 'Open Alpaca API Keys Page',
       secondaryUrl: 'https://alpaca.markets/data',

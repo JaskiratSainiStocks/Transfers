@@ -78,6 +78,7 @@ export interface PaperLimitOrder {
   limitPrice: number;
   slPts: number;
   tpPts: number;
+  tp2Pts?: number;
   createdAt: number;
 }
 
@@ -976,10 +977,40 @@ export function PapertradeWorkspace({
         });
       }
 
+      // Compute live equity & check Prop Eval / Daily Kill Switch lock BEFORE filling new pending limits
+      let allUnrealized = 0;
+      for (const p of nextPositions) {
+        const q = getQuoteForSymbol(p.symbol);
+        if (!q) continue;
+        const mark = p.side === 'LONG' ? q.bid : q.ask;
+        const pts = p.side === 'LONG' ? mark - p.entryPrice : p.entryPrice - mark;
+        allUnrealized += pts * p.qty * (SYMBOL_MULTIPLIER[p.symbol] ?? 1);
+      }
+      const equityBeforeLimits = cash + allUnrealized;
+      const baseHwmForLock =
+        prev.drawdownMode === 'trailing_hwm' || prev.drawdownMode === 'trailing_unrealized'
+          ? Math.max(prev.startingBalance, prev.peakEquity || prev.startingBalance, equityBeforeLimits)
+          : prev.drawdownMode === 'trailing_eod'
+            ? Math.max(prev.startingBalance, prev.eodPeakEquity || prev.startingBalance)
+            : prev.startingBalance;
+      const lockFloor =
+        prev.accountMode === 'prop_eval' && prev.maxDrawdownDollars > 0
+          ? baseHwmForLock - prev.maxDrawdownDollars
+          : null;
+      const isBreachedNow = lockFloor !== null && equityBeforeLimits <= lockFloor;
+      const todayRealizedNow = [...newlyClosed, ...prev.closedTrades]
+        .filter((t) => getFuturesSessionDayKey(t.exitTime) === todayEt)
+        .reduce((s, t) => s + t.pnlDollars, 0);
+      const isDailyLockedNow =
+        Boolean(prev.dailyKillSwitchEnabled) &&
+        prev.dailyMaxLossDollars > 0 &&
+        todayRealizedNow + allUnrealized <= -Math.abs(prev.dailyMaxLossDollars);
+      const blockNewEntries = isBreachedNow || isDailyLockedNow;
+
       const remainingOrders: PaperLimitOrder[] = [];
       for (const ord of prev.pendingOrders) {
         const q = getQuoteForSymbol(ord.symbol);
-        if (!q) {
+        if (!q || blockNewEntries) {
           remainingOrders.push(ord);
           continue;
         }
@@ -992,10 +1023,22 @@ export function PapertradeWorkspace({
         const side: 'LONG' | 'SHORT' = ord.side === 'BUY' ? 'LONG' : 'SHORT';
         const slPrice =
           ord.slPts > 0 ? (side === 'LONG' ? ord.limitPrice - ord.slPts : ord.limitPrice + ord.slPts) : null;
-        const tpPrice =
-          ord.tpPts > 0 ? (side === 'LONG' ? ord.limitPrice + ord.tpPts : ord.limitPrice - ord.tpPts) : null;
-        const tpLevels: MultiTpLevel[] | undefined =
-          tpPrice !== null ? [{ id: 'tp1', price: tpPrice, closePct: 100, hit: false, label: 'TP1' }] : undefined;
+        const tpPrice1 =
+          ord.tpPts > 0
+            ? Number((side === 'LONG' ? ord.limitPrice + ord.tpPts : ord.limitPrice - ord.tpPts).toFixed(2))
+            : null;
+        const tpPrice2 =
+          ord.tp2Pts && ord.tp2Pts > 0
+            ? Number((side === 'LONG' ? ord.limitPrice + ord.tp2Pts : ord.limitPrice - ord.tp2Pts).toFixed(2))
+            : null;
+        const tpLevels: MultiTpLevel[] = [];
+        if (tpPrice1 !== null && tpPrice2 !== null) {
+          tpLevels.push({ id: 'tp1', price: tpPrice1, closePct: 50, hit: false, label: 'TP1' });
+          tpLevels.push({ id: 'tp2', price: tpPrice2, closePct: 50, hit: false, label: 'TP2' });
+        } else if (tpPrice1 !== null) {
+          tpLevels.push({ id: 'tp1', price: tpPrice1, closePct: 100, hit: false, label: 'TP1' });
+        }
+        const finalTp = tpPrice2 ?? tpPrice1;
         nextPositions.push({
           id: `pos-${now}-${Math.random().toString(36).slice(2, 6)}`,
           symbol: ord.symbol,
@@ -1005,21 +1048,21 @@ export function PapertradeWorkspace({
           entryPrice: ord.limitPrice,
           entryTime: now,
           slPrice,
-          tpPrice,
-          tpLevels,
+          tpPrice: finalTp,
+          tpLevels: tpLevels.length > 0 ? tpLevels : undefined,
         });
       }
 
-      // Compute High-Water Mark & EOD Trailing Peak (#88)
-      let allUnrealized = 0;
+      // Compute High-Water Mark & true End-Of-Day Trailing Peak (EOD only ratchets on session day rollover)
+      let finalUnrealized = 0;
       for (const p of nextPositions) {
         const q = getQuoteForSymbol(p.symbol);
         if (!q) continue;
         const mark = p.side === 'LONG' ? q.bid : q.ask;
         const pts = p.side === 'LONG' ? mark - p.entryPrice : p.entryPrice - mark;
-        allUnrealized += pts * p.qty * (SYMBOL_MULTIPLIER[p.symbol] ?? 1);
+        finalUnrealized += pts * p.qty * (SYMBOL_MULTIPLIER[p.symbol] ?? 1);
       }
-      const nextPeak = Math.max(prev.peakEquity || prev.startingBalance, cash + allUnrealized);
+      const nextPeak = Math.max(prev.peakEquity || prev.startingBalance, cash + finalUnrealized);
       if (nextPeak > (prev.peakEquity || prev.startingBalance) + 0.01) {
         changed = true;
       }
@@ -1029,9 +1072,6 @@ export function PapertradeWorkspace({
       if (todayEt !== nextEodDay) {
         nextEodPeak = Math.max(nextEodPeak, cash);
         nextEodDay = todayEt;
-        changed = true;
-      } else if (cash > nextEodPeak + 0.01) {
-        nextEodPeak = cash;
         changed = true;
       }
 
@@ -1057,25 +1097,53 @@ export function PapertradeWorkspace({
       const cleanQty = Math.max(0.01, Number(qty) || 1);
       const slPts = Math.max(0, Number(slPtsStr) || 0);
       const tpPts = Math.max(0, Number(tpPtsStr) || 0);
+      const tp2Pts = Math.max(0, Number(tp2PtsStr) || 0);
       const now = Date.now();
-      updateActiveSession((prev) => ({
-        ...prev,
-        pendingOrders: [
-          {
-            id: `lim-${now}-${Math.random().toString(36).slice(2, 6)}`,
-            symbol,
-            side: action,
-            qty: cleanQty,
-            limitPrice: price,
-            slPts,
-            tpPts,
-            createdAt: now,
-          },
-          ...prev.pendingOrders,
-        ],
-      }));
+      const todayEt = getFuturesSessionDayKey(now);
+      updateActiveSession((prev) => {
+        let uPnl = 0;
+        for (const p of prev.positions) {
+          const q = getQuoteForSymbol(p.symbol);
+          if (!q) continue;
+          const m = p.side === 'LONG' ? q.bid : q.ask;
+          uPnl += (p.side === 'LONG' ? m - p.entryPrice : p.entryPrice - m) * p.qty * (SYMBOL_MULTIPLIER[p.symbol] ?? 1);
+        }
+        const eq = prev.cashBalance + uPnl;
+        const hwm =
+          prev.drawdownMode === 'trailing_hwm' || prev.drawdownMode === 'trailing_unrealized'
+            ? Math.max(prev.startingBalance, prev.peakEquity || prev.startingBalance, eq)
+            : prev.drawdownMode === 'trailing_eod'
+              ? Math.max(prev.startingBalance, prev.eodPeakEquity || prev.startingBalance)
+              : prev.startingBalance;
+        const breached = prev.accountMode === 'prop_eval' && prev.maxDrawdownDollars > 0 && eq <= hwm - prev.maxDrawdownDollars;
+        const dayReal = prev.closedTrades
+          .filter((t) => getFuturesSessionDayKey(t.exitTime) === todayEt)
+          .reduce((s, t) => s + t.pnlDollars, 0);
+        const dailyLocked =
+          Boolean(prev.dailyKillSwitchEnabled) &&
+          prev.dailyMaxLossDollars > 0 &&
+          dayReal + uPnl <= -Math.abs(prev.dailyMaxLossDollars);
+        if (breached || dailyLocked) return prev;
+        return {
+          ...prev,
+          pendingOrders: [
+            {
+              id: `lim-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              symbol,
+              side: action,
+              qty: cleanQty,
+              limitPrice: price,
+              slPts,
+              tpPts,
+              tp2Pts: tp2Pts > 0 ? tp2Pts : undefined,
+              createdAt: now,
+            },
+            ...prev.pendingOrders,
+          ],
+        };
+      });
     },
-    [activeSession, qty, slPtsStr, tpPtsStr, symbol, updateActiveSession],
+    [activeSession, qty, slPtsStr, tpPtsStr, tp2PtsStr, symbol, getQuoteForSymbol, updateActiveSession],
   );
 
   const cancelPendingOrder = useCallback(
@@ -1095,6 +1163,7 @@ export function PapertradeWorkspace({
     const tpPts = Math.max(0, Number(tpPtsStr) || 0);
     const tp2Pts = Math.max(0, Number(tp2PtsStr) || 0);
     const now = Date.now();
+    const todayEt = getFuturesSessionDayKey(now);
 
     if (orderType === 'LIMIT') {
       const lpx = Number(limitPriceStr) || spotPrice;
@@ -1108,6 +1177,30 @@ export function PapertradeWorkspace({
     const incomingSide: 'LONG' | 'SHORT' = action === 'BUY' ? 'LONG' : 'SHORT';
 
     updateActiveSession((prev) => {
+      let uPnl = 0;
+      for (const p of prev.positions) {
+        const q = getQuoteForSymbol(p.symbol);
+        if (!q) continue;
+        const m = p.side === 'LONG' ? q.bid : q.ask;
+        uPnl += (p.side === 'LONG' ? m - p.entryPrice : p.entryPrice - m) * p.qty * (SYMBOL_MULTIPLIER[p.symbol] ?? 1);
+      }
+      const eq = prev.cashBalance + uPnl;
+      const hwm =
+        prev.drawdownMode === 'trailing_hwm' || prev.drawdownMode === 'trailing_unrealized'
+          ? Math.max(prev.startingBalance, prev.peakEquity || prev.startingBalance, eq)
+          : prev.drawdownMode === 'trailing_eod'
+            ? Math.max(prev.startingBalance, prev.eodPeakEquity || prev.startingBalance)
+            : prev.startingBalance;
+      const breached = prev.accountMode === 'prop_eval' && prev.maxDrawdownDollars > 0 && eq <= hwm - prev.maxDrawdownDollars;
+      const dayReal = prev.closedTrades
+        .filter((t) => getFuturesSessionDayKey(t.exitTime) === todayEt)
+        .reduce((s, t) => s + t.pnlDollars, 0);
+      const dailyLocked =
+        Boolean(prev.dailyKillSwitchEnabled) &&
+        prev.dailyMaxLossDollars > 0 &&
+        dayReal + uPnl <= -Math.abs(prev.dailyMaxLossDollars);
+      if (breached || dailyLocked) return prev;
+
       let cash = prev.cashBalance;
       const otherPositions = prev.positions.filter((p) => p.symbol !== symbol);
       const symPositions = prev.positions.filter((p) => p.symbol === symbol);
@@ -1145,7 +1238,12 @@ export function PapertradeWorkspace({
         });
         remQty -= closeQty;
         if (pos.qty - closeQty > 1e-6) {
-          keptSymPositions.push({ ...pos, qty: Number((pos.qty - closeQty).toFixed(4)) });
+          const leftQty = Number((pos.qty - closeQty).toFixed(4));
+          keptSymPositions.push({
+            ...pos,
+            qty: leftQty,
+            initialQty: Math.min(pos.initialQty ?? pos.qty, leftQty),
+          });
         }
       }
 
@@ -1368,10 +1466,20 @@ export function PapertradeWorkspace({
       let cash = prev.cashBalance;
       const closed: PaperClosedTrade[] = [];
       for (const pos of targetList) {
-        const exitPx = pos.side === 'LONG' ? (bestBid > 0 ? bestBid : spotPrice) : bestAsk > 0 ? bestAsk : spotPrice;
+        const q = getQuoteForSymbol(pos.symbol);
+        const rawExit = q
+          ? pos.side === 'LONG'
+            ? q.bid
+            : q.ask
+          : pos.side === 'LONG'
+            ? (bestBid > 0 ? bestBid : spotPrice)
+            : bestAsk > 0
+              ? bestAsk
+              : spotPrice;
+        const exitPx = Number.isFinite(rawExit) && rawExit > 0 ? rawExit : pos.entryPrice;
         const pts = pos.side === 'LONG' ? exitPx - pos.entryPrice : pos.entryPrice - exitPx;
         const comm = (prev.commissionPerUnit || 0) * pos.qty * 2;
-        const pnl = pts * pos.qty * multiplier - comm;
+        const pnl = pts * pos.qty * (SYMBOL_MULTIPLIER[pos.symbol] ?? 1) - comm;
         cash += pnl;
         closed.push({
           id: `${pos.id}-flat-${now}`,
@@ -2185,7 +2293,7 @@ export function PapertradeWorkspace({
     activeSession.drawdownMode === 'trailing_hwm' || activeSession.drawdownMode === 'trailing_unrealized'
       ? Math.max(activeSession.startingBalance, activeSession.peakEquity || activeSession.startingBalance, totalEquity)
       : activeSession.drawdownMode === 'trailing_eod'
-        ? Math.max(activeSession.startingBalance, activeSession.eodPeakEquity || activeSession.startingBalance, activeSession.cashBalance)
+        ? Math.max(activeSession.startingBalance, activeSession.eodPeakEquity || activeSession.startingBalance)
         : activeSession.startingBalance;
   const maxDdFloor =
     activeSession.accountMode === 'prop_eval' && activeSession.maxDrawdownDollars > 0

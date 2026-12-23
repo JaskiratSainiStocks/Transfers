@@ -73,6 +73,7 @@ export type IndicatorPanelView =
   | 'dom'
   | 'cvd'
   | 'rsi'
+  | 'pine'
   | 'style';
 
 export interface ChartStyleCfg {

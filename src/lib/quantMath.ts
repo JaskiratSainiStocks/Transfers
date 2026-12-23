@@ -83,6 +83,10 @@ export interface GexStrikeRow {
   put_oi: number;
   gex: number;
   dex: number;
+  call_gex?: number;
+  put_gex?: number;
+  call_dex?: number;
+  put_dex?: number;
   vanna?: number;
   charm?: number;
   speed?: number;
@@ -186,6 +190,7 @@ export interface GexSurfacePoint {
   call_oi: number;
   put_oi: number;
   net_gex: number;
+  net_dex?: number;
   iv: number;
 }
 
@@ -303,6 +308,10 @@ export interface GexZoneStrikeLevel {
   s: number;
   g: number;
   d?: number;
+  cg?: number;
+  pg?: number;
+  cd?: number;
+  pd?: number;
 }
 
 export interface GexZoneFrame {
@@ -492,6 +501,27 @@ export interface BacktestAvailabilityResponse {
   free_data_note?: string;
 }
 
+export interface BacktestDataSummary {
+  total_bars: number;
+  exact_footprint_bars: number;
+  proxy_footprint_bars: number;
+  exchange_delta_bars: number;
+  sub_bar_profile_bars: number;
+  ohlcv_only_bars: number;
+  greeks_days_total: number;
+  greeks_days_vault_exact: number;
+  greeks_days_eod_archive: number;
+  greeks_days_deribit_flow: number;
+  greeks_days_vol_only: number;
+  intraday_gex_frames: number;
+  alpaca_5m_frames: number;
+  live_recorded_frames: number;
+  depth_frames: number;
+  has_dukascopy_ticks: boolean;
+  has_alpaca_iex_ticks: boolean;
+  has_binance_agg_trades: boolean;
+}
+
 export interface BacktestSessionResponse {
   symbol: string;
   start_date: string;
@@ -501,6 +531,9 @@ export interface BacktestSessionResponse {
   point_multiplier: number;
   candles: OrderflowCandle[];
   greeks_timeline: HistoricalGreekProfile[];
+  intraday_gex_frames?: GexZoneFrame[];
+  depth_frames?: DepthHistoryFrame[];
+  data_summary?: BacktestDataSummary;
   storage_note: string;
   history_source: string;
 }

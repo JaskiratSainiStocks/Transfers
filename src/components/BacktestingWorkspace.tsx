@@ -58,6 +58,7 @@ import {
   analyzeWalkForwardAndGex,
   extractRulesFromPineCode,
   matchGreekProfileForCandle,
+  resolveGreekProfileAtTimestamp,
   runParameterSensitivityMatrix,
   runPineScriptAutoBacktest,
   runSlippageStressCurve,
@@ -69,6 +70,11 @@ import {
   type SignalDebugBar,
   type SlippageStressPoint,
 } from './BacktestEngine';
+import {
+  loadSavedPineIndicators,
+  parsePineHeader,
+  savePineIndicators,
+} from '../lib/pineV5Engine';
 import {
   OrderflowFootprintChart,
   type ChartDrawing,
@@ -832,7 +838,7 @@ export function BacktestingWorkspace({
   };
 
   const loadBacktestSession = useCallback(
-    async (customStart?: string, customEnd?: string, tfOverride?: OrderflowTimeframe) => {
+    async (customStart?: string, customEnd?: string, tfOverride?: OrderflowTimeframe, forceRefresh = false) => {
       const sDate = customStart || startDate;
       const eDate = customEnd || endDate;
       const effTf = tfOverride || timeframe;
@@ -842,7 +848,7 @@ export function BacktestingWorkspace({
       setSessionLoading(true);
       setSessionError('');
       try {
-        const url = `/api/backtest/session?symbol=${encodeURIComponent(symbol)}&start=${encodeURIComponent(orderedStart)}&end=${encodeURIComponent(orderedEnd)}&timeframe=${encodeURIComponent(effTf)}&bucket=${bucketStep}`;
+        const url = `/api/backtest/session?symbol=${encodeURIComponent(symbol)}&start=${encodeURIComponent(orderedStart)}&end=${encodeURIComponent(orderedEnd)}&timeframe=${encodeURIComponent(effTf)}&bucket=${bucketStep}${forceRefresh ? '&refresh=1' : ''}`;
         const res = await fetch(url);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -941,8 +947,26 @@ export function BacktestingWorkspace({
 
   const currentGreekProfile = useMemo(() => {
     if (!session || !currentReplayBar) return null;
-    return matchGreekProfileForCandle(currentReplayBar.t, session.greeks_timeline);
+    return resolveGreekProfileAtTimestamp(
+      currentReplayBar.T || currentReplayBar.t,
+      session.greeks_timeline,
+      session.intraday_gex_frames,
+    );
   }, [session, currentReplayBar]);
+
+  const sessionDepthFrames = useMemo(() => {
+    const raw = session?.depth_frames;
+    if (!raw || !raw.length) return undefined;
+    return raw.map((f) => {
+      const bids = f.bids.map(([price, size]) => ({ price, size }));
+      const asks = f.asks.map(([price, size]) => ({ price, size }));
+      const bestBid = bids.length ? bids[0].price : 0;
+      const bestAsk = asks.length ? asks[0].price : 0;
+      const mid =
+        bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) * 0.5 : bestBid > 0 ? bestBid : bestAsk;
+      return { t: f.t, mid, bids, asks };
+    });
+  }, [session?.depth_frames]);
 
   const snapPrice = useCallback(
     (raw: number) => Number((Math.round(raw / tickSize) * tickSize).toFixed(tickSize >= 0.1 ? 2 : 4)),
@@ -1649,6 +1673,7 @@ export function BacktestingWorkspace({
       endDate: activeSession.end_date,
       candles: activeSession.candles,
       greeksTimeline: activeSession.greeks_timeline,
+      intradayGexFrames: activeSession.intraday_gex_frames,
       pineCode: codeToRun,
       qty: orderQty,
       pointMultiplier: activeSession.point_multiplier,
@@ -1716,6 +1741,7 @@ export function BacktestingWorkspace({
           endDate: sess.end_date,
           candles: sess.candles,
           greeksTimeline: sess.greeks_timeline,
+          intradayGexFrames: sess.intraday_gex_frames,
           pineCode: codeToRun,
           qty: orderQty,
           pointMultiplier: sess.point_multiplier,
@@ -2148,8 +2174,12 @@ export function BacktestingWorkspace({
 
   const autoOverlay = useMemo(() => {
     if (!session || !session.candles.length) return { greek: null as HistoricalGreekProfile | null, overlay: { gexLevels: [] as GexStrikeRow[], gexKeyLevels: [] as GexKeyLevel[] } };
-    const latestTs = session.candles[session.candles.length - 1].t;
-    const gk = matchGreekProfileForCandle(latestTs, session.greeks_timeline);
+    const latestBar = session.candles[session.candles.length - 1];
+    const gk = resolveGreekProfileAtTimestamp(
+      latestBar.T || latestBar.t,
+      session.greeks_timeline,
+      session.intraday_gex_frames,
+    );
     return { greek: gk, overlay: buildHistoricalGexOverlay(gk) };
   }, [session]);
 
@@ -2525,16 +2555,61 @@ export function BacktestingWorkspace({
                         </button>
                       </div>
 
-                      <button
-                        type="button"
-                        disabled={sessionLoading || availLoading || !startDate || !endDate}
-                        onClick={() => void loadBacktestSession()}
-                        className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                      >
-                        {sessionLoading ? 'Loading History...' : session ? 'Reload Range' : 'Start Replay Session'}
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {session && (
+                          <button
+                            type="button"
+                            disabled={sessionLoading || availLoading || !startDate || !endDate}
+                            onClick={() => void loadBacktestSession(undefined, undefined, undefined, true)}
+                            title="Rebuild session bundle from latest imported Dukascopy, Binance aggTrades, Alpaca IEX, and GEX archives"
+                            className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel hover:text-sky-400 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Refresh Data
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={sessionLoading || availLoading || !startDate || !endDate}
+                          onClick={() => void loadBacktestSession()}
+                          className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {sessionLoading ? 'Loading History...' : session ? 'Reload Range' : 'Start Replay Session'}
+                        </button>
+                      </div>
                     </div>
                   </div>
+
+                  {session?.data_summary && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-300 bg-slate-900/50 border border-[var(--dc-border)] rounded px-3 py-1.5">
+                      <span className="text-sky-400 font-semibold">{session.data_summary.total_bars.toLocaleString()} bars</span>
+                      {session.data_summary.exact_footprint_bars > 0 && (
+                        <span className="text-emerald-400">{session.data_summary.exact_footprint_bars.toLocaleString()} exact FP</span>
+                      )}
+                      {session.data_summary.proxy_footprint_bars > 0 && (
+                        <span className="text-teal-300">{session.data_summary.proxy_footprint_bars.toLocaleString()} proxy FP</span>
+                      )}
+                      {session.data_summary.exchange_delta_bars > 0 && (
+                        <span className="text-cyan-300">{session.data_summary.exchange_delta_bars.toLocaleString()} delta bars</span>
+                      )}
+                      {session.data_summary.sub_bar_profile_bars > 0 && (
+                        <span className="text-slate-300">{session.data_summary.sub_bar_profile_bars.toLocaleString()} sub-bar vol</span>
+                      )}
+                      {session.data_summary.ohlcv_only_bars > 0 && (
+                        <span className="text-slate-400">{session.data_summary.ohlcv_only_bars.toLocaleString()} OHLCV</span>
+                      )}
+                      <span className="text-slate-600">|</span>
+                      <span className="text-emerald-300">
+                        {session.data_summary.greeks_days_vault_exact + session.data_summary.greeks_days_eod_archive + session.data_summary.greeks_days_deribit_flow}d Greek OI
+                      </span>
+                      {session.data_summary.greeks_days_vol_only > 0 && (
+                        <span className="text-amber-300">{session.data_summary.greeks_days_vol_only}d vol-only</span>
+                      )}
+                      <span className="text-violet-300">{session.data_summary.intraday_gex_frames.toLocaleString()} GEX/DEX frames</span>
+                      {session.data_summary.depth_frames > 0 && (
+                        <span className="text-amber-200">{session.data_summary.depth_frames.toLocaleString()} DOM frames</span>
+                      )}
+                    </div>
+                  )}
 
                   {availability?.free_data_note && (
                     <div className="text-[11px] text-slate-400 bg-slate-900/40 border border-[var(--dc-border)] rounded px-3 py-1.5">
@@ -3158,6 +3233,8 @@ export function BacktestingWorkspace({
                   historySource={`${session.history_source} · ${currentGreekProfile?.source_label || ''}`}
                   gexLevels={histOverlay.gexLevels}
                   gexKeyLevels={histOverlay.gexKeyLevels}
+                  depthFrames={sessionDepthFrames}
+                  externalGexZoneFrames={session.intraday_gex_frames}
                   liveSpot={currentReplayBar.c}
                   callWallNq={currentGreekProfile?.call_wall_nq ?? null}
                   putWallNq={currentGreekProfile?.put_wall_nq ?? null}
@@ -3222,6 +3299,8 @@ export function BacktestingWorkspace({
                     historySource={`MTF ${manualSplitTf} Sync`}
                     gexLevels={histOverlay.gexLevels}
                     gexKeyLevels={histOverlay.gexKeyLevels}
+                    depthFrames={sessionDepthFrames}
+                    externalGexZoneFrames={session.intraday_gex_frames}
                     liveSpot={currentReplayBar.c}
                     callWallNq={currentGreekProfile?.call_wall_nq ?? null}
                     putWallNq={currentGreekProfile?.put_wall_nq ?? null}
@@ -3538,6 +3617,57 @@ export function BacktestingWorkspace({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {(() => {
+                    const savedList = loadSavedPineIndicators();
+                    return savedList.length > 0 ? (
+                      <select
+                        defaultValue=""
+                        onChange={(e) => {
+                          const hit = savedList.find((x) => x.id === e.target.value);
+                          if (hit) setPineCode(hit.code);
+                          e.target.value = '';
+                        }}
+                        className="px-2 py-1.5 rounded border border-emerald-500/40 bg-[#0b0e14] text-xs text-emerald-300 font-mono focus:outline-none"
+                        title="Load a custom PineScript v5 script saved from the chart Indicators tab"
+                      >
+                        <option value="">Load My Script ({savedList.length})</option>
+                        {savedList.map((sc) => (
+                          <option key={sc.id} value={sc.id}>
+                            {sc.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null;
+                  })()}
+                  <button
+                    type="button"
+                    disabled={!pineCode.trim()}
+                    onClick={() => {
+                      const trimmed = pineCode.trim();
+                      if (!trimmed) return;
+                      const header = parsePineHeader(trimmed);
+                      const existing = loadSavedPineIndicators();
+                      const matchIdx = existing.findIndex((x) => x.name === header.title);
+                      const nextItem = {
+                        id: matchIdx >= 0 ? existing[matchIdx].id : `pine_${Date.now()}`,
+                        name: header.title,
+                        code: trimmed,
+                        enabled: true,
+                        overlay: header.overlay,
+                        updatedAt: Date.now(),
+                      };
+                      const next =
+                        matchIdx >= 0
+                          ? existing.map((x, idx) => (idx === matchIdx ? nextItem : x))
+                          : [nextItem, ...existing];
+                      savePineIndicators(next);
+                      setAutoError('');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-emerald-500/40 dc-subpanel text-xs text-emerald-300 hover:text-emerald-200 disabled:opacity-40"
+                    title="Save this PineScript v5 script to your chart Indicators tab so it plots live and stays synced"
+                  >
+                    <span>Save to Indicators</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setSubTab('ai_pine')}
@@ -4223,6 +4353,8 @@ export function BacktestingWorkspace({
                 historySource={session.history_source}
                 gexLevels={autoOverlay.overlay.gexLevels}
                 gexKeyLevels={autoOverlay.overlay.gexKeyLevels}
+                depthFrames={sessionDepthFrames}
+                externalGexZoneFrames={session.intraday_gex_frames}
                 liveSpot={session.candles[session.candles.length - 1].c}
                 callWallNq={autoOverlay.greek?.call_wall_nq ?? null}
                 putWallNq={autoOverlay.greek?.put_wall_nq ?? null}
@@ -5180,7 +5312,11 @@ export function BacktestingWorkspace({
                               : 1,
                         unrealizedDollars: tr.pnlDollars,
                       };
-                      const gk = matchGreekProfileForCandle(tr.entryTime, replayModalState.greeks);
+                      const gk = resolveGreekProfileAtTimestamp(
+                        tr.entryTime,
+                        replayModalState.greeks,
+                        session?.symbol === replayModalState.run.symbol ? session.intraday_gex_frames : undefined,
+                      );
                       const modalOverlay = buildHistoricalGexOverlay(gk);
                       return (
                         <OrderflowFootprintChart

@@ -166,6 +166,14 @@ export function getCandleAggTradesDir(ticker: string): string {
   return path.join(CANDLES_DIR, sanitizeToken(ticker) || 'OTHER', 'agg_trades');
 }
 
+export function getCandleDukascopyDir(ticker: string): string {
+  return path.join(CANDLES_DIR, sanitizeToken(ticker) || 'OTHER', 'dukascopy_ticks');
+}
+
+export function getCandleAlpacaOrderflowDir(ticker: string): string {
+  return path.join(CANDLES_DIR, sanitizeToken(ticker) || 'OTHER', 'alpaca_iex');
+}
+
 export function getBacktestDir(ticker: string): string {
   return path.join(BACKTESTS_DIR, sanitizeToken(ticker) || 'OTHER');
 }
@@ -314,7 +322,9 @@ All stored data is organized automatically into ticker subfolders with date-rang
 - \`Candles/<TICKER>/bars/\` — Footprint OHLCV bars per timeframe (\`1m\`, \`5m\`, \`15m\`, \`30m\`, \`1h\`, \`4h\`, \`1d\`)
 - \`Candles/<TICKER>/ticks/\` — Live tick footprint buffers
 - \`Candles/<TICKER>/binance_1m/\` — Cached Binance Vision monthly 1m archives
-- \`Candles/<TICKER>/agg_trades/\` — Cached Binance Vision daily aggTrades (rolling 6-day cache)
+- \`Candles/<TICKER>/agg_trades/\` — Cached Binance Vision daily aggTrades (up to 120-day synced cache)
+- \`Candles/<TICKER>/dukascopy_ticks/\` — Zero-key Dukascopy tick-rule footprints & 1m OHLCV (NQ 2013+, ES 2012+, GC 2003+)
+- \`Candles/<TICKER>/alpaca_iex/\` — Free Alpaca IEX historical trades & quotes proxy (QQQ/SPY/GLD, 2016+)
 - \`Greeks_All/<MARKET>/\` — Full Greeks exports (GEX, DEX, Vanna, Charm, Speed, Gamma, Delta, Vega, Theta, IV, OI, confidence) in \`.csv\` & \`.json.gz\`
 - \`DOM/<MARKET>/\` — Recorded live L2 DOM depth ladders & frames (up to 200 levels/side) in \`.csv\` & \`.json.gz\`
 - \`Spot_Daily/\` — Multi-decade daily spot series (\`NQ\`, \`ES\`, \`GC\`, \`BTC\`, \`ETH\`) and Cboe \`VIX\`/\`VXN\`/\`VVIX\`

@@ -5,6 +5,7 @@ import {
   type BacktestTrade,
   type ChartOverlaySeries,
   type FillAssumption,
+  type GexZoneFrame,
   type HistoricalGreekProfile,
   type MonteCarloResult,
   type OrderflowCandle,
@@ -117,6 +118,122 @@ export function matchGreekProfileForCandle(
   return best;
 }
 
+/**
+ * Resolves the active Greek/GEX/DEX profile strictly causally (f.t <= ts) by overlaying
+ * the latest recorded intraday GexZoneFrame (live 1s / chain_refresh / alpaca_5m / vault)
+ * onto the daily HistoricalGreekProfile when available.
+ */
+export function resolveGreekProfileAtTimestamp(
+  ts: number,
+  timeline: HistoricalGreekProfile[],
+  intradayFrames?: GexZoneFrame[],
+): HistoricalGreekProfile | null {
+  const daily = matchGreekProfileForCandle(ts, timeline);
+  if (!intradayFrames || !intradayFrames.length) return daily;
+
+  // Binary search for latest frame with f.t <= ts
+  let lo = 0;
+  let hi = intradayFrames.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (intradayFrames[mid].t <= ts) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (idx < 0) return daily;
+  const frame = intradayFrames[idx];
+  const ageMs = ts - frame.t;
+  const isIntradaySrc =
+    frame.feed === '15M' ||
+    frame.source === '1s' ||
+    frame.source === 'chain_refresh' ||
+    frame.source === 'candle_close' ||
+    frame.source === 'candle_mid' ||
+    frame.source === 'alpaca_5m' ||
+    frame.source === 'vault';
+  // Use intraday frame if within 24h; for daily archive frames, only if same session day or newer than daily profile
+  if (isIntradaySrc && ageMs > 24 * 3_600_000) return daily;
+  if (!isIntradaySrc && daily && frame.t < daily.ts - 6 * 3_600_000) return daily;
+
+  const overlaidRows =
+    Array.isArray(frame.strikes) && frame.strikes.length > 0
+      ? frame.strikes.map((st) => ({
+          strike: st.s,
+          nq_strike: st.s,
+          gex: st.g,
+          dex: st.d ?? 0,
+          call_oi: 0,
+          put_oi: 0,
+          call_vol: 0,
+          put_vol: 0,
+        }))
+      : daily?.strike_rows || [];
+
+  const srcTag =
+    frame.source === 'alpaca_5m'
+      ? 'Alpaca 5m Intraday Options'
+      : frame.source === 'vault'
+        ? 'Recorded Vault Snapshot'
+        : frame.source === '1s' || frame.source === 'chain_refresh' || frame.source === 'candle_close' || frame.source === 'candle_mid'
+          ? 'Recorded Live Intraday Frame'
+          : frame.source === 'deribit'
+            ? 'Deribit Historical Flow'
+            : daily?.source_label || 'Archived Options';
+
+  if (!daily) {
+    return {
+      ts: frame.t,
+      date: new Date(frame.t).toISOString().slice(0, 10),
+      mode: frame.source === 'deribit' ? 'deribit_flow' : frame.source === 'eod_archive' ? 'eod_archive' : 'vault_exact',
+      source_label: srcTag,
+      spot: frame.spot,
+      vix: 0,
+      iv_pct: 18,
+      vvix: 0,
+      rv20: 0,
+      em_1sd: 0,
+      upper_1sd: frame.spot,
+      lower_1sd: frame.spot,
+      net_gex: frame.net_gex,
+      net_dex: typeof frame.net_dex === 'number' && Number.isFinite(frame.net_dex) ? frame.net_dex : null,
+      net_vanna: null,
+      net_charm: null,
+      net_vega: null,
+      net_theta: null,
+      call_wall_nq: frame.call_wall_nq,
+      put_wall_nq: frame.put_wall_nq,
+      gamma_flip_nq: frame.gamma_flip_nq,
+      regime: frame.net_gex >= 0 ? 'Positive GEX Regime (Mean-Reverting)' : 'Negative GEX Regime (Volatile)',
+      atm_delta: 0.5,
+      atm_gamma: 0,
+      atm_vega: 0,
+      atm_theta: 0,
+      atm_vanna: 0,
+      atm_charm: 0,
+      strike_rows: overlaidRows,
+    };
+  }
+
+  return {
+    ...daily,
+    ts: frame.t,
+    mode: isIntradaySrc ? 'vault_exact' : daily.mode,
+    source_label: isIntradaySrc ? srcTag : daily.source_label,
+    spot: frame.spot > 0 ? frame.spot : daily.spot,
+    net_gex: Number.isFinite(frame.net_gex) ? frame.net_gex : daily.net_gex,
+    net_dex: typeof frame.net_dex === 'number' && Number.isFinite(frame.net_dex) ? frame.net_dex : daily.net_dex,
+    call_wall_nq: frame.call_wall_nq ?? daily.call_wall_nq,
+    put_wall_nq: frame.put_wall_nq ?? daily.put_wall_nq,
+    gamma_flip_nq: frame.gamma_flip_nq ?? daily.gamma_flip_nq,
+    regime: frame.net_gex >= 0 ? 'Positive GEX Regime (Mean-Reverting)' : 'Negative GEX Regime (Volatile)',
+    strike_rows: overlaidRows.length > 0 ? overlaidRows : daily.strike_rows,
+  };
+}
+
 interface BarContext {
   open: number;
   high: number;
@@ -162,6 +279,10 @@ interface BarContext {
   absorption_sell: boolean;
   net_gex: number;
   net_dex: number;
+  net_vanna: number;
+  net_charm: number;
+  net_vega: number;
+  net_theta: number;
   atm_delta: number;
   iv_pct: number;
   vix: number;
@@ -310,6 +431,18 @@ function getVarVal(name: string, ctx: BarContext, usePrev = false): number {
     case 'net_dex':
     case 'dex':
       return ctx.net_dex;
+    case 'net_vanna':
+    case 'vanna':
+      return ctx.net_vanna;
+    case 'net_charm':
+    case 'charm':
+      return ctx.net_charm;
+    case 'net_vega':
+    case 'vega':
+      return ctx.net_vega;
+    case 'net_theta':
+    case 'theta':
+      return ctx.net_theta;
     case 'atm_delta':
       return ctx.atm_delta;
     case 'iv_pct':
@@ -1166,6 +1299,7 @@ export function runPineScriptAutoBacktest(params: {
   endDate: string;
   candles: OrderflowCandle[];
   greeksTimeline: HistoricalGreekProfile[];
+  intradayGexFrames?: GexZoneFrame[];
   pineCode: string;
   qty: number;
   pointMultiplier: number;
@@ -1189,6 +1323,7 @@ export function runPineScriptAutoBacktest(params: {
     endDate,
     candles,
     greeksTimeline,
+    intradayGexFrames,
     pineCode,
     qty,
     pointMultiplier,
@@ -1565,7 +1700,7 @@ export function runPineScriptAutoBacktest(params: {
       c.c < vpStruct.vah &&
       (upperWick >= barRange * 0.22 || c.c <= c.o);
 
-    const greek = matchGreekProfileForCandle(c.t, greeksTimeline);
+    const greek = resolveGreekProfileAtTimestamp(c.T || c.t, greeksTimeline, intradayGexFrames);
 
     const barSnapshot: TradeSnapshotContext = {
       poc: Number(vpStruct.poc.toFixed(2)),
@@ -1748,6 +1883,10 @@ export function runPineScriptAutoBacktest(params: {
         absorption_sell: absSell,
         net_gex: nGex,
         net_dex: greek?.net_dex ?? 0,
+        net_vanna: greek?.net_vanna ?? 0,
+        net_charm: greek?.net_charm ?? 0,
+        net_vega: greek?.net_vega ?? 0,
+        net_theta: greek?.net_theta ?? 0,
         atm_delta: greek?.atm_delta ?? 0.5,
         iv_pct: greek?.iv_pct ?? 18,
         vix: greek?.vix ?? 18,

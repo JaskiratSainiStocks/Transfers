@@ -25,7 +25,16 @@ import {
   fetchBinanceMonthly1mZip,
   fetchBinanceRestKlines,
   fetchOkxCandles,
+  loadCachedBinanceAggTicksInRange,
 } from './historicalArchive.ts';
+import {
+  loadDukascopy1mBarsInRange,
+  loadDukascopyTicksInRange,
+} from './dukascopyTicks.ts';
+import {
+  loadAlpacaOrderflow1mBarsInRange,
+  loadAlpacaOrderflowTicksInRange,
+} from './alpacaOrderflow.ts';
 
 export const SUPPORTED_TIMEFRAMES: OrderflowTimeframe[] = [
   '1s',
@@ -2051,9 +2060,28 @@ export class HyperliquidInstrumentFeed {
       }
     }
 
+    // 1c. Check local free Dukascopy tick proxy & Alpaca IEX trades/quotes archives (multi-year intraday!)
+    const tickerSym = resolveTickerFromCoinKey(this.coin);
+    if (!binancePair && tickerSym && (tickerSym === 'NQ' || tickerSym === 'ES' || tickerSym === 'GC')) {
+      const tfMsArch = TF_MS[tf] || 60_000;
+      const archStart = Math.max(0, targetEnd - Math.max(limit + 60, 240) * tfMsArch);
+      if (ageDays > maxAllowed || maxAllowed === 0) {
+        const dukaBars1m = loadDukascopy1mBarsInRange(tickerSym, archStart, targetEnd);
+        if (dukaBars1m.length > 0) {
+          const resampled = tf === '1m' ? dukaBars1m : this.aggregate1mBars(dukaBars1m, tf);
+          return { bars: resampled, sourceLabel: `Dukascopy Tick Proxy (${tickerSym} ${tf})` };
+        }
+        const alpacaBars1m = loadAlpacaOrderflow1mBarsInRange(tickerSym, archStart, targetEnd);
+        if (alpacaBars1m.length > 0) {
+          const resampled = tf === '1m' ? alpacaBars1m : this.aggregate1mBars(alpacaBars1m, tf);
+          return { bars: resampled, sourceLabel: `Alpaca IEX Proxy (${tickerSym} ${tf})` };
+        }
+      }
+    }
+
     // 2. Indices / Commodities verified native bars via Yahoo Finance (NQ=F back to 2000, ES=F, GC=F, SI=F, CL=F)
     if (maxAllowed === 0 || ageDays > maxAllowed) {
-      const hint = `Verified native ${tf} archive for ${yahooSymbol} extends ~${Math.floor(maxAllowed)}d back. Switch to ${ageDays <= 725 ? '1h or 1d' : '1d / 1w / 1M'} for verified historical data at this date (daily/weekly/monthly go back 26+ years).`;
+      const hint = `Verified native ${tf} archive for ${yahooSymbol} extends ~${Math.floor(maxAllowed)}d back. Download free Dukascopy tick proxies or Alpaca IEX trades/quotes in Stored Data, or switch to ${ageDays <= 725 ? '1h or 1d' : '1d / 1w / 1M'}.`;
       return {
         bars: [],
         sourceLabel: 'Outside Archive Horizon',
@@ -2732,6 +2760,12 @@ export class HyperliquidInstrumentFeed {
     limit = 24,
     endTs?: number,
     focusCount = 24,
+    opts?: {
+      overrideBaseBars?: RawBar[];
+      overrideSourceLabel?: string;
+      overrideTicks?: RawTradeTick[];
+      skipRemoteAggFetch?: boolean;
+    },
   ): Promise<{
     timeframe: OrderflowTimeframe;
     bucket_size: number;
@@ -2752,7 +2786,10 @@ export class HyperliquidInstrumentFeed {
     let historySource = `Hyperliquid (${timeframe})`;
     let unavailableReason: string | undefined;
 
-    if (REST_TF_SET.has(timeframe)) {
+    if (opts?.overrideBaseBars && opts.overrideBaseBars.length > 0) {
+      baseBars = [...opts.overrideBaseBars].sort((a, b) => a.t - b.t);
+      historySource = opts.overrideSourceLabel || `Local Archive (${timeframe})`;
+    } else if (REST_TF_SET.has(timeframe)) {
       const res = await this.fetchRestBarsWithMeta(timeframe, limit, hasEndTs ? targetEnd : undefined);
       baseBars = res.bars;
       historySource = res.sourceLabel;
@@ -3030,18 +3067,59 @@ export class HyperliquidInstrumentFeed {
       }
     }
 
-    // For Crypto historical 1m scroll-back, fetch paginated real Binance aggTrades per focus bar lacking live WS ticks
-    let historicalAggTicks: RawTradeTick[] = [];
-    if (binancePair && timeframe === '1m' && sliced.length > 0) {
-      const aggFetchCount = Math.min(Math.max(effFocusCount, 16), 24);
-      const focusBars = sliced
-        .slice(-aggFetchCount)
-        .filter((b) => !this.liveTicks.some((tk) => tk.time >= b.t && tk.time <= b.T));
-      if (focusBars.length > 0) {
-        const batches = await Promise.all(
-          focusBars.map((b) => this.fetchBinanceAggTradesWindow(binancePair, b.t, b.T)),
-        );
-        historicalAggTicks = batches.flat();
+    // For Crypto: first load ALL locally cached Binance Vision aggTrades across the visible window (zero cap/latency),
+    // then fill any remaining recent 1m focus bars lacking ticks via REST/daily ZIP.
+    // For NQ/ES/GC: load cached free Dukascopy tick-rule proxy first, then free Alpaca IEX trades+quotes,
+    // and for GC fall back to cached Binance PAXGUSDT aggTrades (all basis-scaled to futures prices)!
+    let historicalAggTicks: RawTradeTick[] = opts?.overrideTicks ? [...opts.overrideTicks] : [];
+    if (historicalAggTicks.length === 0 && sliced.length > 0 && REST_TF_SET.has(timeframe)) {
+      const winStart = sliced[0].t;
+      const winEnd = sliced[sliced.length - 1].T;
+      if (binancePair) {
+        const tickerSym = resolveTickerFromCoinKey(this.coin) || 'BTC';
+        const cachedAgg = loadCachedBinanceAggTicksInRange(tickerSym, winStart, winEnd);
+        if (cachedAgg.length > 0) {
+          historicalAggTicks = cachedAgg;
+        }
+        if (timeframe === '1m' && !opts?.skipRemoteAggFetch) {
+          const aggFetchCount = Math.min(Math.max(effFocusCount, 16), 24);
+          const focusBars = sliced
+            .slice(-aggFetchCount)
+            .filter(
+              (b) =>
+                !this.liveTicks.some((tk) => tk.time >= b.t && tk.time <= b.T) &&
+                !historicalAggTicks.some((tk) => tk.time >= b.t && tk.time <= b.T),
+            );
+          if (focusBars.length > 0) {
+            const batches = await Promise.all(
+              focusBars.map((b) => this.fetchBinanceAggTradesWindow(binancePair, b.t, b.T)),
+            );
+            const fetched = batches.flat();
+            if (fetched.length > 0) {
+              historicalAggTicks = historicalAggTicks.concat(fetched);
+            }
+          }
+        }
+      } else {
+        const tickerSym = resolveTickerFromCoinKey(this.coin);
+        if (tickerSym === 'NQ' || tickerSym === 'ES' || tickerSym === 'GC') {
+          const futCloseByDate = new Map<string, number>();
+          for (const b of sliced) {
+            if (b.c > 0) futCloseByDate.set(new Date(b.t).toISOString().slice(0, 10), b.c);
+          }
+          const dukaTicks = loadDukascopyTicksInRange(tickerSym, winStart, winEnd, futCloseByDate);
+          if (dukaTicks.length > 0) {
+            historicalAggTicks = dukaTicks;
+          } else {
+            const alpacaTicks = loadAlpacaOrderflowTicksInRange(tickerSym, winStart, winEnd, futCloseByDate);
+            if (alpacaTicks.length > 0) {
+              historicalAggTicks = alpacaTicks;
+            } else if (tickerSym === 'GC') {
+              const paxgTicks = loadCachedBinanceAggTicksInRange('GC', winStart, winEnd, futCloseByDate);
+              if (paxgTicks.length > 0) historicalAggTicks = paxgTicks;
+            }
+          }
+        }
       }
     }
 
@@ -3597,27 +3675,140 @@ export class HyperliquidInstrumentFeed {
     bucketParam: number,
     startMs: number,
     endMs: number,
-    maxBars = 1200,
+    maxBars = 2500,
   ): Promise<{
     timeframe: OrderflowTimeframe;
     bucket_size: number;
     candles: OrderflowCandle[];
     history_source: string;
     unavailable_reason?: string;
+    tick_sources: {
+      has_dukascopy_ticks: boolean;
+      has_alpaca_iex_ticks: boolean;
+      has_binance_agg_trades: boolean;
+    };
   }> {
     const tfMs = TF_MS[timeframe] || 60_000;
     const needed = Math.min(
       Math.max(Math.ceil((endMs - startMs) / Math.max(tfMs, 1000)) + 24, 60),
       maxBars,
     );
-    const full = await this.getFootprintCandles(timeframe, bucketParam, needed, endMs, needed);
+    const { binancePair } = this.resolveArchiveSource();
+    const tickerSym = resolveTickerFromCoinKey(this.coin);
+    const sourceTags: string[] = [];
+    let hasDukaTicks = false;
+    let hasAlpacaIexTicks = false;
+    let hasBinanceAgg = false;
+    let overrideBaseBars: RawBar[] | undefined;
+    let overrideTicks: RawTradeTick[] | undefined;
+
+    if (REST_TF_SET.has(timeframe)) {
+      if (binancePair) {
+        const aggSym = tickerSym || 'BTC';
+        const cachedAgg = loadCachedBinanceAggTicksInRange(aggSym, startMs, endMs);
+        if (cachedAgg.length > 0) {
+          overrideTicks = cachedAgg;
+          hasBinanceAgg = true;
+          sourceTags.push(`Binance aggTrades (${cachedAgg.length.toLocaleString()} buckets)`);
+        }
+      } else if (tickerSym === 'NQ' || tickerSym === 'ES' || tickerSym === 'GC') {
+        // Load full-range cached Dukascopy & Alpaca IEX 1m bars regardless of Yahoo age cutoff
+        const duka1m = loadDukascopy1mBarsInRange(tickerSym, startMs, endMs);
+        const alpaca1m = loadAlpacaOrderflow1mBarsInRange(tickerSym, startMs, endMs);
+        const archive1mMap = new Map<number, RawBar>();
+        for (const b of alpaca1m) archive1mMap.set(b.t, b);
+        for (const b of duka1m) archive1mMap.set(b.t, b); // Dukascopy wins if both exist for the same minute
+
+        if (archive1mMap.size > 0) {
+          const mergedArch1m = [...archive1mMap.values()].sort((a, b) => a.t - b.t);
+          const archResampled = timeframe === '1m' ? mergedArch1m : this.aggregate1mBars(mergedArch1m, timeframe);
+          const baseBarMap = new Map<number, RawBar>();
+          // Also fetch native exchange bars if within Yahoo's window so recent hours & CME volume seamlessly join
+          const nativeRes = await this.fetchRestBarsWithMeta(timeframe, needed, endMs).catch(() => ({
+            bars: [] as RawBar[],
+            sourceLabel: '',
+          }));
+          for (const b of archResampled) baseBarMap.set(b.t, b);
+          for (const b of nativeRes.bars) {
+            if (b.T >= startMs && b.t <= endMs) baseBarMap.set(b.t, b);
+          }
+          overrideBaseBars = [...baseBarMap.values()].sort((a, b) => a.t - b.t);
+          if (duka1m.length > 0) sourceTags.push(`Dukascopy Tick Proxy (${tickerSym})`);
+          if (alpaca1m.length > 0) sourceTags.push(`Alpaca IEX Proxy (${tickerSym})`);
+          if (nativeRes.bars.length > 0 && nativeRes.sourceLabel) sourceTags.push(nativeRes.sourceLabel);
+        }
+
+        const futCloseByDate = new Map<string, number>();
+        if (overrideBaseBars) {
+          for (const b of overrideBaseBars) {
+            if (b.c > 0) futCloseByDate.set(new Date(b.t).toISOString().slice(0, 10), b.c);
+          }
+        }
+        const dukaTicks = loadDukascopyTicksInRange(
+          tickerSym,
+          startMs,
+          endMs,
+          futCloseByDate.size > 0 ? futCloseByDate : undefined,
+        );
+        const alpacaTicks = loadAlpacaOrderflowTicksInRange(
+          tickerSym,
+          startMs,
+          endMs,
+          futCloseByDate.size > 0 ? futCloseByDate : undefined,
+        );
+        const paxgTicks =
+          tickerSym === 'GC' && dukaTicks.length === 0 && alpacaTicks.length === 0
+            ? loadCachedBinanceAggTicksInRange(
+                'GC',
+                startMs,
+                endMs,
+                futCloseByDate.size > 0 ? futCloseByDate : undefined,
+              )
+            : [];
+
+        const combinedTicks: RawTradeTick[] = [];
+        if (dukaTicks.length > 0) {
+          hasDukaTicks = true;
+          combinedTicks.push(...dukaTicks);
+        }
+        if (alpacaTicks.length > 0) {
+          hasAlpacaIexTicks = true;
+          // Avoid double-counting timestamps already covered by Dukascopy
+          if (dukaTicks.length === 0) combinedTicks.push(...alpacaTicks);
+        }
+        if (paxgTicks.length > 0) {
+          hasBinanceAgg = true;
+          combinedTicks.push(...paxgTicks);
+          sourceTags.push(`Binance PAXGUSDT aggTrades`);
+        }
+        if (combinedTicks.length > 0) {
+          overrideTicks = combinedTicks.sort((a, b) => a.time - b.time);
+        }
+      }
+    }
+
+    const full = await this.getFootprintCandles(timeframe, bucketParam, needed, endMs, needed, {
+      overrideBaseBars,
+      overrideSourceLabel: sourceTags.length > 0 ? sourceTags.join(' + ') : undefined,
+      overrideTicks,
+      skipRemoteAggFetch: Boolean(hasBinanceAgg),
+    });
     const filtered = full.candles.filter((c) => c.T >= startMs && c.t <= endMs);
+    const outCandles = filtered.length > 0 ? filtered : full.candles.slice(-Math.min(needed, maxBars));
     return {
       timeframe,
       bucket_size: full.bucket_size,
-      candles: filtered.length > 0 ? filtered : full.candles.slice(-Math.min(needed, 400)),
-      history_source: full.history_source,
+      candles: outCandles,
+      history_source:
+        sourceTags.length > 0 && !full.history_source.includes(sourceTags[0])
+          ? `${full.history_source} + ${sourceTags.join(' + ')}`
+          : full.history_source,
       unavailable_reason: full.unavailable_reason,
+      tick_sources: {
+        has_dukascopy_ticks: hasDukaTicks,
+        has_alpaca_iex_ticks: hasAlpacaIexTicks,
+        has_binance_agg_trades: hasBinanceAgg,
+      },
     };
   }
 

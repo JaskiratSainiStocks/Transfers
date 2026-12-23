@@ -1766,6 +1766,8 @@ function DeepGexTerminalApp() {
             pinnedStrikes={pinnedGammaStrikesBySym[selectedSymbol] || EMPTY_ARRAY}
             onTogglePinStrike={handleTogglePinGammaStrike}
             onClearPinnedStrikes={handleClearPinnedGammaStrikes}
+            cloudPrefs={cloudPrefs}
+            onCloudPrefsChange={handleCloudPrefsChange}
           />
         )}
 

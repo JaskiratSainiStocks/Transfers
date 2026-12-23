@@ -167,6 +167,7 @@ export function OrderflowView({
   const [candleCoverage, setCandleCoverage] = useState<Partial<DataCoverageMetadata> | null>(null);
   const [show3dGex, setShow3dGex] = useState<boolean>(false);
   const [isLoadingOlder, setIsLoadingOlder] = useState<boolean>(false);
+  const loadingOlderCountRef = useRef<number>(0);
   const [isSyncingArchive, setIsSyncingArchive] = useState<boolean>(false);
   const [archiveSyncNote, setArchiveSyncNote] = useState<string>('');
   const [depthFrames, setDepthFrames] = useState<DepthHistoryFrame[]>([]);
@@ -691,6 +692,7 @@ export function OrderflowView({
     async (oldestTs: number) => {
       if (!orderflowAvailable || olderInFlightRef.current || endTs !== null) return;
       olderInFlightRef.current = true;
+      loadingOlderCountRef.current += 1;
       setIsLoadingOlder(true);
       const reqKey = `${symbol}|${timeframe}|${bucketStep}|live`;
       try {
@@ -710,7 +712,8 @@ export function OrderflowView({
         // ignore older backfill error
       } finally {
         olderInFlightRef.current = false;
-        setIsLoadingOlder(false);
+        loadingOlderCountRef.current = Math.max(0, loadingOlderCountRef.current - 1);
+        setIsLoadingOlder(loadingOlderCountRef.current > 0);
       }
     },
     [symbol, orderflowAvailable, timeframe, bucketStep, endTs],
@@ -721,6 +724,7 @@ export function OrderflowView({
     async (windowEndTs: number) => {
       if (!orderflowAvailable || panUpgradeInFlightRef.current || endTs !== null) return;
       panUpgradeInFlightRef.current = true;
+      loadingOlderCountRef.current += 1;
       setIsLoadingOlder(true);
       const reqKey = `${symbol}|${timeframe}|${bucketStep}|live`;
       try {
@@ -740,7 +744,8 @@ export function OrderflowView({
         // ignore pan upgrade error
       } finally {
         panUpgradeInFlightRef.current = false;
-        setIsLoadingOlder(false);
+        loadingOlderCountRef.current = Math.max(0, loadingOlderCountRef.current - 1);
+        setIsLoadingOlder(loadingOlderCountRef.current > 0);
       }
     },
     [symbol, orderflowAvailable, timeframe, bucketStep, endTs, candleLimit],
