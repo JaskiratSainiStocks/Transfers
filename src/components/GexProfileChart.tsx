@@ -200,15 +200,15 @@ function ExposureButterflyPanel({
                   />
                 )}
 
-                {/* Net overlay bar (razor-thin crimson centered bar) */}
+                {/* Net overlay bar (crisp crimson bar matching exact reference height) */}
                 {netW > 0 && (
                   <div
-                    className={`absolute ${hasSplitLegs ? 'h-[2.6px]' : 'h-[5.5px]'} ${netNeg ? 'rounded-l-[1px]' : 'rounded-r-[1px]'}`}
+                    className={`absolute h-[5.5px] ${netNeg ? 'rounded-l-[1px]' : 'rounded-r-[1px]'}`}
                     style={{
                       ...(netNeg ? { right: '50%' } : { left: '50%' }),
                       width: `${netW}%`,
                       backgroundColor: NET_COLOR,
-                      opacity: isHov ? 1 : 0.97,
+                      opacity: isHov ? 1 : 0.98,
                     }}
                   />
                 )}
