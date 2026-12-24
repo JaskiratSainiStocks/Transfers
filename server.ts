@@ -267,6 +267,112 @@ async function fetchNasdaqOptionChainBackup(
   return null;
 }
 
+const DERIBIT_MONTHS: Record<string, string> = {
+  JAN: '01',
+  FEB: '02',
+  MAR: '03',
+  APR: '04',
+  MAY: '05',
+  JUN: '06',
+  JUL: '07',
+  AUG: '08',
+  SEP: '09',
+  OCT: '10',
+  NOV: '11',
+  DEC: '12',
+};
+
+function hasNonZeroExposure(r: {
+  gex: number;
+  dex: number;
+  call_gex?: number;
+  put_gex?: number;
+  call_dex?: number;
+  put_dex?: number;
+}): boolean {
+  const vals = [r.gex, r.dex, r.call_gex ?? 0, r.put_gex ?? 0, r.call_dex ?? 0, r.put_dex ?? 0];
+  return vals.every((v) => Number.isFinite(v)) && vals.some((v) => Math.abs(v) >= 1e-6);
+}
+
+async function fetchDeribitLiveOptionChain(rf1m: number, timeoutMs = 4000): Promise<{ spot: number; rows: OptionRow[] } | null> {
+  try {
+    const url = 'https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option';
+    const json = await fetchJsonWithTimeout(url, { headers: BROWSER_FETCH_HEADERS }, timeoutMs);
+    const list: any[] = Array.isArray(json?.result) ? json.result : [];
+    if (list.length === 0) return null;
+
+    const nowMs = Date.now();
+    let spotSum = 0;
+    let spotCnt = 0;
+    const out: OptionRow[] = [];
+
+    for (const item of list) {
+      const sym = String(item?.instrument_name || '');
+      const m = /^BTC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+(?:\.\d+)?)-([CP])$/.exec(sym);
+      if (!m) continue;
+      const day = m[1].padStart(2, '0');
+      const month = DERIBIT_MONTHS[m[2]];
+      if (!month) continue;
+      const expStr = `20${m[3]}-${month}-${day}`;
+      const strike = Number.parseFloat(m[4]);
+      const right = m[5] as 'C' | 'P';
+      if (!Number.isFinite(strike) || strike <= 0) continue;
+
+      const und = Number(item?.underlying_price || 0);
+      if (!Number.isFinite(und) || und <= 0) continue;
+      const oi = Number(item?.open_interest || 0);
+      const vol = Number(item?.volume || 0);
+      const rawIvPct = Number(item?.mark_iv || 0);
+      const iv = rawIvPct > 2 && rawIvPct < 400 ? rawIvPct / 100 : 0;
+
+      // Skip strictly inactive contracts with zero OI and zero volume
+      if ((!Number.isFinite(oi) || oi <= 0) && (!Number.isFinite(vol) || vol <= 0)) continue;
+      if (Math.abs(strike - und) / und > 0.65) continue;
+
+      spotSum += und;
+      spotCnt += 1;
+
+      const bidBtc = Number(item?.bid_price || 0);
+      const askBtc = Number(item?.ask_price || 0);
+      const lastBtc = Number(item?.last || 0);
+      const markBtc = Number(item?.mark_price || 0);
+      const bid = bidBtc > 0 ? bidBtc * und : 0;
+      const ask = askBtc > 0 ? askBtc * und : 0;
+      const last = lastBtc > 0 ? lastBtc * und : 0;
+      const mid = bid > 0 && ask > 0 ? 0.5 * (bid + ask) : markBtc > 0 ? markBtc * und : last > 0 ? last : Math.max(bid, ask, 0);
+
+      const tau = yearsToExpiry(expStr, nowMs);
+      const bsm = computeBsmGreeks(und, strike, tau, iv > 0.04 ? iv : 0.55, right === 'C', rf1m, 0);
+      if (!Number.isFinite(bsm.gamma) || !Number.isFinite(bsm.delta) || (bsm.gamma <= 0 && Math.abs(bsm.delta) <= 0)) continue;
+
+      out.push({
+        option_symbol: sym,
+        expiration: expStr,
+        right,
+        strike,
+        bid,
+        ask,
+        last,
+        mid,
+        volume: Number.isFinite(vol) && vol > 0 ? vol : 0,
+        open_interest: Number.isFinite(oi) && oi > 0 ? oi : 0,
+        iv,
+        delta: bsm.delta,
+        gamma: bsm.gamma,
+        vega: bsm.vega,
+        theta: bsm.theta,
+        vanna: bsm.vanna,
+        charm: bsm.charm,
+      });
+    }
+
+    if (out.length === 0 || spotCnt === 0) return null;
+    return { spot: spotSum / spotCnt, rows: out };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchTextWithTimeout(url: string, timeoutMs = 10000) {
   const host = assertHostNotCoolingDown(url);
   const controller = new AbortController();
@@ -340,6 +446,7 @@ interface SlowFeedCache {
   gexRows: GexStrikeRow[];
   gexSurface: GexSurfacePoint[];
   gexUnderlying: string;
+  contractMultiplier: number;
   gexSpot: number;
   netGex: number;
   netDex: number;
@@ -548,6 +655,7 @@ function computeExposureAggregate(
   feedStyle: 'static_daily_oi' | 'intraday_15m_flow' = 'intraday_15m_flow',
   useLiveBsm: boolean = false,
   fallbackIv: number = 0.25,
+  contractMultiplier: number = 100,
 ) {
   const buckets = new Map<
     number,
@@ -662,14 +770,14 @@ function computeExposureAggregate(
       wSum: 0,
     };
     const sign = row.right === 'C' ? 1 : -1;
-    const gexContribution = sign * effOi * useGamma * 100 * gexSpot;
-    const dexContribution = effOi * useDelta * 100 * gexSpot;
-    const vannaContribution = sign * effOi * useVanna * 100 * gexSpot * 0.01;
+    const gexContribution = sign * effOi * useGamma * contractMultiplier * gexSpot;
+    const dexContribution = effOi * useDelta * contractMultiplier * gexSpot;
+    const vannaContribution = sign * effOi * useVanna * contractMultiplier * gexSpot * 0.01;
     // computeBsmGreeks returns annualized charm (dDelta/dYear); convert to daily Dollar Charm (/ 365)
-    const charmContribution = (sign * effOi * useCharm * 100 * gexSpot) / 365;
-    const speedContribution = sign * effOi * useSpeed * 100 * gexSpot * gexSpot * 0.01;
-    const vegaContribution = effOi * useVega * 100;
-    const thetaContribution = effOi * useTheta * 100;
+    const charmContribution = (sign * effOi * useCharm * contractMultiplier * gexSpot) / 365;
+    const speedContribution = sign * effOi * useSpeed * contractMultiplier * gexSpot * gexSpot * 0.01;
+    const vegaContribution = effOi * useVega * contractMultiplier;
+    const thetaContribution = effOi * useTheta * contractMultiplier;
 
     if (row.right === 'C') {
       b.callOi += effOi;
@@ -740,15 +848,7 @@ function computeExposureAggregate(
     netSpeed += b.speed;
     netVega += b.vega;
     netTheta += b.theta;
-    if (b.gex > maxGex) {
-      maxGex = b.gex;
-      callWallUnderlying = strike;
-    }
-    if (b.gex < minGex) {
-      minGex = b.gex;
-      putWallUnderlying = strike;
-    }
-    gexRows.push({
+    const rowCandidate: GexStrikeRow = {
       strike,
       nq_strike: strike,
       call_oi: Math.round(b.callOi),
@@ -766,7 +866,17 @@ function computeExposureAggregate(
       theta: Number(b.theta.toFixed(2)),
       delta: b.wSum > 0 ? Number((b.deltaSum / b.wSum).toFixed(4)) : 0,
       gamma: b.wSum > 0 ? Number((b.gammaSum / b.wSum).toFixed(6)) : 0,
-    });
+    };
+    if (!hasNonZeroExposure(rowCandidate)) continue;
+    if (b.gex > maxGex) {
+      maxGex = b.gex;
+      callWallUnderlying = strike;
+    }
+    if (b.gex < minGex) {
+      minGex = b.gex;
+      putWallUnderlying = strike;
+    }
+    gexRows.push(rowCandidate);
   }
 
   const gammaFlipUnderlying = solveGammaFlipUnderlying(
@@ -1213,9 +1323,20 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
 
   let instRatio = 1;
   let instBasis = 0;
-  if (spec.cboeIndex) {
-    instRatio = indexSpot > 0 && primarySpot > 0 ? indexSpot / primarySpot : 1;
-    instBasis = basisTargetSpot > 0 && indexSpot > 0 ? basisTargetSpot - indexSpot : 0;
+  if (sc.gexUnderlying === 'DERIBIT_BTC') {
+    // Native Deribit BTC option strikes are already in USD BTC price space — zero proxy scaling
+    instRatio = 1;
+    instBasis = 0;
+  } else if (spec.cboeIndex) {
+    const hasValidIndexSpot = indexSpot > 0 && primarySpot > 0 && indexSpot > primarySpot * 2;
+    if (hasValidIndexSpot) {
+      instRatio = indexSpot / primarySpot;
+      instBasis = basisTargetSpot > 0 ? basisTargetSpot - indexSpot : 0;
+    } else if (basisTargetSpot > 0 && primarySpot > 0) {
+      // Index quote temporarily unavailable — scale directly from futures/ETF ratio so strikes never collapse to 1.0x
+      instRatio = basisTargetSpot / primarySpot;
+      instBasis = 0;
+    }
   } else if (basisTargetSpot > 0 && primarySpot > 0) {
     if (spec.scaleMode === 'ratio' || Math.abs(basisTargetSpot - primarySpot) / primarySpot > 0.15) {
       instRatio = basisTargetSpot / primarySpot;
@@ -1231,8 +1352,16 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   const underlyingChanged = tracker.lockedGexUnderlying !== sc.gexUnderlying;
   const hlJustConnected = !tracker.lockedHasHlSpot && hasHlSpot;
   const slowRefUpdated = sc.updatedAt > 0 && tracker.lastBasisSlowUpdatedAt !== sc.updatedAt;
+  const ratioDiverged =
+    tracker.rollingRatioEma !== null &&
+    instRatio > 0 &&
+    (tracker.rollingRatioEma <= 0 || Math.abs(instRatio - tracker.rollingRatioEma) / Math.max(instRatio, 1) > 0.2);
 
-  if (basisTargetSpot > 0 && (tracker.rollingRatioEma === null || tracker.rollingBasisEma === null || underlyingChanged || hlJustConnected)) {
+  if (
+    basisTargetSpot > 0 &&
+    instRatio > 0 &&
+    (tracker.rollingRatioEma === null || tracker.rollingBasisEma === null || underlyingChanged || hlJustConnected || ratioDiverged)
+  ) {
     tracker.lockedGexUnderlying = sc.gexUnderlying;
     tracker.lockedHasHlSpot = hasHlSpot;
     tracker.rollingRatioEma = instRatio;
@@ -1241,7 +1370,7 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
     tracker.ratioSamples = [instRatio];
     tracker.lastBasisUpdateMs = nowBasisMs;
     tracker.lastBasisSlowUpdatedAt = sc.updatedAt;
-  } else if (basisTargetSpot > 0 && slowRefUpdated) {
+  } else if (basisTargetSpot > 0 && slowRefUpdated && instRatio > 0) {
     // Only incorporate new basis sample when slow feed (Cboe + Yahoo/Index) refreshed together
     tracker.basisSamples.push(instBasis);
     if (tracker.basisSamples.length > 30) tracker.basisSamples.shift();
@@ -1294,7 +1423,8 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   let activePwRaw = sc.putWallUnderlying;
   let activeFlipRaw = sc.gammaFlipUnderlying;
 
-  const gexChainForLive = sc.gexUnderlying === spec.cboePrimary ? sc.primaryChain : sc.indexChain;
+  const isDeribitNative = sc.gexUnderlying === 'DERIBIT_BTC';
+  const gexChainForLive = sc.gexUnderlying === spec.cboePrimary || isDeribitNative ? sc.primaryChain : sc.indexChain;
   const gexDivForLive = sc.gexUnderlying === spec.cboePrimary ? spec.divYield : 0;
   const liveSpotInput = liveUnderlyingApprox > 0 ? liveUnderlyingApprox : sc.gexSpot;
   const bsmCacheKey = `${spec.id}:${expiryFilter}`;
@@ -1308,7 +1438,7 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       nowMs - cachedLiveBsm!.computedAtMs >= gexStabilityConfig.checkIntervalSec * 1000);
 
   if (shouldEvaluateCandidate) {
-    const fallbackIvEff = sc.vxnProxy > 5 ? sc.vxnProxy / 100 : 0.25;
+    const fallbackIvEff = sc.vxnProxy > 5 ? sc.vxnProxy / 100 : isDeribitNative ? 0.55 : 0.25;
     const candAgg = computeExposureAggregate(
       gexChainForLive,
       liveSpotInput,
@@ -1319,6 +1449,7 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       'intraday_15m_flow',
       true,
       fallbackIvEff,
+      sc.contractMultiplier || 100,
     );
     if (candAgg.gexRows.length > 0) {
       if (!cachedLiveBsm) {
@@ -1403,7 +1534,18 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       }
     }
   } else if (expiryFilter !== 'all' && !cachedLiveBsm && gexChainForLive.length > 0) {
-    const filt = computeExposureAggregate(gexChainForLive, sc.gexSpot, sc.rf1m, gexDivForLive, expiryFilter, nowMs, 'intraday_15m_flow');
+    const filt = computeExposureAggregate(
+      gexChainForLive,
+      sc.gexSpot,
+      sc.rf1m,
+      gexDivForLive,
+      expiryFilter,
+      nowMs,
+      'intraday_15m_flow',
+      false,
+      isDeribitNative ? 0.55 : 0.25,
+      sc.contractMultiplier || 100,
+    );
     if (filt.gexRows.length > 0) {
       cachedLiveBsm = {
         computedAtMs: nowMs,
@@ -1460,7 +1602,7 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   let liveNetGexAcc = 0;
   let liveNetDexAcc = 0;
 
-  const mappedGexRows: GexStrikeRow[] = activeGexRows.map((r) => {
+  const mappedGexRows: GexStrikeRow[] = activeGexRows.filter((r) => hasNonZeroExposure(r)).map((r) => {
     const mappedStrike = Number(toTargetStable(r.strike).toFixed(2));
     const liveGex = Number(r.gex.toFixed(2));
     const liveDex = Number(r.dex.toFixed(2));
@@ -1594,24 +1736,39 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   }
 
   // Freeze Daily Settled OI baseline strictly ONCE per ET trading date using static capture ratio/basis (zero intraday drift!)
+  const ratioIsSaneForStatic =
+    Number.isFinite(ratio) &&
+    ratio > 0 &&
+    (!(spec.cboeIndex && sc.gexUnderlying === spec.cboePrimary) || ratio > 2);
+  const existingStaticCorrupt =
+    tracker.premarketStaticRaw !== null &&
+    (tracker.premarketStaticRaw.gexUnderlying !== sc.gexUnderlying ||
+      !Number.isFinite(tracker.premarketStaticRaw.ratio) ||
+      tracker.premarketStaticRaw.ratio <= 0 ||
+      (Boolean(spec.cboeIndex) &&
+        tracker.premarketStaticRaw.gexUnderlying === spec.cboePrimary &&
+        tracker.premarketStaticRaw.ratio <= 2));
   const isBeforeRthOpen = etClock.etMinutesFromMidnight < 9 * 60 + 30;
   if (
     expiryFilter === 'all' &&
     targetSpot > 0 &&
     sc.gexRows.length > 0 &&
-    (tracker.premarketStaticRaw === null || tracker.premarketStaticRaw.etDate !== etClock.etDate)
+    ratioIsSaneForStatic &&
+    (tracker.premarketStaticRaw === null || tracker.premarketStaticRaw.etDate !== etClock.etDate || existingStaticCorrupt)
   ) {
-    const gexChain = sc.gexUnderlying === spec.cboePrimary ? sc.primaryChain : sc.indexChain;
+    const gexChain = sc.gexUnderlying === spec.cboePrimary || isDeribitNative ? sc.primaryChain : sc.indexChain;
     const gexDiv = sc.gexUnderlying === spec.cboePrimary ? spec.divYield : 0;
     const openTargetSpot = tracker.sessionOpenPrice ?? targetSpot;
     const staticRefGexSpot =
-      openTargetSpot > 0 && sc.gexSpot > 0
-        ? sc.gexUnderlying === spec.cboePrimary
-          ? ratio > 0
-            ? (openTargetSpot - basis) / ratio
-            : sc.gexSpot
-          : openTargetSpot - basis
-        : sc.gexSpot;
+      isDeribitNative
+        ? sc.gexSpot
+        : openTargetSpot > 0 && sc.gexSpot > 0
+          ? sc.gexUnderlying === spec.cboePrimary
+            ? ratio > 0
+              ? (openTargetSpot - basis) / ratio
+              : sc.gexSpot
+            : openTargetSpot - basis
+          : sc.gexSpot;
     const staticAgg = computeExposureAggregate(
       gexChain,
       staticRefGexSpot > 0 ? staticRefGexSpot : sc.gexSpot,
@@ -1620,6 +1777,9 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       'all',
       isBeforeRthOpen ? nowMs : etClock.et0930UtcMs,
       'static_daily_oi',
+      false,
+      isDeribitNative ? 0.55 : 0.25,
+      sc.contractMultiplier || 100,
     );
     if (staticAgg.gexRows.length > 0) {
       tracker.premarketStaticRaw = {
@@ -1628,15 +1788,15 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
         capturedPhase: isBeforeRthOpen ? 'PREMARKET_SETTLED' : 'INTRADAY_ANCHOR',
         gexUnderlying: sc.gexUnderlying,
         gexSpot: staticRefGexSpot > 0 ? staticRefGexSpot : sc.gexSpot,
-        ratio,
-        basis,
+        ratio: isDeribitNative ? 1 : ratio,
+        basis: isDeribitNative ? 0 : basis,
         spotAtCapture: Number(openTargetSpot.toFixed(2)),
         netGex: Number(staticAgg.netGex.toFixed(2)),
         netDex: Number(staticAgg.netDex.toFixed(2)),
         cwUnderlying: staticAgg.callWallUnderlying,
         pwUnderlying: staticAgg.putWallUnderlying,
         flipUnderlying: staticAgg.gammaFlipUnderlying,
-        gexRows: staticAgg.gexRows.slice(0, 120),
+        gexRows: staticAgg.gexRows.filter((r) => hasNonZeroExposure(r)).slice(0, 120),
         gexSurface: staticAgg.gexSurface,
       };
     }
@@ -1650,11 +1810,19 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
       const frozenBasis = pmRaw.basis;
       const frozenRatio = pmRaw.ratio;
       const pmToTarget = (lvl: number) =>
-        pmRaw.gexUnderlying === spec.cboePrimary ? (frozenRatio > 0 ? lvl * frozenRatio + frozenBasis : lvl) : lvl + frozenBasis;
-      const pmMappedRows: GexStrikeRow[] = pmRaw.gexRows.map((r) => ({
-        ...r,
-        nq_strike: Number(pmToTarget(r.strike).toFixed(2)),
-      }));
+        pmRaw.gexUnderlying === 'DERIBIT_BTC'
+          ? lvl
+          : pmRaw.gexUnderlying === spec.cboePrimary
+            ? frozenRatio > 0
+              ? lvl * frozenRatio + frozenBasis
+              : lvl
+            : lvl + frozenBasis;
+      const pmMappedRows: GexStrikeRow[] = pmRaw.gexRows
+        .filter((r) => hasNonZeroExposure(r))
+        .map((r) => ({
+          ...r,
+          nq_strike: Number(pmToTarget(r.strike).toFixed(2)),
+        }));
       const pmMappedSurface: GexSurfacePoint[] = pmRaw.gexSurface.map((pt) => ({
         ...pt,
         nq_strike: Number(pmToTarget(pt.strike).toFixed(2)),
@@ -1756,7 +1924,9 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
         },
     options_verifier: {
       status: 'ok',
-      detail: `Cboe ${spec.cboePrimary}.json${spec.cboeIndex ? ` + ${spec.cboeIndex}.json` : ''}`,
+      detail: isDeribitNative
+        ? 'Deribit BTC native options (free public API)'
+        : `Cboe ${spec.cboePrimary}.json${spec.cboeIndex ? ` + ${spec.cboeIndex}.json` : ''}`,
       records: sc.primaryChain.length + sc.indexChain.length,
     },
   };
@@ -1979,10 +2149,12 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
             expirations: sc.expirationsCount,
             earliest_exp: sc.earliestExp,
             latest_exp: sc.latestExp,
-            mode: `Cboe ${sc.gexUnderlying} OI + BSM Γ snapshot`,
+            mode: isDeribitNative
+              ? 'Deribit native BTC OI + BSM Γ snapshot'
+              : `Cboe ${sc.gexUnderlying} OI + BSM Γ snapshot`,
             vault_snapshots: vs.count,
             vault_earliest_iso: vs.earliestIso,
-            vol_archive_note: isCrypto ? 'Cboe Vol 1990+ · Deribit Opt 2018+' : 'Cboe VIX 1990+ · VXN 2009+',
+            vol_archive_note: isCrypto ? 'Deribit Native BTC Opt · Cboe Vol 1990+' : 'Cboe VIX 1990+ · VXN 2009+',
           };
         })(),
         dex: {
@@ -1991,7 +2163,9 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
           expirations: sc.expirationsCount,
           earliest_exp: sc.earliestExp,
           latest_exp: sc.latestExp,
-          mode: `Cboe ${sc.gexUnderlying} OI + BSM Δ snapshot`,
+          mode: isDeribitNative
+            ? 'Deribit native BTC OI + BSM Δ snapshot'
+            : `Cboe ${sc.gexUnderlying} OI + BSM Δ snapshot`,
         },
         vix_corr: {
           source: `Yahoo ^VIX + ${spec.yahooFallbackSymbol}`,
@@ -2109,25 +2283,27 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
     const [
       cboePrimaryRes,
       cboeIndexRes,
+      deribitBtcRes,
       gfQuoteRes,
       gfVixRes,
       tvcVixRes,
       yfRes,
       owProbeRes,
     ] = await Promise.allSettled([
-      fetchCboeJsonWithRetry(`https://cdn.cboe.com/api/global/delayed_quotes/options/${spec.cboePrimary}.json`, 4500),
+      fetchCboeJsonWithRetry(`https://cdn.cboe.com/api/global/delayed_quotes/options/${spec.cboePrimary}.json`, 4000),
       spec.cboeIndex
-        ? fetchCboeJsonWithRetry(`https://cdn.cboe.com/api/global/delayed_quotes/options/${spec.cboeIndex}.json`, 4500)
+        ? fetchCboeJsonWithRetry(`https://cdn.cboe.com/api/global/delayed_quotes/options/${spec.cboeIndex}.json`, 4000)
         : Promise.resolve(null),
+      spec.id === 'BTC' ? fetchDeribitLiveOptionChain(rf1m, 4000) : Promise.resolve(null),
       needGfRefresh && spec.googleQuote
-        ? fetchTextWithTimeout(`https://www.google.com/finance/quote/${spec.googleQuote}`)
+        ? fetchTextWithTimeout(`https://www.google.com/finance/quote/${spec.googleQuote}`, 4000)
         : Promise.resolve(''),
-      needVixRefresh ? fetchTextWithTimeout('https://www.google.com/finance/quote/VIX:INDEXCBOE') : Promise.resolve(''),
+      needVixRefresh ? fetchTextWithTimeout('https://www.google.com/finance/quote/VIX:INDEXCBOE', 4000) : Promise.resolve(''),
       needVixRefresh ? fetchTradingViewVix() : Promise.resolve(cachedVixCheck.vixSpot),
       fetchJsonWithTimeout(
         `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(spec.yahooFallbackSymbol)}?range=5d&interval=1m&includePrePost=true`,
         { headers: { 'User-Agent': 'Mozilla/5.0' } },
-        4500,
+        4000,
       ),
       needOwRefresh ? fetchOptionWatchProbe() : Promise.resolve(cachedOwCheck.result),
     ]);
@@ -2182,7 +2358,17 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
       return { spot, rows: out };
     };
 
-    if (cboePrimaryRes.status === 'fulfilled' && cboePrimaryRes.value) {
+    let useDeribitNative = false;
+    if (spec.id === 'BTC' && deribitBtcRes.status === 'fulfilled' && deribitBtcRes.value && deribitBtcRes.value.rows.length > 0) {
+      primarySpot = deribitBtcRes.value.spot;
+      primaryChain = deribitBtcRes.value.rows;
+      useDeribitNative = true;
+      healthBase.deribit_btc_options = {
+        status: 'ok',
+        detail: `Native BTC · Spot ${primarySpot.toFixed(2)}`,
+        records: primaryChain.length,
+      };
+    } else if (cboePrimaryRes.status === 'fulfilled' && cboePrimaryRes.value) {
       const parsed = parseCboePayload(cboePrimaryRes.value, primarySpot, spec.divYield);
       if (primarySpot <= 0) primarySpot = parsed.spot;
       primaryChain = parsed.rows;
@@ -2194,7 +2380,8 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
     } else if (prevCache?.primaryChain.length) {
       primaryChain = prevCache.primaryChain;
       primarySpot = primarySpot || prevCache.primarySpotFallback;
-      healthBase[`cboe_${spec.cboePrimary.toLowerCase()}`] = {
+      useDeribitNative = prevCache.gexUnderlying === 'DERIBIT_BTC';
+      healthBase[useDeribitNative ? 'deribit_btc_options' : `cboe_${spec.cboePrimary.toLowerCase()}`] = {
         status: 'ok',
         detail: `Cached ${primarySpot.toFixed(2)}`,
         records: primaryChain.length,
@@ -2284,7 +2471,7 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
       indexSpot = cachedGf.spot;
       indexSource = 'google_finance';
     }
-    if (indexSpot <= 0) indexSpot = yahooSpot > 0 && !spec.cboeIndex ? yahooSpot : primarySpot;
+    if (indexSpot <= 0 && !spec.cboeIndex) indexSpot = yahooSpot > 0 ? yahooSpot : primarySpot;
 
     if (owProbeRes.status === 'fulfilled') {
       if (needOwRefresh) {
@@ -2357,10 +2544,15 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
     }
 
     // 4. GEX / DEX / Walls / Gamma Flip + 3D Surface Matrix
-    const gexUnderlying = primaryChain.length && primarySpot > 0 ? spec.cboePrimary : spec.cboeIndex || spec.cboePrimary;
-    const gexChain = gexUnderlying === spec.cboePrimary ? primaryChain : indexChain;
-    const gexSpot = gexUnderlying === spec.cboePrimary ? primarySpot : indexSpot;
-    const gexDiv = gexUnderlying === spec.cboePrimary ? spec.divYield : 0;
+    const gexUnderlying = useDeribitNative
+      ? 'DERIBIT_BTC'
+      : primaryChain.length && primarySpot > 0
+        ? spec.cboePrimary
+        : spec.cboeIndex || spec.cboePrimary;
+    const contractMultiplier = useDeribitNative ? 1 : 100;
+    const gexChain = useDeribitNative || gexUnderlying === spec.cboePrimary ? primaryChain : indexChain;
+    const gexSpot = useDeribitNative || gexUnderlying === spec.cboePrimary ? primarySpot : indexSpot;
+    const gexDiv = useDeribitNative ? 0 : gexUnderlying === spec.cboePrimary ? spec.divYield : 0;
 
     const buckets = new Map<
       number,
@@ -2424,15 +2616,15 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         gammaSum: 0,
         wSum: 0,
       };
-      // Standard Per-$1-Move Dollar Gamma ($): (Call - Put) * OI * Gamma * 100 * Spot
+      // Standard Per-$1-Move Dollar Gamma ($): (Call - Put) * OI * Gamma * multiplier * Spot (1 for native Deribit BTC, 100 for Cboe)
       const sign = row.right === 'C' ? 1 : -1;
-      const gexContribution = sign * effOi * row.gamma * 100 * gexSpot;
-      const dexContribution = effOi * row.delta * 100 * gexSpot;
-      const vannaContribution = sign * effOi * row.vanna * 100 * gexSpot * 0.01;
+      const gexContribution = sign * effOi * row.gamma * contractMultiplier * gexSpot;
+      const dexContribution = effOi * row.delta * contractMultiplier * gexSpot;
+      const vannaContribution = sign * effOi * row.vanna * contractMultiplier * gexSpot * 0.01;
       // computeBsmGreeks returns annualized charm (dDelta/dYear); convert to daily Dollar Charm (/ 365)
-      const charmContribution = (sign * effOi * row.charm * 100 * gexSpot) / 365;
-      const vegaContribution = effOi * (row.vega ?? 0) * 100;
-      const thetaContribution = effOi * (row.theta ?? 0) * 100;
+      const charmContribution = (sign * effOi * row.charm * contractMultiplier * gexSpot) / 365;
+      const vegaContribution = effOi * (row.vega ?? 0) * contractMultiplier;
+      const thetaContribution = effOi * (row.theta ?? 0) * contractMultiplier;
 
       if (row.right === 'C') {
         b.callOi += effOi;
@@ -2500,15 +2692,7 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
       netCharm += b.charm;
       netVega += b.vega;
       netTheta += b.theta;
-      if (b.gex > maxGex) {
-        maxGex = b.gex;
-        callWallUnderlying = strike;
-      }
-      if (b.gex < minGex) {
-        minGex = b.gex;
-        putWallUnderlying = strike;
-      }
-      gexRows.push({
+      const rowCandidate: GexStrikeRow = {
         strike,
         nq_strike: strike,
         call_oi: Math.round(b.callOi),
@@ -2525,7 +2709,17 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
         theta: Number(b.theta.toFixed(2)),
         delta: b.wSum > 0 ? Number((b.deltaSum / b.wSum).toFixed(4)) : 0,
         gamma: b.wSum > 0 ? Number((b.gammaSum / b.wSum).toFixed(6)) : 0,
-      });
+      };
+      if (!hasNonZeroExposure(rowCandidate)) continue;
+      if (b.gex > maxGex) {
+        maxGex = b.gex;
+        callWallUnderlying = strike;
+      }
+      if (b.gex < minGex) {
+        minGex = b.gex;
+        putWallUnderlying = strike;
+      }
+      gexRows.push(rowCandidate);
     }
 
     const gammaFlipUnderlying = solveGammaFlipUnderlying(
@@ -2612,6 +2806,7 @@ async function refreshSlowPublicFeeds(symbolId = 'NQ'): Promise<void> {
       gexRows,
       gexSurface,
       gexUnderlying,
+      contractMultiplier,
       gexSpot,
       netGex,
       netDex,
@@ -4833,6 +5028,21 @@ Return strictly a JSON object with keys: overallSummary (string), strengths (str
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`NQ Quant Engine Web Console listening on http://0.0.0.0:${PORT}`);
     startBackgroundFreeGexWarmup(fetchDeribitHistoricalOptionGex);
+    // Non-blocking boot pre-warm for all 4 markets (snapshots + recent 1m candles) so cold fetches stay fast
+    setTimeout(() => {
+      const bootSyms = ['NQ', 'ES', 'GC', 'BTC'];
+      void Promise.allSettled(
+        bootSyms.map(async (sym) => {
+          const sp = resolveMarketSpec(sym);
+          await refreshSlowPublicFeeds(sp.id);
+          recomputeCachedSnapshot(sp.id);
+          if (sp.hlCoin) {
+            const f = await feedManager.getOrStart(sp.hlCoin);
+            await f.getFootprintCandles('1m', 0, 120);
+          }
+        }),
+      );
+    }, 350);
     // Silent initial snapshot export so Greeks_All/ and DOM/ folders stay populated
     setTimeout(() => {
       try {

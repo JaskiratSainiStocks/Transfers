@@ -69,8 +69,8 @@ const TF_MS: Record<OrderflowTimeframe, number> = {
 };
 
 const REST_TF_SET = new Set<OrderflowTimeframe>(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M']);
-const MAX_PERSISTED_TICKS = 300_000;
-const TICK_RETENTION_MS = 7 * 86_400_000;
+const MAX_PERSISTED_TICKS = 1_000_000;
+const TICK_RETENTION_MS = 30 * 86_400_000;
 const MAX_PERSISTED_BARS = 560_000;
 
 interface RawTradeTick {
@@ -981,7 +981,7 @@ export class HyperliquidInstrumentFeed {
         if (now < this.binanceDepthNextAllowedMs) return;
         this.binanceDepthInFlight = true;
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
+        const timeoutId = setTimeout(() => controller.abort(), 3800);
         try {
           const resp = await fetch(`https://data-api.binance.vision/api/v3/depth?symbol=${binancePair}&limit=200`, {
             signal: controller.signal,

@@ -1008,6 +1008,9 @@ export function OrderflowFootprintChart({
   const [internalShowFootprint, setInternalShowFootprint] = useState<boolean>(() =>
     typeof savedPrefs.showFootprint === 'boolean' ? savedPrefs.showFootprint : true,
   );
+  const [exactTicksOnly, setExactTicksOnly] = useState<boolean>(() =>
+    typeof savedPrefs.exactTicksOnly === 'boolean' ? savedPrefs.exactTicksOnly : true,
+  );
   const effectiveShowFootprint = showFootprintProp !== undefined ? showFootprintProp : internalShowFootprint;
   const handleToggleFootprint = useCallback(
     (nextVal: boolean) => {
@@ -1052,33 +1055,6 @@ export function OrderflowFootprintChart({
     x: number;
     y: number;
   } | null>(null);
-  const [butterflyStyle, setButterflyStyle] = useState<{
-    widthPct: number;
-    maxBarH: number;
-    opacity: number;
-    showPut: boolean;
-    showCall: boolean;
-    showNet: boolean;
-  }>(() => {
-    const raw = savedPrefs.butterflyStyle as
-      | Partial<{
-          widthPct: number;
-          maxBarH: number;
-          opacity: number;
-          showPut: boolean;
-          showCall: boolean;
-          showNet: boolean;
-        }>
-      | undefined;
-    return {
-      widthPct: typeof raw?.widthPct === 'number' && Number.isFinite(raw.widthPct) ? Math.max(60, Math.min(150, raw.widthPct)) : 100,
-      maxBarH: typeof raw?.maxBarH === 'number' && Number.isFinite(raw.maxBarH) ? Math.max(3, Math.min(10, raw.maxBarH)) : 6,
-      opacity: typeof raw?.opacity === 'number' && Number.isFinite(raw.opacity) ? Math.max(0.4, Math.min(1, raw.opacity)) : 0.96,
-      showPut: raw?.showPut !== false,
-      showCall: raw?.showCall !== false,
-      showNet: raw?.showNet !== false,
-    };
-  });
   const [showGexLevelLines, setShowGexLevelLines] = useState<boolean>(() =>
     typeof savedPrefs.showGexLevelLines === 'boolean' ? savedPrefs.showGexLevelLines : true,
   );
@@ -1847,6 +1823,7 @@ export function OrderflowFootprintChart({
       gexHistoricDays,
       sessionLevelsCfg,
       showFootprint: effectiveShowFootprint,
+      exactTicksOnly,
       showGexLevelLines,
       showWallLines,
       showGexZones,
@@ -1856,7 +1833,6 @@ export function OrderflowFootprintChart({
       showHistoricDailyGex: gexHistoricDays > 0,
       showDex15mWalls,
       showDexDailyWalls,
-      butterflyStyle,
       bubblesCfg,
       vpBins,
       vpVaPct,
@@ -1903,6 +1879,7 @@ export function OrderflowFootprintChart({
     gexHistoricDays,
     sessionLevelsCfg,
     effectiveShowFootprint,
+    exactTicksOnly,
     showGexLevelLines,
     showWallLines,
     showGexZones,
@@ -1911,7 +1888,6 @@ export function OrderflowFootprintChart({
     showGexDailyWalls,
     showDex15mWalls,
     showDexDailyWalls,
-    butterflyStyle,
     bubblesCfg,
     vpBins,
     vpVaPct,
@@ -3311,7 +3287,8 @@ export function OrderflowFootprintChart({
           });
         }
       }
-      if (s.hasVolumeData) {
+      const useDelta = !exactTicksOnly || s.hasRealDelta;
+      if (s.hasVolumeData && useDelta) {
         runDelta += s.delta;
         hasCumData = true;
       }
@@ -3328,7 +3305,7 @@ export function OrderflowFootprintChart({
         cumDeltaRatio: runVol > 0 ? runDelta / runVol : 0,
       };
     });
-  }, [activeCandles]);
+  }, [activeCandles, exactTicksOnly]);
 
   // Quantized viewport-scoped indicator window so deep-history scrolling never scans tens of thousands of off-screen bars
   const indicatorBounds = useMemo(() => {
@@ -3654,15 +3631,18 @@ export function OrderflowFootprintChart({
 
     for (const c of vpCandles) {
       const div = getUnitDivisor(c);
-      if (c.levels.length > 0 && (c.isExactFootprint || c.hasSubBarProfile)) {
+      const isRealTickBar = Boolean(c.isExactFootprint || c.hasExchangeDelta);
+      if (c.levels.length > 0 && (c.isExactFootprint || (!exactTicksOnly && c.hasSubBarProfile))) {
         for (const lv of c.levels) {
           const idx = Math.floor((lv.price - minP) / binStep);
           if (idx >= 0 && idx < binCount) {
             vpBids[idx] += lv.bidVol / div;
             vpAsks[idx] += lv.askVol / div;
             vpTotals[idx] += lv.totalVol / div;
-            const lvDelta = c.isExactFootprint || c.hasExchangeDelta ? lv.delta / div : (lv.askVol - lv.bidVol) / div;
-            ofDeltaByBin[idx] += lvDelta;
+            if (!exactTicksOnly || isRealTickBar) {
+              const lvDelta = isRealTickBar ? lv.delta / div : (lv.askVol - lv.bidVol) / div;
+              ofDeltaByBin[idx] += lvDelta;
+            }
           }
         }
       } else if (c.v > 0) {
@@ -3672,15 +3652,19 @@ export function OrderflowFootprintChart({
         const perBin = c.v / div / touched;
         const perBinDelta = c.hasExchangeDelta
           ? c.delta / div / touched
-          : (c.c >= c.o ? 0.12 : -0.12) * perBin;
+          : exactTicksOnly
+            ? 0
+            : (c.c >= c.o ? 0.12 : -0.12) * perBin;
         for (let bi = loIdx; bi <= hiIdx; bi++) {
           vpTotals[bi] += perBin;
-          if (c.c >= c.o) {
-            vpAsks[bi] += perBin * 0.56;
-            vpBids[bi] += perBin * 0.44;
-          } else {
-            vpBids[bi] += perBin * 0.56;
-            vpAsks[bi] += perBin * 0.44;
+          if (!exactTicksOnly) {
+            if (c.c >= c.o) {
+              vpAsks[bi] += perBin * 0.56;
+              vpBids[bi] += perBin * 0.44;
+            } else {
+              vpBids[bi] += perBin * 0.56;
+              vpAsks[bi] += perBin * 0.44;
+            }
           }
           ofDeltaByBin[bi] += perBinDelta;
         }
@@ -4117,7 +4101,7 @@ export function OrderflowFootprintChart({
     effectiveDexDaily,
   ]);
 
-  // Full price-aligned butterfly cloud grid (all real strikes from both selected clouds, keyed by underlying strike; renders strictly at priceToY so panning/zooming never freezes bars)
+  // Independent price-aligned butterfly clouds (each wing owns its own rows, medianStrikeStep, and maxAbs so one cloud can never squash or misalign the other)
   const chartButterflyGrid = useMemo(() => {
     if (!activeButterflyPair) return null;
     const SCALE_WINDOW_ROWS = 45;
@@ -4127,184 +4111,137 @@ export function OrderflowFootprintChart({
         : !replayActive && liveSpot > 0
           ? liveSpot
           : activeCandles[activeCandles.length - 1]?.c || 0;
+    const wallTol = sideProfiles.wallTol;
 
-    const getFeedData = (id: ButterflyCloudId) => {
+    const buildWing = (id: ButterflyCloudId | null) => {
+      if (!id) return null;
       const meta = getButterflyCloudMeta(id);
       const rawRows = meta.feed === 'daily' ? liveGexContext.allStaticRows : liveGexContext.allDelayedRows;
       const walls = meta.feed === 'daily' ? liveGexContext.allStaticWalls : liveGexContext.allDelayedWalls;
       const metric = meta.metric;
-      const byStrikeKey = new Map<number, GexStrikeRow>();
+      const byStrikeKey = new Map<number, { strikeKey: number; strike: number; nqStrike: number; row: GexStrikeRow; isKey: boolean }>();
       for (const r of rawRows) {
         if (!Number.isFinite(r.strike) || !Number.isFinite(r.nq_strike)) continue;
         const net = metric === 'gex' ? r.gex : r.dex;
         const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : 0) : (typeof r.put_dex === 'number' ? r.put_dex : 0);
         const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : 0) : (typeof r.call_dex === 'number' ? r.call_dex : 0);
         if (!Number.isFinite(net) || (Math.abs(net) < 1e-6 && Math.abs(putV) < 1e-6 && Math.abs(callV) < 1e-6)) continue;
-        byStrikeKey.set(Math.round(r.strike * 100), r);
+        const strikeKey = Math.round(r.strike * 100);
+        const isKey =
+          (walls.cw !== null && Math.abs(r.nq_strike - walls.cw) <= wallTol) ||
+          (walls.pw !== null && Math.abs(r.nq_strike - walls.pw) <= wallTol);
+        byStrikeKey.set(strikeKey, { strikeKey, strike: r.strike, nqStrike: r.nq_strike, row: r, isKey });
       }
-      const ranked = [...byStrikeKey.values()].sort((a, b) => {
-        const av = Math.abs(metric === 'gex' ? a.gex : a.dex);
-        const bv = Math.abs(metric === 'gex' ? b.gex : b.dex);
-        return bv - av;
-      });
-      const rankMap = new Map<number, number>();
-      ranked.forEach((r, idx) => rankMap.set(Math.round(r.strike * 100), idx + 1));
-      return { id, meta, walls, byStrikeKey, rankMap };
+      const rows = [...byStrikeKey.values()].sort((a, b) => b.nqStrike - a.nqStrike);
+      if (rows.length === 0) return null;
+
+      let spotKey = -1;
+      if (spotRef > 0) {
+        let best = rows[0];
+        let bestD = Math.abs(best.nqStrike - spotRef);
+        for (const item of rows) {
+          const d = Math.abs(item.nqStrike - spotRef);
+          if (d < bestD) {
+            bestD = d;
+            best = item;
+          }
+        }
+        spotKey = best.strikeKey;
+      }
+
+      const scaleRows =
+        spotRef > 0 && rows.length > SCALE_WINDOW_ROWS
+          ? [...rows]
+              .sort((a, b) => {
+                if (a.isKey !== b.isKey) return a.isKey ? -1 : 1;
+                return Math.abs(a.nqStrike - spotRef) - Math.abs(b.nqStrike - spotRef);
+              })
+              .slice(0, SCALE_WINDOW_ROWS)
+          : rows;
+
+      let maxAbs = 1;
+      for (const item of scaleRows) {
+        const r = item.row;
+        const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
+        const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
+        const netV = metric === 'gex' ? r.gex : r.dex;
+        if (putV !== null) maxAbs = Math.max(maxAbs, Math.abs(putV));
+        if (callV !== null) maxAbs = Math.max(maxAbs, Math.abs(callV));
+        maxAbs = Math.max(maxAbs, Math.abs(netV));
+      }
+      maxAbs *= 1.02;
+
+      const stepDiffs: number[] = [];
+      for (let i = 1; i < rows.length; i++) {
+        const diff = rows[i - 1].nqStrike - rows[i].nqStrike;
+        if (diff > 0.05) stepDiffs.push(diff);
+      }
+      stepDiffs.sort((a, b) => a - b);
+      const medianStrikeStep = Math.max(
+        stepDiffs.length > 0 ? stepDiffs[Math.floor(stepDiffs.length * 0.5)] : sideProfiles.gexStrikeStep,
+        0.05,
+      );
+
+      const flipTol = Math.max(medianStrikeStep * 0.25, spotRef * 0.002, 0.5);
+      let flipKey = -1;
+      if (walls.flip !== null) {
+        let best = rows[0];
+        let bestD = Math.abs(best.nqStrike - walls.flip);
+        for (const item of rows) {
+          const d = Math.abs(item.nqStrike - walls.flip);
+          if (d < bestD) {
+            bestD = d;
+            best = item;
+          }
+        }
+        if (bestD <= Math.max(flipTol, spotRef * 0.03)) flipKey = best.strikeKey;
+      }
+
+      let peakPosDexKey = -1;
+      let peakNegDexKey = -1;
+      if (metric === 'dex') {
+        let bestPos = 0;
+        let bestNeg = 0;
+        for (const item of rows) {
+          if (!Number.isFinite(item.row.dex)) continue;
+          if (item.row.dex > bestPos) {
+            bestPos = item.row.dex;
+            peakPosDexKey = item.strikeKey;
+          }
+          if (item.row.dex < bestNeg) {
+            bestNeg = item.row.dex;
+            peakNegDexKey = item.strikeKey;
+          }
+        }
+      }
+
+      return {
+        id,
+        meta,
+        walls,
+        rows,
+        spotKey,
+        flipKey,
+        peakPosDexKey,
+        peakNegDexKey,
+        maxAbs,
+        medianStrikeStep,
+      };
     };
 
     const slot0 = activeButterflyPair[0] !== 'none' ? activeButterflyPair[0] : null;
     const slot1 = activeButterflyPair[1] !== 'none' ? activeButterflyPair[1] : null;
     if (!slot0 && !slot1) return null;
 
-    const f0 = slot0 ? getFeedData(slot0) : null;
-    const f1 = slot1 ? getFeedData(slot1) : null;
-
-    const wallTol = sideProfiles.wallTol;
-    const isWallRow = (r: GexStrikeRow, walls: { cw: number | null; pw: number | null }) =>
-      (walls.cw !== null && Math.abs(r.nq_strike - walls.cw) <= wallTol) ||
-      (walls.pw !== null && Math.abs(r.nq_strike - walls.pw) <= wallTol);
-
-    // Union of active clouds keyed by underlying strike so Wing 0 and Wing 1 share identical price-aligned rows
-    const union = new Map<number, { strikeKey: number; strike: number; nqStrike: number; isKey: boolean; r0: GexStrikeRow | null; r1: GexStrikeRow | null }>();
-    const addFeed = (feed: NonNullable<typeof f0>, slot: 0 | 1) => {
-      for (const [strikeKey, r] of feed.byStrikeKey.entries()) {
-        const existing = union.get(strikeKey);
-        const keyFlag = isWallRow(r, feed.walls);
-        if (!existing) {
-          union.set(strikeKey, {
-            strikeKey,
-            strike: r.strike,
-            nqStrike: r.nq_strike,
-            isKey: keyFlag,
-            r0: slot === 0 ? r : null,
-            r1: slot === 1 ? r : null,
-          });
-        } else {
-          existing.isKey = existing.isKey || keyFlag;
-          if (slot === 0) existing.r0 = r;
-          else existing.r1 = r;
-        }
-      }
-    };
-    if (f0) addFeed(f0, 0);
-    if (f1) addFeed(f1, 1);
-
-    const allUnion = [...union.values()];
-    if (allUnion.length === 0) return null;
-
-    // Always keep ALL real non-zero strikes sorted strictly descending for the butterfly exposure distribution
-    // (horizontal strike lines still respect gexLevelFilter independently so rank filters never gut the butterfly clouds)
-    const rows = [...allUnion].sort((a, b) => b.nqStrike - a.nqStrike);
-
-    let spotKey = -1;
-    if (spotRef > 0 && rows.length > 0) {
-      let best = rows[0];
-      let bestD = Math.abs(best.nqStrike - spotRef);
-      for (const item of rows) {
-        const d = Math.abs(item.nqStrike - spotRef);
-        if (d < bestD) {
-          bestD = d;
-          best = item;
-        }
-      }
-      spotKey = best.strikeKey;
-    }
-
-    // Compute stable maxAbs from the spot-centered ~45 strikes (or all rows) so bar widths never jump while panning
-    const scaleRows =
-      spotRef > 0 && rows.length > SCALE_WINDOW_ROWS
-        ? [...rows]
-            .sort((a, b) => {
-              if (a.isKey !== b.isKey) return a.isKey ? -1 : 1;
-              return Math.abs(a.nqStrike - spotRef) - Math.abs(b.nqStrike - spotRef);
-            })
-            .slice(0, SCALE_WINDOW_ROWS)
-        : rows;
-
-    const computeMaxAbs = (slot: 0 | 1, metric: 'gex' | 'dex') => {
-      let m = 1;
-      for (const item of scaleRows) {
-        const r = slot === 0 ? item.r0 : item.r1;
-        if (!r) continue;
-        const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
-        const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
-        const netV = metric === 'gex' ? r.gex : r.dex;
-        if (putV !== null) m = Math.max(m, Math.abs(putV));
-        if (callV !== null) m = Math.max(m, Math.abs(callV));
-        m = Math.max(m, Math.abs(netV));
-      }
-      return m * 1.02;
-    };
-
-    const maxAbs0 = f0 ? computeMaxAbs(0, f0.meta.metric) : 1;
-    const maxAbs1 = f1 ? computeMaxAbs(1, f1.meta.metric) : 1;
-    const flipTol = Math.max(sideProfiles.gexStrikeStep * 0.25, spotRef * 0.002, 0.5);
-
-    const resolveFlipKey = (flipNq: number | null) => {
-      if (flipNq === null || rows.length === 0) return -1;
-      let best = rows[0];
-      let bestD = Math.abs(best.nqStrike - flipNq);
-      for (const item of rows) {
-        const d = Math.abs(item.nqStrike - flipNq);
-        if (d < bestD) {
-          bestD = d;
-          best = item;
-        }
-      }
-      return bestD <= Math.max(flipTol, spotRef * 0.03) ? best.strikeKey : -1;
-    };
-
-    // Derive median real strike step across union rows for reliable bar-height scaling
-    const stepDiffs: number[] = [];
-    for (let i = 1; i < rows.length; i++) {
-      const diff = rows[i - 1].nqStrike - rows[i].nqStrike;
-      if (diff > 0.01) stepDiffs.push(diff);
-    }
-    stepDiffs.sort((a, b) => a - b);
-    const medianStrikeStep = stepDiffs.length > 0 ? stepDiffs[Math.floor(stepDiffs.length * 0.5)] : sideProfiles.gexStrikeStep;
-
-    const resolvePeakDexKey = (slot: 0 | 1, sign: 1 | -1) => {
-      let bestKey = -1;
-      let bestVal = 0;
-      for (const item of rows) {
-        const r = slot === 0 ? item.r0 : item.r1;
-        if (!r || !Number.isFinite(r.dex)) continue;
-        if (sign > 0 ? r.dex > bestVal : r.dex < bestVal) {
-          bestVal = r.dex;
-          bestKey = item.strikeKey;
-        }
-      }
-      return bestKey;
-    };
+    const w0 = buildWing(slot0);
+    const w1 = buildWing(slot1);
+    if (!w0 && !w1) return null;
 
     return {
-      rows,
       spotRef,
-      spotKey,
       wallTol,
-      medianStrikeStep: Math.max(medianStrikeStep, 0.05),
-      w0: f0
-        ? {
-            id: f0.id,
-            meta: f0.meta,
-            walls: f0.walls,
-            flipKey: resolveFlipKey(f0.walls.flip),
-            peakPosDexKey: f0.meta.metric === 'dex' ? resolvePeakDexKey(0, 1) : -1,
-            peakNegDexKey: f0.meta.metric === 'dex' ? resolvePeakDexKey(0, -1) : -1,
-            maxAbs: maxAbs0,
-          }
-        : null,
-      w1: f1
-        ? {
-            id: f1.id,
-            meta: f1.meta,
-            walls: f1.walls,
-            flipKey: resolveFlipKey(f1.walls.flip),
-            peakPosDexKey: f1.meta.metric === 'dex' ? resolvePeakDexKey(1, 1) : -1,
-            peakNegDexKey: f1.meta.metric === 'dex' ? resolvePeakDexKey(1, -1) : -1,
-            maxAbs: maxAbs1,
-          }
-        : null,
+      w0,
+      w1,
     };
   }, [
     activeButterflyPair,
@@ -4360,21 +4297,21 @@ export function OrderflowFootprintChart({
       const domRight = priceAxisX;
       const domLeft = domRight - domEdgeW;
       const tpoInnerMaxW = showTpoCol && plotW > 540 ? Math.min(64, Math.round(plotW * 0.075)) : 0;
-      // 0, 1, or 2 user-selected Butterfly Clouds flush left of TPO/DOM — width respects butterflyStyle.widthPct
+      // 0, 1, or 2 user-selected Butterfly Clouds flush left of TPO/DOM
       const canShowWings = showGexDeltaCol && gexVisible && plotW > 380 && Boolean(activeButterflyPair);
       const slot0Active = canShowWings && activeButterflyPair![0] !== 'none';
       const slot1Active = canShowWings && activeButterflyPair![1] !== 'none';
       const activeWingCount = (slot0Active ? 1 : 0) + (slot1Active ? 1 : 0);
-      const wingGap = activeWingCount === 2 ? 12 : 0;
-      const widthScale = butterflyStyle.widthPct / 100;
+      const wingGap =
+        activeWingCount === 2 ? (plotW >= 920 ? 114 : plotW >= 700 ? 84 : 18) : 0;
       const maxSingleWingW =
         activeWingCount === 2
-          ? Math.min(320, Math.floor((plotW * 0.56 - wingGap) * 0.5))
+          ? Math.min(320, Math.floor((plotW * 0.62 - wingGap) * 0.5))
           : activeWingCount === 1
             ? Math.min(360, Math.floor(plotW * 0.42))
             : 0;
       const minSingleWingW = Math.min(72, maxSingleWingW);
-      const baseTargetW = Math.round(plotW * (0.175 + zoomBoost * 0.045) * widthScale);
+      const baseTargetW = Math.round(plotW * (0.175 + zoomBoost * 0.045));
       const wingTargetW =
         activeWingCount > 0 ? Math.max(minSingleWingW, Math.min(maxSingleWingW, baseTargetW)) : 0;
       const gexWingW = slot0Active ? wingTargetW : 0;
@@ -4426,7 +4363,6 @@ export function OrderflowFootprintChart({
       showGexDeltaCol,
       gexVisible,
       activeButterflyPair,
-      butterflyStyle.widthPct,
       effectiveShowGex,
       effectiveShowDex,
       showCvdPane,
@@ -4753,7 +4689,49 @@ export function OrderflowFootprintChart({
       const isLight = chartTheme === 'classic';
       const cw = getColorwaySpec(candleColorway);
       const layout = getLayout(width);
-      const {
+      const isWhiteGoldTheme = candleColorway === 'white_gold';
+    // Color-code GEX/DEX strictly to match candle colorway:
+    // Puts & +GEX = candle-UP color (green normally), Calls & -GEX = candle-DOWN color (red normally),
+    // FLIP & NET = always golden unless on white_gold colorway, where they turn blue.
+    const gexPutBarCol = cw.bullFill;
+    const gexCallBarCol = cw.bearFill;
+    const gexPutLineCol = isLight && cw.bullFill.toLowerCase() === '#f8fafc' ? cw.bullBorderLight : cw.bullFill;
+    const gexCallLineCol =
+      isLight && cw.bearFill.toLowerCase() === '#0f172a'
+        ? cw.bearBorderLight
+        : candleColorway === 'white_black' && !isLight
+          ? '#94a3b8'
+          : cw.bearFill;
+    const gexPutTextCol = isLight ? cw.bullBorderLight : cw.bullFill;
+    const gexCallTextCol = isLight
+      ? cw.bearBorderLight
+      : candleColorway === 'white_black'
+        ? '#e2e8f0'
+        : cw.bearFill;
+    const gexNetFlipBarCol = isWhiteGoldTheme ? '#38bdf8' : '#fbbf24';
+    const gexNetFlipLineCol = isWhiteGoldTheme ? '#0ea5e9' : '#f59e0b';
+    const gexNetFlipTextCol = isWhiteGoldTheme
+      ? isLight
+        ? '#0369a1'
+        : '#7dd3fc'
+      : isLight
+        ? '#b45309'
+        : '#fcd34d';
+    const gexPutBg = isLight
+      ? cw.bullHeatLight[0]
+      : cw.bullHeatDark[1];
+    const gexCallBg = isLight
+      ? cw.bearHeatLight[0]
+      : cw.bearHeatDark[1];
+    const gexFlipBg = isWhiteGoldTheme
+      ? isLight
+        ? '#e0f2fe'
+        : '#082f49'
+      : isLight
+        ? '#fef3c7'
+        : '#451a03';
+
+    const {
       padLeft,
       padTop,
       summaryRowsCount,
@@ -6595,7 +6573,7 @@ export function OrderflowFootprintChart({
         }
         batch.segs.push([xStart, ly]);
 
-        if (!labelOverlap && showWallLines) {
+        if (!labelOverlap && showWallLines && label) {
           rayBadges.push({
             xStart,
             ly,
@@ -6653,7 +6631,23 @@ export function OrderflowFootprintChart({
         rayBadges.length = 0;
       };
 
-      // Draw horizontal GEX / DEX level rays strictly in Lines or Both mode (Gamma Zones mode shows zones only)
+      // Draw horizontal GEX / DEX level rays color-coded to candle colorway.
+      // When a butterfly wing for that feed is visible, its CW/PW/FLIP badges are drawn prominently directly to the LEFT of that butterfly wing (avoiding duplicate far-left pills).
+      const hasDailyWing = Boolean(
+        showGexDeltaCol &&
+          gexVisible &&
+          chartButterflyGrid &&
+          ((chartButterflyGrid.w0?.meta.feed === 'daily' && gexWingW > 0) ||
+            (chartButterflyGrid.w1?.meta.feed === 'daily' && dexWingW > 0)),
+      );
+      const has15mWing = Boolean(
+        showGexDeltaCol &&
+          gexVisible &&
+          chartButterflyGrid &&
+          ((chartButterflyGrid.w0?.meta.feed === '15m' && gexWingW > 0) ||
+            (chartButterflyGrid.w1?.meta.feed === '15m' && dexWingW > 0)),
+      );
+
       if (renderLines && effectiveGexDaily) {
         const orderedGexDaily = [...sideProfiles.allGexDailyRows]
           .filter((entry) => allowRankedLevel(entry, 'gex'))
@@ -6662,33 +6656,36 @@ export function OrderflowFootprintChart({
           const val = entry.row.gex;
           const isPos = val >= 0;
           const isMajor = entry.isCw || entry.isPw || entry.rank <= 6;
-          const lineCol = isPos ? '#10b981' : '#ef4444';
-          const textCol = isPos ? (isLight ? '#047857' : '#6ee7b7') : isLight ? '#b91c1c' : '#fda4af';
-          const tag = entry.isCw
-            ? `DAILY #${entry.rank} CW`
-            : entry.isPw
-              ? `DAILY #${entry.rank} PW`
-              : `DAILY #${entry.rank} ${isPos ? '+GEX' : '-GEX'}`;
+          // CW = down-candle color (red normally), PW = up-candle color (green normally), other +GEX/-GEX match polarity
+          const lineCol = entry.isCw ? gexCallLineCol : entry.isPw ? gexPutLineCol : isPos ? gexPutLineCol : gexCallLineCol;
+          const textCol = entry.isCw ? gexCallTextCol : entry.isPw ? gexPutTextCol : isPos ? gexPutTextCol : gexCallTextCol;
+          const label = hasDailyWing
+            ? ''
+            : entry.isCw
+              ? `DAILY CW ${fmtAxisPrice(entry.row.nq_strike)}`
+              : entry.isPw
+                ? `DAILY PW ${fmtAxisPrice(entry.row.nq_strike)}`
+                : '';
           drawWallRay(
             entry.row.nq_strike,
-            `${tag} ${fmtAxisPrice(entry.row.nq_strike)}`,
+            label,
             lineCol,
             textCol,
             [],
-            entry.rank <= 2 ? 1.5 : isMajor ? 1.15 : 0.75,
-            entry.rank <= 2 ? (renderZones ? 0.72 : 0.85) : isMajor ? (renderZones ? 0.44 : 0.55) : renderZones ? 0.2 : 0.26,
+            entry.isCw || entry.isPw ? 1.65 : isMajor ? 1.1 : 0.75,
+            entry.isCw || entry.isPw ? (renderZones ? 0.78 : 0.9) : isMajor ? (renderZones ? 0.38 : 0.48) : renderZones ? 0.18 : 0.24,
           );
         }
         if (gexLevelFilter.showFlip && (hasButterflySync ? liveGexContext.allStaticWalls.flip : liveGexContext.staticWalls.flip)) {
           const dFlip = hasButterflySync ? liveGexContext.allStaticWalls.flip : liveGexContext.staticWalls.flip;
           drawWallRay(
             dFlip,
-            `DAILY FLIP ${fmtAxisPrice(dFlip!)}`,
-            '#94a3b8',
-            isLight ? '#475569' : '#cbd5e1',
-            [5, 4],
-            1.15,
-            0.62,
+            hasDailyWing ? '' : `DAILY FLIP ${fmtAxisPrice(dFlip!)}`,
+            gexNetFlipLineCol,
+            gexNetFlipTextCol,
+            [6, 4],
+            1.4,
+            0.78,
           );
         }
       }
@@ -6701,33 +6698,35 @@ export function OrderflowFootprintChart({
           const val = entry.row.gex;
           const isPos = val >= 0;
           const isMajor = entry.isCw || entry.isPw || entry.rank <= 6;
-          const lineCol = isPos ? '#22c55e' : '#f43f5e';
-          const textCol = isPos ? (isLight ? '#047857' : '#86efac') : isLight ? '#be123c' : '#fecdd3';
-          const tag = entry.isCw
-            ? `15M #${entry.rank} CW`
-            : entry.isPw
-              ? `15M #${entry.rank} PW`
-              : `15M #${entry.rank} ${isPos ? '+GEX' : '-GEX'}`;
+          const lineCol = entry.isCw ? gexCallLineCol : entry.isPw ? gexPutLineCol : isPos ? gexPutLineCol : gexCallLineCol;
+          const textCol = entry.isCw ? gexCallTextCol : entry.isPw ? gexPutTextCol : isPos ? gexPutTextCol : gexCallTextCol;
+          const label = has15mWing
+            ? ''
+            : entry.isCw
+              ? `15M CW ${fmtAxisPrice(entry.row.nq_strike)}`
+              : entry.isPw
+                ? `15M PW ${fmtAxisPrice(entry.row.nq_strike)}`
+                : '';
           drawWallRay(
             entry.row.nq_strike,
-            `${tag} ${fmtAxisPrice(entry.row.nq_strike)}`,
+            label,
             lineCol,
             textCol,
             [],
-            entry.rank <= 2 ? 1.5 : isMajor ? 1.15 : 0.75,
-            entry.rank <= 2 ? (renderZones ? 0.75 : 0.88) : isMajor ? (renderZones ? 0.45 : 0.58) : renderZones ? 0.22 : 0.28,
+            entry.isCw || entry.isPw ? 1.65 : isMajor ? 1.1 : 0.75,
+            entry.isCw || entry.isPw ? (renderZones ? 0.8 : 0.92) : isMajor ? (renderZones ? 0.38 : 0.5) : renderZones ? 0.2 : 0.26,
           );
         }
         if (gexLevelFilter.showFlip && (hasButterflySync ? liveGexContext.allDelayedWalls.flip : liveGexContext.delayedWalls.flip)) {
           const mFlip = hasButterflySync ? liveGexContext.allDelayedWalls.flip : liveGexContext.delayedWalls.flip;
           drawWallRay(
             mFlip,
-            `15M FLIP ${fmtAxisPrice(mFlip!)}`,
-            '#a78bfa',
-            isLight ? '#6d28d9' : '#ddd6fe',
-            [5, 4],
-            1.15,
-            0.62,
+            has15mWing ? '' : `15M FLIP ${fmtAxisPrice(mFlip!)}`,
+            gexNetFlipLineCol,
+            gexNetFlipTextCol,
+            [6, 4],
+            1.4,
+            0.78,
           );
         }
       }
@@ -6740,13 +6739,11 @@ export function OrderflowFootprintChart({
           const val = entry.row.dex;
           const isPos = val >= 0;
           const isMajor = entry.rank <= 6;
-          const lineCol = isPos ? '#38bdf8' : '#a855f7';
-          const textCol = isPos ? (isLight ? '#0369a1' : '#7dd3fc') : isLight ? '#6d28d9' : '#d8b4fe';
           drawWallRay(
             entry.row.nq_strike,
-            `DAILY #${entry.rank} ${isPos ? '+DEX' : '-DEX'} ${fmtAxisPrice(entry.row.nq_strike)}`,
-            lineCol,
-            textCol,
+            '',
+            isPos ? gexPutLineCol : gexCallLineCol,
+            isPos ? gexPutTextCol : gexCallTextCol,
             [],
             entry.rank <= 2 ? 1.25 : isMajor ? 1.0 : 0.7,
             entry.rank <= 2 ? (renderZones ? 0.55 : 0.65) : isMajor ? (renderZones ? 0.3 : 0.38) : renderZones ? 0.16 : 0.22,
@@ -6762,13 +6759,11 @@ export function OrderflowFootprintChart({
           const val = entry.row.dex;
           const isPos = val >= 0;
           const isMajor = entry.rank <= 6;
-          const lineCol = isPos ? '#0ea5e9' : '#c084fc';
-          const textCol = isPos ? (isLight ? '#0284c7' : '#bae6fd') : isLight ? '#7e22ce' : '#e9d5ff';
           drawWallRay(
             entry.row.nq_strike,
-            `15M #${entry.rank} ${isPos ? '+DEX' : '-DEX'} ${fmtAxisPrice(entry.row.nq_strike)}`,
-            lineCol,
-            textCol,
+            '',
+            isPos ? gexPutLineCol : gexCallLineCol,
+            isPos ? gexPutTextCol : gexCallTextCol,
             [4, 4],
             entry.rank <= 2 ? 1.25 : isMajor ? 1.0 : 0.7,
             entry.rank <= 2 ? (renderZones ? 0.55 : 0.65) : isMajor ? (renderZones ? 0.3 : 0.38) : renderZones ? 0.16 : 0.22,
@@ -6893,9 +6888,11 @@ export function OrderflowFootprintChart({
       let barFootprintStep = footprintStep;
       let localMaxTotal = 1e-6;
       let avgCandleCellVol = 1e-6;
+      const candleIsExact = Boolean(c.isExactFootprint || c.hasExchangeDelta);
+      const candleAllowFootprint = !exactTicksOnly || candleIsExact;
       const isPureExactCandle = Boolean(c.isExactFootprint && !c.hasSubBarProfile && levels.length >= 4);
 
-      if (needDisplayRows && levels.length > 0) {
+      if (needDisplayRows && candleAllowFootprint && levels.length > 0) {
         const subMinFlag = barStepMs < 60_000 ? 1 : 0;
         const rowCacheKey = `${barFootprintStep}|${chartStats.baseStep}|${div}|${renderFootprintMode ? 1 : 0}|${minCellVol}|${isExternalBacktestChart ? 1 : 0}|${subMinFlag}|${c.v}|${c.c}|${c.pocPrice}|${levels.length}`;
         let candleCache = CANDLE_ROWS_CACHE.get(c);
@@ -7351,7 +7348,7 @@ export function OrderflowFootprintChart({
           ctx.fillText(fmtSummarySigned(cDelta, colW < 54), cellX + cellW * 0.5, deltaLabelY);
           ctx.restore();
         }
-      } else if (renderVolBoxesMode) {
+      } else if (renderVolBoxesMode && candleAllowFootprint) {
         // MID ZOOM (22 <= colW < 48): Clean Stacked Volume Boxes + Visible Wick
         const boxCenterX = cx + colW * 0.5;
         const boxMaxW = Math.max(colW - 3, 4);
@@ -8421,33 +8418,31 @@ export function OrderflowFootprintChart({
       gexVisible &&
       activeButterflyPair &&
       chartButterflyGrid &&
-      chartButterflyGrid.rows.length > 0 &&
       ((chartButterflyGrid.w0 && gexWingW > 0) || (chartButterflyGrid.w1 && dexWingW > 0))
     ) {
-      const PUT_COL = '#a855f7'; // Purple (Put Gamma / - Delta)
-      const CALL_COL = '#fcd34d'; // Warm gold/cream (Call Gamma / + Delta)
-      const NET_COL = '#e11d48'; // Crimson/pink (Net Gamma / Net Delta)
-
-      const allRows = chartButterflyGrid.rows;
-      const midPriceRef =
-        chartButterflyGrid.spotRef > 0
-          ? chartButterflyGrid.spotRef
-          : allRows[Math.floor(allRows.length * 0.5)]?.nqStrike ?? 100;
-      const strikePitchPx = Math.max(
-        1.5,
-        Math.abs(priceToY(midPriceRef) - priceToY(midPriceRef + chartButterflyGrid.medianStrikeStep)),
-      );
-      const singleBarH = Math.max(1.5, Math.min(butterflyStyle.maxBarH, strikePitchPx * 0.46));
-      const hoverBandH = Math.max(singleBarH + 4, Math.min(strikePitchPx * 0.9, 14));
+      const PUT_COL = gexPutBarCol; // Up-candle color (green normally)
+      const CALL_COL = gexCallBarCol; // Down-candle color (red normally)
+      const NET_COL = gexNetFlipBarCol; // Golden normally, blue on white_gold colorway
 
       const drawCleanButterflyWing = (
-        slot: 0 | 1,
         wingMeta: NonNullable<typeof chartButterflyGrid.w0>,
         zeroX: number,
         wingW: number,
       ) => {
+        const wingRows = wingMeta.rows;
+        if (wingRows.length === 0) return;
         const metric = wingMeta.meta.metric;
-        // Use stable spot-centered maxAbs so bar widths never jump/wobble while panning, zooming, or stretching
+        // Each wing computes its own bar pitch & stable spot-centered maxAbs so one cloud never distorts the other
+        const midPriceRef =
+          chartButterflyGrid.spotRef > 0
+            ? chartButterflyGrid.spotRef
+            : wingRows[Math.floor(wingRows.length * 0.5)]?.nqStrike ?? 100;
+        const strikePitchPx = Math.max(
+          1.5,
+          Math.abs(priceToY(midPriceRef) - priceToY(midPriceRef + wingMeta.medianStrikeStep)),
+        );
+        const singleBarH = Math.max(1.5, Math.min(6, strikePitchPx * 0.46));
+        const hoverBandH = Math.max(singleBarH + 4, Math.min(strikePitchPx * 0.9, 14));
         const maxAbs = Math.max(wingMeta.maxAbs || 1, 1);
         const halfW = wingW * 0.49;
 
@@ -8465,10 +8460,9 @@ export function OrderflowFootprintChart({
         ctx.stroke();
 
         const isHoveredWing = wingHover?.cloudId === wingMeta.id;
-        for (let i = 0; i < allRows.length; i++) {
-          const item = allRows[i];
-          const r = slot === 0 ? item.r0 : item.r1;
-          if (!r) continue;
+        for (let i = 0; i < wingRows.length; i++) {
+          const item = wingRows[i];
+          const r = item.row;
           const gy = priceToY(item.nqStrike);
           if (gy < padTop - singleBarH - 2 || gy > padTop + plotH + singleBarH + 2) continue;
 
@@ -8488,18 +8482,18 @@ export function OrderflowFootprintChart({
           const netV = metric === 'gex' ? r.gex : r.dex;
           const minDrawVal = maxAbs * 0.001;
 
-          ctx.globalAlpha = isHovBar ? 1 : butterflyStyle.opacity;
-          if (butterflyStyle.showPut && putV !== null && putV < -minDrawVal) {
+          ctx.globalAlpha = isHovBar ? 1 : 0.96;
+          if (putV !== null && putV < -minDrawVal) {
             const pw = Math.max(1.5, Math.min(halfW, (Math.abs(putV) / maxAbs) * halfW));
             ctx.fillStyle = PUT_COL;
             ctx.fillRect(zeroX - pw, gy - singleBarH * 0.5, pw, singleBarH);
           }
-          if (butterflyStyle.showCall && callV !== null && callV > minDrawVal) {
-            const cw = Math.max(1.5, Math.min(halfW, (Math.abs(callV) / maxAbs) * halfW));
+          if (callV !== null && callV > minDrawVal) {
+            const cwW = Math.max(1.5, Math.min(halfW, (Math.abs(callV) / maxAbs) * halfW));
             ctx.fillStyle = CALL_COL;
-            ctx.fillRect(zeroX, gy - singleBarH * 0.5, cw, singleBarH);
+            ctx.fillRect(zeroX, gy - singleBarH * 0.5, cwW, singleBarH);
           }
-          if (butterflyStyle.showNet && Math.abs(netV) > minDrawVal) {
+          if (Math.abs(netV) > minDrawVal) {
             const nw = Math.max(1.5, Math.min(halfW, (Math.abs(netV) / maxAbs) * halfW));
             ctx.fillStyle = NET_COL;
             if (netV < 0) ctx.fillRect(zeroX - nw, gy - singleBarH * 0.5, nw, singleBarH);
@@ -8509,11 +8503,166 @@ export function OrderflowFootprintChart({
         ctx.restore();
       };
 
-      if (chartButterflyGrid.w0 && gexWingW > 0) {
-        drawCleanButterflyWing(0, chartButterflyGrid.w0, layout.gexZeroX, gexWingW);
+      const drawWingLevelLabels = (
+        wingMeta: NonNullable<typeof chartButterflyGrid.w0>,
+        zeroX: number,
+        wingW: number,
+        isRightWingWithLeftNeighbor: boolean,
+      ) => {
+        if (!showWallLines) return;
+        const walls =
+          wingMeta.meta.feed === 'daily'
+            ? hasButterflySync
+              ? liveGexContext.allStaticWalls
+              : liveGexContext.staticWalls
+            : hasButterflySync
+              ? liveGexContext.allDelayedWalls
+              : liveGexContext.delayedWalls;
+        const shortPfx = wingMeta.meta.feed === 'daily' ? 'D' : '15M';
+        const fullPfx = wingMeta.meta.feed === 'daily' ? 'DAILY' : '15M';
+        const useCompactLabel = isRightWingWithLeftNeighbor;
+        const pfx = useCompactLabel ? shortPfx : fullPfx;
+        const candidates: Array<{
+          kind: 'CW' | 'PW' | 'FLIP';
+          price: number;
+          text: string;
+          borderCol: string;
+          textCol: string;
+          trueY: number;
+          drawY: number;
+        }> = [];
+        const addItem = (
+          kind: 'CW' | 'PW' | 'FLIP',
+          price: number | null,
+          borderCol: string,
+          textCol: string,
+        ) => {
+          if (price === null || !Number.isFinite(price) || price < chartStats.minP || price > chartStats.maxP) return;
+          const trueY = Math.round(priceToY(price)) + 0.5;
+          if (trueY < padTop + 10 || trueY > padTop + plotH - 10) return;
+          const priceStr = price >= 1000 ? price.toFixed(0) : fmtAxisPrice(price);
+          candidates.push({
+            kind,
+            price,
+            text: `${pfx} ${kind} ${priceStr}`,
+            borderCol,
+            textCol,
+            trueY,
+            drawY: trueY,
+          });
+        };
+        if (gexLevelFilter.showCw) addItem('CW', walls.cw, gexCallLineCol, gexCallTextCol);
+        if (gexLevelFilter.showPw) addItem('PW', walls.pw, gexPutLineCol, gexPutTextCol);
+        if (gexLevelFilter.showFlip) addItem('FLIP', walls.flip, gexNetFlipLineCol, gexNetFlipTextCol);
+        if (candidates.length === 0) return;
+
+        // Independent per-wing vertical nudging so all 3 labels (CW, PW, FLIP) stay visible and readable
+        const badgeH = 20;
+        const minGap = badgeH + 3;
+        candidates.sort((a, b) => a.trueY - b.trueY);
+        for (let i = 1; i < candidates.length; i++) {
+          if (candidates[i].drawY - candidates[i - 1].drawY < minGap) {
+            candidates[i].drawY = candidates[i - 1].drawY + minGap;
+          }
+        }
+        const maxBottom = padTop + plotH - badgeH * 0.5 - 3;
+        if (candidates[candidates.length - 1].drawY > maxBottom) {
+          candidates[candidates.length - 1].drawY = maxBottom;
+          for (let i = candidates.length - 2; i >= 0; i--) {
+            if (candidates[i + 1].drawY - candidates[i].drawY < minGap) {
+              candidates[i].drawY = candidates[i + 1].drawY - minGap;
+            }
+          }
+        }
+        const minTop = padTop + badgeH * 0.5 + 3;
+        if (candidates[0].drawY < minTop) {
+          candidates[0].drawY = minTop;
+          for (let i = 1; i < candidates.length; i++) {
+            if (candidates[i].drawY - candidates[i - 1].drawY < minGap) {
+              candidates[i].drawY = candidates[i - 1].drawY + minGap;
+            }
+          }
+        }
+
+        const wingLeftEdge = zeroX - wingW * 0.5;
+        const badgeFont = useCompactLabel
+          ? '800 9.5px ui-monospace, SFMono-Regular, monospace'
+          : '800 10.5px ui-monospace, SFMono-Regular, monospace';
+        const padX = useCompactLabel ? 6 : 8;
+        const accentW = 3;
+
+        ctx.save();
+        ctx.font = badgeFont;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+
+        const spotRefLbl = chartButterflyGrid.spotRef > 0 ? chartButterflyGrid.spotRef : liveSpot;
+        const spotTolLbl = sideProfiles.wallTol;
+        for (const item of candidates) {
+          const isSpotInside = spotRefLbl > 0 && Math.abs(spotRefLbl - item.price) <= spotTolLbl;
+          const labelTxt = isSpotInside ? `● ${item.text}` : item.text;
+          const tw = measureCached(badgeFont, labelTxt);
+          const badgeW = accentW + padX + tw + padX;
+          const bx = Math.max(candleLeft + 4, wingLeftEdge - badgeW - 8);
+          const by = item.drawY - badgeH * 0.5;
+
+          // Thin connector line linking badge directly to its exact strike line at the wing's left edge
+          ctx.strokeStyle = item.borderCol;
+          ctx.lineWidth = isSpotInside ? 1.8 : 1.25;
+          ctx.globalAlpha = 0.85;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(bx + badgeW, item.drawY);
+          if (Math.abs(item.drawY - item.trueY) > 1.5) {
+            ctx.lineTo(wingLeftEdge - 4, item.trueY);
+          }
+          ctx.lineTo(wingLeftEdge, item.trueY);
+          ctx.stroke();
+
+          // Prominent pill badge with solid high-contrast backing, left color bar, and crisp border
+          ctx.globalAlpha = 1;
+          ctx.shadowColor = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(0, 0, 0, 0.6)';
+          ctx.shadowBlur = 6;
+          ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.97)' : 'rgba(7, 10, 17, 0.96)';
+          ctx.beginPath();
+          ctx.roundRect(bx, by, badgeW, badgeH, 4);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+
+          // Left accent stripe
+          ctx.fillStyle = item.borderCol;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, accentW, badgeH, [4, 0, 0, 4]);
+          ctx.fill();
+
+          // Border
+          ctx.strokeStyle = item.borderCol;
+          ctx.lineWidth = isSpotInside ? 2 : 1.5;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, badgeW, badgeH, 4);
+          ctx.stroke();
+
+          // Crisp bold label text
+          ctx.fillStyle = item.textCol;
+          ctx.fillText(labelTxt, bx + accentW + padX, item.drawY + 0.5);
+        }
+        ctx.restore();
+      };
+
+      const hasW0 = Boolean(chartButterflyGrid.w0 && gexWingW > 0);
+      const hasW1 = Boolean(chartButterflyGrid.w1 && dexWingW > 0);
+      if (hasW0) {
+        drawCleanButterflyWing(chartButterflyGrid.w0!, layout.gexZeroX, gexWingW);
       }
-      if (chartButterflyGrid.w1 && dexWingW > 0) {
-        drawCleanButterflyWing(1, chartButterflyGrid.w1, layout.dexZeroX, dexWingW);
+      if (hasW1) {
+        drawCleanButterflyWing(chartButterflyGrid.w1!, layout.dexZeroX, dexWingW);
+      }
+      // Draw prominent CW / PW / FLIP badges after both wings so they are never covered by bars
+      if (hasW0) {
+        drawWingLevelLabels(chartButterflyGrid.w0!, layout.gexZeroX, gexWingW, false);
+      }
+      if (hasW1) {
+        drawWingLevelLabels(chartButterflyGrid.w1!, layout.dexZeroX, dexWingW, hasW0);
       }
     }
 
@@ -8995,11 +9144,13 @@ export function OrderflowFootprintChart({
     // 9. TRADER DALE SUMMARY MATRIX TABLE (4-Row: Delta / Cum Δ / Delta % / Vol — #17)
     const sumY0 = padTop + plotH + cvdPaneH + rsiPaneH + overlaySubPaneH;
     const sliceHasRealTaker = sumSlice.some((s) => s.hasRealDelta);
-    const summaryLabels = sliceHasRealTaker ? ['Delta', 'Cum Δ', 'Delta %', 'Vol'] : ['Bias*', 'Cum*', 'Bias %', 'Vol'];
+    const summaryLabels =
+      exactTicksOnly || sliceHasRealTaker ? ['Delta', 'Cum Δ', 'Delta %', 'Vol'] : ['Bias*', 'Cum*', 'Bias %', 'Vol'];
 
     let maxAbsDelta = 1;
     let maxAbsCumDelta = 1;
     for (const s of sumSlice) {
+      if (exactTicksOnly && !s.hasRealDelta) continue;
       maxAbsDelta = Math.max(maxAbsDelta, Math.abs(s.delta));
       maxAbsCumDelta = Math.max(maxAbsCumDelta, Math.abs(s.cumDelta));
     }
@@ -9041,7 +9192,7 @@ export function OrderflowFootprintChart({
       let volSum = 0;
       let grpHasVolData = false;
       for (const s of sliceGrp) {
-        if (s.hasVolumeData) {
+        if (s.hasVolumeData && (!exactTicksOnly || s.hasRealDelta)) {
           grpHasVolData = true;
           deltaSum += s.delta;
         }
@@ -9050,9 +9201,9 @@ export function OrderflowFootprintChart({
       const lastItem = sliceGrp[sliceGrp.length - 1];
       const deltaPctVal = volSum > 1e-6 && grpHasVolData ? (deltaSum / volSum) * 100 : 0;
       const vals = [
-        grpHasVolData ? fmtSummarySigned(deltaSum, compactText) : '0',
-        lastItem.hasCumData ? fmtSummarySigned(lastItem.cumDelta, compactText) : '0',
-        grpHasVolData ? `${deltaPctVal >= 0 ? '+' : ''}${Math.round(deltaPctVal)}%` : '0%',
+        grpHasVolData ? fmtSummarySigned(deltaSum, compactText) : exactTicksOnly ? '—' : '0',
+        lastItem.hasCumData ? fmtSummarySigned(lastItem.cumDelta, compactText) : exactTicksOnly ? '—' : '0',
+        grpHasVolData ? `${deltaPctVal >= 0 ? '+' : ''}${Math.round(deltaPctVal)}%` : exactTicksOnly ? '—' : '0%',
         fmtSummaryUnsigned(volSum, compactText),
       ];
 
@@ -9197,54 +9348,28 @@ export function OrderflowFootprintChart({
       if (effectiveGexDaily) {
         const prefix = effectiveGex15m ? 'D ' : '';
         if (gexLevelFilter.showCw) {
-          wallFlags.push({ price: staticW.cw, tag: `${prefix}CW`, bg: isLight ? '#ecfdf5' : '#064e3b', border: '#10b981', fg: isLight ? '#047857' : '#6ee7b7' });
+          wallFlags.push({ price: staticW.cw, tag: `${prefix}CW`, bg: gexCallBg, border: gexCallLineCol, fg: gexCallTextCol });
         }
         if (gexLevelFilter.showPw) {
-          wallFlags.push({ price: staticW.pw, tag: `${prefix}PW`, bg: isLight ? '#fff1f2' : '#4c0519', border: '#ef4444', fg: isLight ? '#b91c1c' : '#fca5a5' });
+          wallFlags.push({ price: staticW.pw, tag: `${prefix}PW`, bg: gexPutBg, border: gexPutLineCol, fg: gexPutTextCol });
         }
         if (gexLevelFilter.showFlip) {
-          wallFlags.push({ price: staticW.flip, tag: `${prefix}FLIP`, bg: isLight ? '#f1f5f9' : '#1e293b', border: '#94a3b8', fg: isLight ? '#334155' : '#cbd5e1' });
+          wallFlags.push({ price: staticW.flip, tag: `${prefix}FLIP`, bg: gexFlipBg, border: gexNetFlipLineCol, fg: gexNetFlipTextCol });
         }
       }
       if (effectiveGex15m) {
         const prefix = effectiveGexDaily ? '15M ' : '';
         if (gexLevelFilter.showCw) {
-          wallFlags.push({ price: delayedW.cw, tag: `${prefix}CW`, bg: isLight ? '#ecfdf5' : '#064e3b', border: '#34d399', fg: isLight ? '#047857' : '#a7f3d0' });
+          wallFlags.push({ price: delayedW.cw, tag: `${prefix}CW`, bg: gexCallBg, border: gexCallLineCol, fg: gexCallTextCol });
         }
         if (gexLevelFilter.showPw) {
-          wallFlags.push({ price: delayedW.pw, tag: `${prefix}PW`, bg: isLight ? '#fff1f2' : '#4c0519', border: '#fb7185', fg: isLight ? '#b91c1c' : '#fecdd3' });
+          wallFlags.push({ price: delayedW.pw, tag: `${prefix}PW`, bg: gexPutBg, border: gexPutLineCol, fg: gexPutTextCol });
         }
         if (gexLevelFilter.showFlip) {
-          wallFlags.push({ price: delayedW.flip, tag: `${prefix}FLIP`, bg: isLight ? '#f5f3ff' : '#2e1065', border: '#a78bfa', fg: isLight ? '#6d28d9' : '#ddd6fe' });
+          wallFlags.push({ price: delayedW.flip, tag: `${prefix}FLIP`, bg: gexFlipBg, border: gexNetFlipLineCol, fg: gexNetFlipTextCol });
         }
       }
-      const pushPeakDexFlags = (
-        rows: typeof sideProfiles.allDex15mRows,
-        prefix: string,
-        posBorder: string,
-        negBorder: string,
-      ) => {
-        let bestPos: { s: number; v: number } | null = null;
-        let bestNeg: { s: number; v: number } | null = null;
-        for (const e of rows) {
-          const v = e.row.dex;
-          if (!Number.isFinite(v)) continue;
-          if (v > 0 && gexLevelFilter.showDexPos && (!bestPos || v > bestPos.v)) bestPos = { s: e.row.nq_strike, v };
-          if (v < 0 && gexLevelFilter.showDexNeg && (!bestNeg || v < bestNeg.v)) bestNeg = { s: e.row.nq_strike, v };
-        }
-        if (bestPos) {
-          wallFlags.push({ price: bestPos.s, tag: `${prefix}+D`, bg: isLight ? '#f0f9ff' : '#0c4a6e', border: posBorder, fg: isLight ? '#0369a1' : '#bae6fd' });
-        }
-        if (bestNeg) {
-          wallFlags.push({ price: bestNeg.s, tag: `${prefix}-D`, bg: isLight ? '#faf5ff' : '#3b0764', border: negBorder, fg: isLight ? '#6d28d9' : '#e9d5ff' });
-        }
-      };
-      if (effectiveDex15m) {
-        pushPeakDexFlags(sideProfiles.allDex15mRows, effectiveDexDaily ? '15M ' : '', '#0ea5e9', '#c084fc');
-      }
-      if (effectiveDexDaily) {
-        pushPeakDexFlags(sideProfiles.allDexDailyRows, effectiveDex15m ? 'D ' : '', '#38bdf8', '#a855f7');
-      }
+      // Strictly label only 3 levels on the price axis per butterfly: CW, PW, FLIP
       const drawnWallYs: number[] = spotY !== null ? [spotY] : [];
       for (const wf of wallFlags) {
         if (wf.price === null || !Number.isFinite(wf.price) || wf.price < chartStats.minP || wf.price > chartStats.maxP) continue;
@@ -9487,7 +9612,6 @@ export function OrderflowFootprintChart({
     showGexLevelLines,
     showWallLines,
     activeButterflyPair,
-    butterflyStyle,
     chartButterflyGrid,
     hasButterflySync,
     wingHover?.cloudId,
@@ -9506,6 +9630,7 @@ export function OrderflowFootprintChart({
     showDexDailyWalls,
     gexVisible,
     effectiveShowFootprint,
+    exactTicksOnly,
     effectiveShowGex,
     effectiveShowDex,
     effectiveGexDaily,
@@ -10313,21 +10438,19 @@ export function OrderflowFootprintChart({
     const priceAtCursor = chartStats.maxP - ((y - layout.padTop) / plotH) * (chartStats.maxP - chartStats.minP);
 
     // Exact priceToY-anchored hover lookup for active butterfly cloud(s) (matches drawCleanButterflyWing 1:1)
-    if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && chartButterflyGrid.rows.length > 0 && (colZone === 'gex' || colZone === 'dex')) {
+    if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && (colZone === 'gex' || colZone === 'dex')) {
       const slot = colZone === 'gex' ? 0 : 1;
       const wingMeta = slot === 0 ? chartButterflyGrid.w0 : chartButterflyGrid.w1;
-      if (!wingMeta) {
+      if (!wingMeta || wingMeta.rows.length === 0) {
         setWingHover(null);
       } else {
         const spanP = Math.max(chartStats.maxP - chartStats.minP, 1e-6);
-        const strikePitchPx = (chartButterflyGrid.medianStrikeStep / spanP) * plotH;
+        const strikePitchPx = (wingMeta.medianStrikeStep / spanP) * plotH;
         const maxHoverSnapPx = Math.max(10, Math.min(36, strikePitchPx * 0.48));
-        let bestItem: (typeof chartButterflyGrid.rows)[number] | null = null;
+        let bestItem: (typeof wingMeta.rows)[number] | null = null;
         let bestDist = maxHoverSnapPx + 1;
-        for (let i = 0; i < chartButterflyGrid.rows.length; i++) {
-          const item = chartButterflyGrid.rows[i];
-          const rr = slot === 0 ? item.r0 : item.r1;
-          if (!rr) continue;
+        for (let i = 0; i < wingMeta.rows.length; i++) {
+          const item = wingMeta.rows[i];
           const barY = layout.padTop + ((chartStats.maxP - item.nqStrike) / spanP) * plotH;
           if (barY < layout.padTop - maxHoverSnapPx || barY > layout.padTop + plotH + maxHoverSnapPx) continue;
           const d = Math.abs(barY - y);
@@ -10336,9 +10459,8 @@ export function OrderflowFootprintChart({
             bestItem = item;
           }
         }
-        const bestRow = bestItem ? (slot === 0 ? bestItem.r0 : bestItem.r1) : null;
-        if (bestItem && bestRow) {
-          const r = bestRow;
+        if (bestItem) {
+          const r = bestItem.row;
           const isGex = wingMeta.meta.metric === 'gex';
           const putVal = isGex ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
           const callVal = isGex ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
@@ -10366,7 +10488,7 @@ export function OrderflowFootprintChart({
             isFlip: isGex && bestItem.strikeKey === wingMeta.flipKey,
             isPeakPosDex,
             isPeakNegDex,
-            isSpot: bestItem.strikeKey === chartButterflyGrid.spotKey,
+            isSpot: bestItem.strikeKey === wingMeta.spotKey,
             x: e.clientX,
             y: e.clientY,
           });
@@ -12421,83 +12543,6 @@ export function OrderflowFootprintChart({
                         </div>
                       </div>
 
-                      {/* Butterfly Appearance */}
-                      <div className="space-y-2 p-2 rounded border border-[#1e2736] bg-[#0b0e14]">
-                        <span className="block text-[10px] text-slate-400 uppercase tracking-wider">
-                          Butterfly Appearance
-                        </span>
-                        <div className="grid grid-cols-3 gap-1">
-                          {(
-                            [
-                              { key: 'showPut', lbl: 'Put', active: 'border-purple-500/70 bg-purple-500/20 text-purple-200' },
-                              { key: 'showCall', lbl: 'Call', active: 'border-amber-400/70 bg-amber-400/20 text-amber-200' },
-                              { key: 'showNet', lbl: 'Net', active: 'border-rose-500/70 bg-rose-500/20 text-rose-200' },
-                            ] as const
-                          ).map((item) => {
-                            const on = butterflyStyle[item.key];
-                            return (
-                              <button
-                                key={item.key}
-                                type="button"
-                                onClick={() => setButterflyStyle((p) => ({ ...p, [item.key]: !p[item.key] }))}
-                                className={`py-1 rounded border text-[10px] font-semibold transition-colors ${
-                                  on ? item.active : 'border-[#1e2736] text-slate-500 hover:text-slate-300'
-                                }`}
-                              >
-                                {item.lbl}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="grid grid-cols-3 gap-2 text-[10px]">
-                          <label className="space-y-0.5">
-                            <span className="flex justify-between text-slate-400">
-                              <span>Width</span>
-                              <span className="text-slate-200">{Math.round(butterflyStyle.widthPct)}%</span>
-                            </span>
-                            <input
-                              type="range"
-                              min={60}
-                              max={150}
-                              step={5}
-                              value={butterflyStyle.widthPct}
-                              onChange={(e) => setButterflyStyle((p) => ({ ...p, widthPct: Number(e.target.value) }))}
-                              className="w-full accent-emerald-500"
-                            />
-                          </label>
-                          <label className="space-y-0.5">
-                            <span className="flex justify-between text-slate-400">
-                              <span>Bar H</span>
-                              <span className="text-slate-200">{butterflyStyle.maxBarH}px</span>
-                            </span>
-                            <input
-                              type="range"
-                              min={3}
-                              max={10}
-                              step={0.5}
-                              value={butterflyStyle.maxBarH}
-                              onChange={(e) => setButterflyStyle((p) => ({ ...p, maxBarH: Number(e.target.value) }))}
-                              className="w-full accent-emerald-500"
-                            />
-                          </label>
-                          <label className="space-y-0.5">
-                            <span className="flex justify-between text-slate-400">
-                              <span>Opacity</span>
-                              <span className="text-slate-200">{Math.round(butterflyStyle.opacity * 100)}%</span>
-                            </span>
-                            <input
-                              type="range"
-                              min={0.4}
-                              max={1}
-                              step={0.02}
-                              value={butterflyStyle.opacity}
-                              onChange={(e) => setButterflyStyle((p) => ({ ...p, opacity: Number(e.target.value) }))}
-                              className="w-full accent-emerald-500"
-                            />
-                          </label>
-                        </div>
-                      </div>
-
                       {/* Expiry Filter */}
                       {onGexExpiryChange && (
                         <div className="space-y-1">
@@ -13099,14 +13144,6 @@ export function OrderflowFootprintChart({
                             setShowGexDeltaCol(true);
                             setShowGexLevelLines(true);
                             setShowWallLines(true);
-                            setButterflyStyle({
-                              widthPct: 100,
-                              maxBarH: 6,
-                              opacity: 0.96,
-                              showPut: true,
-                              showCall: true,
-                              showNet: true,
-                            });
                             setGexLevelFilter({
                               showCw: true,
                               showPw: true,
@@ -13499,6 +13536,19 @@ export function OrderflowFootprintChart({
                         checked={effectiveShowFootprint}
                         onChange={(e) => handleToggleFootprint(e.target.checked)}
                         className="accent-sky-500"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200 font-mono text-[11px]">
+                      <div className="pr-2">
+                        <div className="text-slate-100">Exact Ticks Only (No Estimates)</div>
+                        <div className="text-[9.5px] text-slate-400">Hide estimated Bias cells &amp; Δ on OHLC-only bars</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={exactTicksOnly}
+                        onChange={(e) => setExactTicksOnly(e.target.checked)}
+                        className="accent-emerald-500 shrink-0"
                       />
                     </label>
 
@@ -14143,13 +14193,15 @@ export function OrderflowFootprintChart({
             </span>
             {(() => {
               const div = getUnitDivisor(activeCandle);
+              const isExact = Boolean(activeCandle.isExactFootprint || activeCandle.hasExchangeDelta);
               const dVal = activeCandle.delta / div;
               const vVal = activeCandle.v / div;
+              const showDelta = activeCandle.v > 0 && (!exactTicksOnly || isExact);
               return (
                 <>
-                  <span className={dVal >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                    {activeCandle.isExactFootprint || activeCandle.hasExchangeDelta ? 'Δ' : 'Bias'}{' '}
-                    {activeCandle.v > 0 ? fmtSummarySigned(dVal) : '—'}
+                  <span className={showDelta ? (dVal >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold') : 'text-slate-500 font-semibold'}>
+                    {isExact || exactTicksOnly ? 'Δ' : 'Bias'}{' '}
+                    {showDelta ? fmtSummarySigned(dVal) : '—'}
                   </span>
                   <span>
                     Vol {activeCandle.v > 0 ? fmtSummaryUnsigned(vVal) : '—'}
@@ -14157,7 +14209,9 @@ export function OrderflowFootprintChart({
                 </>
               );
             })()}
-            {activeCandle.levels.length > 0 && <span className="text-amber-400">POC {activeCandle.pocPrice.toFixed(2)}</span>}
+            {activeCandle.levels.length > 0 && (!exactTicksOnly || activeCandle.isExactFootprint || activeCandle.hasExchangeDelta) && (
+              <span className="text-amber-400">POC {activeCandle.pocPrice.toFixed(2)}</span>
+            )}
             {sideProfiles.activeSpotWallLabel && (
               <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold">
                 IN {sideProfiles.activeSpotWallLabel}
@@ -14900,38 +14954,47 @@ export function OrderflowFootprintChart({
               <span className="text-slate-500 ml-1">({wingHover.strike})</span>
             </span>
           </div>
-          <div className="space-y-0.5">
-            {wingHover.isCw && <div className="text-[9.5px] text-emerald-400 font-semibold">Call Wall</div>}
-            {wingHover.isPw && <div className="text-[9.5px] text-rose-400 font-semibold">Put Wall</div>}
-            {wingHover.isFlip && <div className="text-[9.5px] text-amber-400 font-semibold">Gamma Flip</div>}
-            {wingHover.isPeakPosDex && <div className="text-[9.5px] text-sky-300 font-semibold">Peak +DEX</div>}
-            {wingHover.isPeakNegDex && <div className="text-[9.5px] text-purple-300 font-semibold">Peak -DEX</div>}
-            {wingHover.isSpot && <div className="text-[9.5px] text-sky-400 font-semibold">Nearest to Spot</div>}
-            {wingHover.putVal !== null && (
-              <div className="flex justify-between gap-3">
-                <span style={{ color: '#c084fc' }}>{wingHover.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}</span>
-                <span className="text-slate-100">{fmtCompactMoney(wingHover.putVal)}</span>
+          {(() => {
+            const hovCw = getColorwaySpec(candleColorway);
+            const hovIsGoldWhite = candleColorway === 'white_gold';
+            const hovPutCol = candleColorway === 'white_black' ? '#f8fafc' : hovCw.bullFill;
+            const hovCallCol = candleColorway === 'white_black' ? '#e2e8f0' : hovCw.bearFill;
+            const hovNetCol = hovIsGoldWhite ? '#38bdf8' : '#fbbf24';
+            return (
+              <div className="space-y-0.5">
+                {wingHover.isCw && <div className="text-[9.5px] font-semibold" style={{ color: hovCallCol }}>Call Wall</div>}
+                {wingHover.isPw && <div className="text-[9.5px] font-semibold" style={{ color: hovPutCol }}>Put Wall</div>}
+                {wingHover.isFlip && <div className="text-[9.5px] font-semibold" style={{ color: hovNetCol }}>Gamma Flip</div>}
+                {wingHover.isPeakPosDex && <div className="text-[9.5px] font-semibold" style={{ color: hovPutCol }}>Peak +DEX</div>}
+                {wingHover.isPeakNegDex && <div className="text-[9.5px] font-semibold" style={{ color: hovCallCol }}>Peak -DEX</div>}
+                {wingHover.isSpot && <div className="text-[9.5px] text-sky-400 font-semibold">Nearest to Spot</div>}
+                {wingHover.putVal !== null && (
+                  <div className="flex justify-between gap-3">
+                    <span style={{ color: hovPutCol }}>{wingHover.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}</span>
+                    <span className="text-slate-100">{fmtCompactMoney(wingHover.putVal)}</span>
+                  </div>
+                )}
+                {wingHover.callVal !== null && (
+                  <div className="flex justify-between gap-3">
+                    <span style={{ color: hovCallCol }}>{wingHover.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}</span>
+                    <span className="text-slate-100">{fmtCompactMoney(wingHover.callVal)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-3">
+                  <span style={{ color: hovNetCol }}>{wingHover.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}</span>
+                  <span className="text-slate-100 font-semibold">{fmtCompactMoney(wingHover.netVal)}</span>
+                </div>
+                <div className="flex justify-between gap-3 pt-1 mt-1 border-t border-slate-800 text-slate-400">
+                  <span>OI C:{wingHover.callOi.toLocaleString()} P:{wingHover.putOi.toLocaleString()}</span>
+                  {wingHover.confPct !== null && (
+                    <span className={wingHover.confPct >= 85 ? 'text-emerald-400' : wingHover.confPct >= 70 ? 'text-sky-400' : 'text-amber-400'}>
+                      {wingHover.confPct.toFixed(0)}%
+                    </span>
+                  )}
+                </div>
               </div>
-            )}
-            {wingHover.callVal !== null && (
-              <div className="flex justify-between gap-3">
-                <span style={{ color: '#fcd34d' }}>{wingHover.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}</span>
-                <span className="text-slate-100">{fmtCompactMoney(wingHover.callVal)}</span>
-              </div>
-            )}
-            <div className="flex justify-between gap-3">
-              <span style={{ color: '#fb7185' }}>{wingHover.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}</span>
-              <span className="text-slate-100 font-semibold">{fmtCompactMoney(wingHover.netVal)}</span>
-            </div>
-            <div className="flex justify-between gap-3 pt-1 mt-1 border-t border-slate-800 text-slate-400">
-              <span>OI C:{wingHover.callOi.toLocaleString()} P:{wingHover.putOi.toLocaleString()}</span>
-              {wingHover.confPct !== null && (
-                <span className={wingHover.confPct >= 85 ? 'text-emerald-400' : wingHover.confPct >= 70 ? 'text-sky-400' : 'text-amber-400'}>
-                  {wingHover.confPct.toFixed(0)}%
-                </span>
-              )}
-            </div>
-          </div>
+            );
+          })()}
         </div>
       )}
     </div>
