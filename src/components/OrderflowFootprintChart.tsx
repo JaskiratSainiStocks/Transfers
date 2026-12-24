@@ -4114,42 +4114,9 @@ export function OrderflowFootprintChart({
     const allUnion = [...union.values()];
     if (allUnion.length === 0) return null;
 
-    // Optional user rank/strike filter (default keeps all strikes)
-    const isDefaultFilter =
-      gexLevelFilter.showCw &&
-      gexLevelFilter.showPw &&
-      gexLevelFilter.showGexPos &&
-      gexLevelFilter.showGexNeg &&
-      gexLevelFilter.showDexPos &&
-      gexLevelFilter.showDexNeg &&
-      gexLevelFilter.ranks.length === 7 &&
-      gexLevelFilter.hiddenStrikes.length === 0;
-    const rankSet = new Set(gexLevelFilter.ranks);
-    const hideTol = Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
-    const passFilter = (r: GexStrikeRow | null, feed: typeof f0): boolean => {
-      if (!r) return false;
-      if (isDefaultFilter) return true;
-      if (gexLevelFilter.hiddenStrikes.some((hs) => Math.abs(hs - r.nq_strike) <= hideTol)) return false;
-      const rk = feed.rankMap.get(Math.round(r.strike * 100)) ?? 999;
-      const rankOk = rankSet.has(rk >= 7 ? 7 : rk);
-      const isCw = feed.walls.cw !== null && Math.abs(r.nq_strike - feed.walls.cw) <= wallTol;
-      const isPw = feed.walls.pw !== null && Math.abs(r.nq_strike - feed.walls.pw) <= wallTol;
-      if (feed.meta.metric === 'gex') {
-        const onlyWallsMode = !gexLevelFilter.showGexPos && !gexLevelFilter.showGexNeg;
-        if (isCw) return gexLevelFilter.showCw && (rankOk || onlyWallsMode);
-        if (isPw) return gexLevelFilter.showPw && (rankOk || onlyWallsMode);
-        return rankOk && (r.gex >= 0 ? gexLevelFilter.showGexPos : gexLevelFilter.showGexNeg);
-      }
-      return rankOk && (r.dex >= 0 ? gexLevelFilter.showDexPos : gexLevelFilter.showDexNeg);
-    };
-
-    const filtered = isDefaultFilter
-      ? allUnion
-      : allUnion.filter((u) => passFilter(u.r0, f0) || passFilter(u.r1, f1));
-
-    const candidates = filtered.length > 0 ? filtered : allUnion;
-    // Keep ALL real strikes sorted strictly descending (highest strike at top, lowest at bottom) so panning anywhere on the price axis reveals real strikes at their exact price
-    const rows = [...candidates].sort((a, b) => b.nqStrike - a.nqStrike);
+    // Always keep ALL real non-zero strikes sorted strictly descending for the butterfly exposure distribution
+    // (horizontal strike lines still respect gexLevelFilter independently so rank filters never gut the butterfly clouds)
+    const rows = [...allUnion].sort((a, b) => b.nqStrike - a.nqStrike);
 
     let spotKey = -1;
     if (spotRef > 0 && rows.length > 0) {
@@ -4238,12 +4205,12 @@ export function OrderflowFootprintChart({
     replayActive,
     activeCandles,
     sideProfiles.gexStrikeStep,
-    gexLevelFilter,
   ]);
 
-  // Select a clean evenly stacked symmetric window of real strikes centered on the chart's current visible price midpoint (matches reference butterfly silhouette while scrolling live with pan/zoom)
+  // Select a clean evenly stacked symmetric window of real strikes centered on the chart's visible price midpoint,
+  // scaling dynamically with BOTH chart pixel height (cloudH) and Y-axis zoom (inViewCount) so resizing/panning/zooming always reshapes the butterfly smoothly
   const selectButterflyViewportRows = useCallback(
-    (allRows: NonNullable<typeof chartButterflyGrid>['rows'], minP: number, maxP: number) => {
+    (allRows: NonNullable<typeof chartButterflyGrid>['rows'], minP: number, maxP: number, cloudH: number) => {
       if (!allRows.length) return [];
       const midP = (minP + maxP) * 0.5;
       let inViewCount = 0;
@@ -4258,8 +4225,10 @@ export function OrderflowFootprintChart({
           centerIdx = i;
         }
       }
-      // Show a full, crisp ~40-bar butterfly even on zoomed-in 1m/5m charts, scaling gently up to 56 rows when zoomed out
-      const targetCount = Math.min(allRows.length, Math.max(40, Math.min(56, inViewCount)));
+      const idealRows = Math.max(20, Math.min(84, Math.round(cloudH / 11.5)));
+      const minForHeight = Math.max(20, Math.round(idealRows * 0.72));
+      const maxForHeight = Math.min(96, Math.round(idealRows * 1.45));
+      const targetCount = Math.min(allRows.length, Math.max(minForHeight, Math.min(maxForHeight, inViewCount || minForHeight)));
       const half = Math.floor(targetCount * 0.5);
       let start = Math.max(0, centerIdx - half);
       let end = start + targetCount;
@@ -8351,14 +8320,14 @@ export function OrderflowFootprintChart({
       const CALL_COL = '#fcd34d'; // Warm gold/cream (Call Gamma / + Delta)
       const NET_COL = '#e11d48'; // Crimson/pink (Net Gamma / Net Delta)
 
-      const displayRows = selectButterflyViewportRows(chartButterflyGrid.rows, chartStats.minP, chartStats.maxP);
+      const cloudTop = padTop + 14;
+      const cloudBottom = padTop + plotH - 14;
+      const cloudH = Math.max(40, cloudBottom - cloudTop);
+      const displayRows = selectButterflyViewportRows(chartButterflyGrid.rows, chartStats.minP, chartStats.maxP, cloudH);
       const nRows = displayRows.length;
       if (nRows > 0) {
-        const cloudTop = padTop + 14;
-        const cloudBottom = padTop + plotH - 14;
-        const cloudH = Math.max(40, cloudBottom - cloudTop);
         const rowPitch = cloudH / Math.max(nRows, 1);
-        const singleBarH = Math.max(2.2, Math.min(5.5, rowPitch * 0.46));
+        const singleBarH = Math.max(2.4, Math.min(5.2, rowPitch * 0.46));
 
         const computeWingMaxAbs = (slot: 0 | 1, metric: 'gex' | 'dex') => {
           let m = 1;
@@ -10209,10 +10178,10 @@ export function OrderflowFootprintChart({
     if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && chartButterflyGrid.rows.length > 0 && (colZone === 'gex' || colZone === 'dex')) {
       const slot = colZone === 'gex' ? 0 : 1;
       const wingMeta = slot === 0 ? chartButterflyGrid.w0 : chartButterflyGrid.w1;
-      const displayRows = selectButterflyViewportRows(chartButterflyGrid.rows, chartStats.minP, chartStats.maxP);
       const cloudTop = layout.padTop + 14;
       const cloudBottom = layout.padTop + plotH - 14;
       const cloudH = Math.max(40, cloudBottom - cloudTop);
+      const displayRows = selectButterflyViewportRows(chartButterflyGrid.rows, chartStats.minP, chartStats.maxP, cloudH);
       const rowPitch = cloudH / Math.max(displayRows.length, 1);
       const rowIdx = Math.floor((y - cloudTop) / rowPitch);
       const bestItem = rowIdx >= 0 && rowIdx < displayRows.length ? displayRows[rowIdx] : null;
