@@ -4207,40 +4207,6 @@ export function OrderflowFootprintChart({
     sideProfiles.gexStrikeStep,
   ]);
 
-  // Select a clean evenly stacked symmetric window of real strikes centered on the chart's visible price midpoint,
-  // scaling dynamically with BOTH chart pixel height (cloudH) and Y-axis zoom (inViewCount) so resizing/panning/zooming always reshapes the butterfly smoothly
-  const selectButterflyViewportRows = useCallback(
-    (allRows: NonNullable<typeof chartButterflyGrid>['rows'], minP: number, maxP: number, cloudH: number) => {
-      if (!allRows.length) return [];
-      const midP = (minP + maxP) * 0.5;
-      let inViewCount = 0;
-      let centerIdx = 0;
-      let bestDist = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < allRows.length; i++) {
-        const p = allRows[i].nqStrike;
-        if (p >= minP && p <= maxP) inViewCount++;
-        const d = Math.abs(p - midP);
-        if (d < bestDist) {
-          bestDist = d;
-          centerIdx = i;
-        }
-      }
-      const idealRows = Math.max(20, Math.min(84, Math.round(cloudH / 11.5)));
-      const minForHeight = Math.max(20, Math.round(idealRows * 0.72));
-      const maxForHeight = Math.min(96, Math.round(idealRows * 1.45));
-      const targetCount = Math.min(allRows.length, Math.max(minForHeight, Math.min(maxForHeight, inViewCount || minForHeight)));
-      const half = Math.floor(targetCount * 0.5);
-      let start = Math.max(0, centerIdx - half);
-      let end = start + targetCount;
-      if (end > allRows.length) {
-        end = allRows.length;
-        start = Math.max(0, end - targetCount);
-      }
-      return allRows.slice(start, end);
-    },
-    [],
-  );
-
   // Smooth zoom intensity [0..1] based on candle zoom + visible GEX strikes
   const zoomBoost = useMemo(() => {
     const candleZoom = Math.max(0, Math.min(1, (84 - candleLimit) / 68));
@@ -8314,100 +8280,94 @@ export function OrderflowFootprintChart({
       ctx.restore();
     }
 
-    // 6b. Right Floating Dual Butterfly Clouds (EXACTLY 2 user-selected clouds — pure sharp horizontal bars matching reference, zero polygons/borders/text; hover for data)
+    // 6b. Static Chart-Anchored Dual Butterfly Clouds (EXACTLY 2 user-selected clouds — pure sharp horizontal bars pinned directly to priceToY(strike) so panning/stretching/resizing moves & stretches them pixel-for-pixel with the chart)
     if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && chartButterflyGrid.rows.length > 0 && gexWingW > 0 && dexWingW > 0) {
       const PUT_COL = '#a855f7'; // Purple (Put Gamma / - Delta)
       const CALL_COL = '#fcd34d'; // Warm gold/cream (Call Gamma / + Delta)
       const NET_COL = '#e11d48'; // Crimson/pink (Net Gamma / Net Delta)
 
-      const cloudTop = padTop + 14;
-      const cloudBottom = padTop + plotH - 14;
-      const cloudH = Math.max(40, cloudBottom - cloudTop);
-      const displayRows = selectButterflyViewportRows(chartButterflyGrid.rows, chartStats.minP, chartStats.maxP, cloudH);
-      const nRows = displayRows.length;
-      if (nRows > 0) {
-        const rowPitch = cloudH / Math.max(nRows, 1);
-        const singleBarH = Math.max(2.4, Math.min(5.2, rowPitch * 0.46));
+      const allRows = chartButterflyGrid.rows;
+      const midPriceRef =
+        chartButterflyGrid.spotRef > 0
+          ? chartButterflyGrid.spotRef
+          : allRows[Math.floor(allRows.length * 0.5)]?.nqStrike ?? 100;
+      const strikePitchPx = Math.max(
+        1.5,
+        Math.abs(priceToY(midPriceRef) - priceToY(midPriceRef + chartButterflyGrid.medianStrikeStep)),
+      );
+      const singleBarH = Math.max(1.5, Math.min(6.0, strikePitchPx * 0.46));
+      const hoverBandH = Math.max(singleBarH + 4, Math.min(strikePitchPx * 0.9, 14));
 
-        const computeWingMaxAbs = (slot: 0 | 1, metric: 'gex' | 'dex') => {
-          let m = 1;
-          for (const item of displayRows) {
-            const r = slot === 0 ? item.r0 : item.r1;
-            if (!r) continue;
-            const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
-            const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
-            const netV = metric === 'gex' ? r.gex : r.dex;
-            if (putV !== null) m = Math.max(m, Math.abs(putV));
-            if (callV !== null) m = Math.max(m, Math.abs(callV));
-            m = Math.max(m, Math.abs(netV));
+      const drawCleanButterflyWing = (
+        slot: 0 | 1,
+        wingMeta: typeof chartButterflyGrid.w0,
+        zeroX: number,
+        wingW: number,
+      ) => {
+        const metric = wingMeta.meta.metric;
+        // Use stable spot-centered maxAbs so bar widths never jump/wobble while panning, zooming, or stretching
+        const maxAbs = Math.max(wingMeta.maxAbs || 1, 1);
+        const halfW = wingW * 0.49;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(zeroX - halfW - 2, padTop, halfW * 2 + 4, plotH);
+        ctx.clip();
+
+        // Single faint center zero spine only (no box, no border, no polygon fill, no net polyline, no text)
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.32)' : 'rgba(148, 163, 184, 0.36)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(zeroX) + 0.5, padTop);
+        ctx.lineTo(Math.round(zeroX) + 0.5, padTop + plotH);
+        ctx.stroke();
+
+        const isHoveredWing = wingHover?.cloudId === wingMeta.id;
+        for (let i = 0; i < allRows.length; i++) {
+          const item = allRows[i];
+          const r = slot === 0 ? item.r0 : item.r1;
+          if (!r) continue;
+          const gy = priceToY(item.nqStrike);
+          if (gy < padTop - singleBarH - 2 || gy > padTop + plotH + singleBarH + 2) continue;
+
+          const isHovBar =
+            isHoveredWing &&
+            wingHover !== null &&
+            Math.abs(wingHover.nqStrike - item.nqStrike) <= Math.max(chartButterflyGrid.medianStrikeStep * 0.15, 0.05);
+
+          if (isHovBar) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.09)' : 'rgba(255, 255, 255, 0.11)';
+            ctx.fillRect(zeroX - halfW, gy - hoverBandH * 0.5, halfW * 2, hoverBandH);
           }
-          return m;
-        };
 
-        const drawCleanButterflyWing = (
-          slot: 0 | 1,
-          wingMeta: typeof chartButterflyGrid.w0,
-          zeroX: number,
-          wingW: number,
-        ) => {
-          const metric = wingMeta.meta.metric;
-          const maxAbs = computeWingMaxAbs(slot, metric);
-          const halfW = wingW * 0.49;
+          const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
+          const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
+          const netV = metric === 'gex' ? r.gex : r.dex;
 
-          ctx.save();
-          // Single faint center zero spine only (no box, no border, no polygon fill, no net polyline, no text)
-          ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.32)' : 'rgba(148, 163, 184, 0.36)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(Math.round(zeroX) + 0.5, cloudTop);
-          ctx.lineTo(Math.round(zeroX) + 0.5, cloudBottom);
-          ctx.stroke();
-
-          const isHoveredWing = wingHover?.cloudId === wingMeta.id;
-          for (let i = 0; i < nRows; i++) {
-            const item = displayRows[i];
-            const r = slot === 0 ? item.r0 : item.r1;
-            if (!r) continue;
-            const gy = cloudTop + (i + 0.5) * rowPitch;
-            const isHovBar =
-              isHoveredWing &&
-              wingHover !== null &&
-              Math.abs(wingHover.nqStrike - item.nqStrike) <= Math.max(chartButterflyGrid.medianStrikeStep * 0.15, 0.05);
-
-            if (isHovBar) {
-              ctx.globalAlpha = 1;
-              ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.09)' : 'rgba(255, 255, 255, 0.11)';
-              ctx.fillRect(zeroX - halfW, gy - rowPitch * 0.5, halfW * 2, rowPitch);
-            }
-
-            const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
-            const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
-            const netV = metric === 'gex' ? r.gex : r.dex;
-
-            ctx.globalAlpha = isHovBar ? 1 : 0.96;
-            if (putV !== null && putV < 0) {
-              const pw = Math.max(1.5, Math.min(halfW, (Math.abs(putV) / maxAbs) * halfW));
-              ctx.fillStyle = PUT_COL;
-              ctx.fillRect(zeroX - pw, gy - singleBarH * 0.5, pw, singleBarH);
-            }
-            if (callV !== null && callV > 0) {
-              const cw = Math.max(1.5, Math.min(halfW, (Math.abs(callV) / maxAbs) * halfW));
-              ctx.fillStyle = CALL_COL;
-              ctx.fillRect(zeroX, gy - singleBarH * 0.5, cw, singleBarH);
-            }
-            if (netV !== 0) {
-              const nw = Math.max(1.5, Math.min(halfW, (Math.abs(netV) / maxAbs) * halfW));
-              ctx.fillStyle = NET_COL;
-              if (netV < 0) ctx.fillRect(zeroX - nw, gy - singleBarH * 0.5, nw, singleBarH);
-              else ctx.fillRect(zeroX, gy - singleBarH * 0.5, nw, singleBarH);
-            }
+          ctx.globalAlpha = isHovBar ? 1 : 0.96;
+          if (putV !== null && putV < 0) {
+            const pw = Math.max(1.5, Math.min(halfW, (Math.abs(putV) / maxAbs) * halfW));
+            ctx.fillStyle = PUT_COL;
+            ctx.fillRect(zeroX - pw, gy - singleBarH * 0.5, pw, singleBarH);
           }
-          ctx.restore();
-        };
+          if (callV !== null && callV > 0) {
+            const cw = Math.max(1.5, Math.min(halfW, (Math.abs(callV) / maxAbs) * halfW));
+            ctx.fillStyle = CALL_COL;
+            ctx.fillRect(zeroX, gy - singleBarH * 0.5, cw, singleBarH);
+          }
+          if (netV !== 0) {
+            const nw = Math.max(1.5, Math.min(halfW, (Math.abs(netV) / maxAbs) * halfW));
+            ctx.fillStyle = NET_COL;
+            if (netV < 0) ctx.fillRect(zeroX - nw, gy - singleBarH * 0.5, nw, singleBarH);
+            else ctx.fillRect(zeroX, gy - singleBarH * 0.5, nw, singleBarH);
+          }
+        }
+        ctx.restore();
+      };
 
-        drawCleanButterflyWing(0, chartButterflyGrid.w0, layout.gexZeroX, gexWingW);
-        drawCleanButterflyWing(1, chartButterflyGrid.w1, layout.dexZeroX, dexWingW);
-      }
+      drawCleanButterflyWing(0, chartButterflyGrid.w0, layout.gexZeroX, gexWingW);
+      drawCleanButterflyWing(1, chartButterflyGrid.w1, layout.dexZeroX, dexWingW);
     }
 
     // 6c. Right-Edge Resting Orders (Green Buyers / Red Sellers flush left of Price Axis; read live from domBookRef to keep 1ms sweeps zero-overhead)
@@ -10174,17 +10134,27 @@ export function OrderflowFootprintChart({
     const candle = rawIdx >= 0 && rawIdx < vis.length ? vis[rawIdx] : null;
     const priceAtCursor = chartStats.maxP - ((y - layout.padTop) / plotH) * (chartStats.maxP - chartStats.minP);
 
-    // Exact stacked-row hover lookup for the 2 zero-text butterfly clouds (matches drawCleanButterflyWing 1:1)
+    // Exact priceToY-anchored hover lookup for the 2 zero-text butterfly clouds (matches drawCleanButterflyWing 1:1)
     if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && chartButterflyGrid.rows.length > 0 && (colZone === 'gex' || colZone === 'dex')) {
       const slot = colZone === 'gex' ? 0 : 1;
       const wingMeta = slot === 0 ? chartButterflyGrid.w0 : chartButterflyGrid.w1;
-      const cloudTop = layout.padTop + 14;
-      const cloudBottom = layout.padTop + plotH - 14;
-      const cloudH = Math.max(40, cloudBottom - cloudTop);
-      const displayRows = selectButterflyViewportRows(chartButterflyGrid.rows, chartStats.minP, chartStats.maxP, cloudH);
-      const rowPitch = cloudH / Math.max(displayRows.length, 1);
-      const rowIdx = Math.floor((y - cloudTop) / rowPitch);
-      const bestItem = rowIdx >= 0 && rowIdx < displayRows.length ? displayRows[rowIdx] : null;
+      const spanP = Math.max(chartStats.maxP - chartStats.minP, 1e-6);
+      const strikePitchPx = (chartButterflyGrid.medianStrikeStep / spanP) * plotH;
+      const maxHoverSnapPx = Math.max(10, Math.min(36, strikePitchPx * 0.48));
+      let bestItem: (typeof chartButterflyGrid.rows)[number] | null = null;
+      let bestDist = maxHoverSnapPx + 1;
+      for (let i = 0; i < chartButterflyGrid.rows.length; i++) {
+        const item = chartButterflyGrid.rows[i];
+        const rr = slot === 0 ? item.r0 : item.r1;
+        if (!rr) continue;
+        const barY = layout.padTop + ((chartStats.maxP - item.nqStrike) / spanP) * plotH;
+        if (barY < layout.padTop - maxHoverSnapPx || barY > layout.padTop + plotH + maxHoverSnapPx) continue;
+        const d = Math.abs(barY - y);
+        if (d <= maxHoverSnapPx && d < bestDist) {
+          bestDist = d;
+          bestItem = item;
+        }
+      }
       const bestRow = bestItem ? (slot === 0 ? bestItem.r0 : bestItem.r1) : null;
       if (bestItem && bestRow) {
         const r = bestRow;
