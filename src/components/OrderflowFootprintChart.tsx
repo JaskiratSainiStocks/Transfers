@@ -1032,6 +1032,7 @@ export function OrderflowFootprintChart({
   }, []);
   const [wingHover, setWingHover] = useState<{
     cloudId: ButterflyCloudId;
+    strikeKey: number;
     label: string;
     metric: 'gex' | 'dex';
     strike: number;
@@ -1045,6 +1046,8 @@ export function OrderflowFootprintChart({
     isCw: boolean;
     isPw: boolean;
     isFlip: boolean;
+    isPeakPosDex?: boolean;
+    isPeakNegDex?: boolean;
     isSpot?: boolean;
     x: number;
     y: number;
@@ -1577,15 +1580,26 @@ export function OrderflowFootprintChart({
     };
   }, [gexVisible, baseDrawSym, gexHistoricDays, marketOpen]);
 
-  const allowDailyFeed = activeGexFeedMode !== 'delayed';
-  const allow15mFeed = activeGexFeedMode !== 'static';
-  const effectiveGexDaily = gexVisible && showGexZones && allowDailyFeed && (activeGexFeedMode === 'static' || showGexDailyWalls);
-  const effectiveGex15m = gexVisible && showGexZones && allow15mFeed && (activeGexFeedMode === 'delayed' || showGex15mWalls);
-  const effectiveDexDaily = gexVisible && showDexZones && allowDailyFeed && (activeGexFeedMode === 'static' || showDexDailyWalls);
-  const effectiveDex15m = gexVisible && showDexZones && allow15mFeed && (activeGexFeedMode === 'delayed' || showDex15mWalls);
+  // When the 2-cloud butterfly is active, horizontal chart lines, axis flags & readouts sync strictly to those exact 2 clouds
+  const hasButterflySync = Boolean(gexVisible && showGexDeltaCol && activeButterflyPair);
+  const bfHasGexDaily = Boolean(activeButterflyPair?.includes('daily_gex'));
+  const bfHasGex15m = Boolean(activeButterflyPair?.includes('15m_gex'));
+  const bfHasDexDaily = Boolean(activeButterflyPair?.includes('daily_dex'));
+  const bfHasDex15m = Boolean(activeButterflyPair?.includes('15m_dex'));
+  const allowDailyFeed = hasButterflySync ? (bfHasGexDaily || bfHasDexDaily) : activeGexFeedMode !== 'delayed';
+  const allow15mFeed = hasButterflySync ? (bfHasGex15m || bfHasDex15m) : activeGexFeedMode !== 'static';
+  const effectiveGexDaily = gexVisible && (hasButterflySync ? bfHasGexDaily : showGexZones && allowDailyFeed && (activeGexFeedMode === 'static' || showGexDailyWalls));
+  const effectiveGex15m = gexVisible && (hasButterflySync ? bfHasGex15m : showGexZones && allow15mFeed && (activeGexFeedMode === 'delayed' || showGex15mWalls));
+  const effectiveDexDaily = gexVisible && (hasButterflySync ? bfHasDexDaily : showDexZones && allowDailyFeed && (activeGexFeedMode === 'static' || showDexDailyWalls));
+  const effectiveDex15m = gexVisible && (hasButterflySync ? bfHasDex15m : showDexZones && allow15mFeed && (activeGexFeedMode === 'delayed' || showDex15mWalls));
   const effectiveShowGex = effectiveGexDaily || effectiveGex15m;
   const effectiveShowDex = effectiveDexDaily || effectiveDex15m;
   const effectiveDomActive = showDomCol && domCfg.enabled && domCfg.visible;
+
+  // Clear stale hover tooltip whenever the active butterfly pair, symbol, or visibility changes
+  useEffect(() => {
+    setWingHover(null);
+  }, [activeButterflyPair, baseDrawSym, gexVisible, showGexDeltaCol]);
 
   const [fixedVpRange, setFixedVpRange] = useState<FixedVpRange | null>(() => {
     if (cloudFixedVp && Number.isFinite(cloudFixedVp.t1) && Number.isFinite(cloudFixedVp.t2)) {
@@ -3702,9 +3716,13 @@ export function OrderflowFootprintChart({
       } else break;
     }
 
-    const activeGexList = liveGexContext.rows;
-    const delayedSourceRows = liveGexContext.delayedRows;
-    const staticSourceRows = liveGexContext.staticRows;
+    const activeGexList = hasButterflySync
+      ? [...(allow15mFeed ? liveGexContext.allDelayedRows : []), ...(allowDailyFeed ? liveGexContext.allStaticRows : [])]
+      : liveGexContext.rows;
+    const delayedSourceRows = hasButterflySync ? liveGexContext.allDelayedRows : liveGexContext.delayedRows;
+    const staticSourceRows = hasButterflySync ? liveGexContext.allStaticRows : liveGexContext.staticRows;
+    const effDelayedWalls = hasButterflySync ? liveGexContext.allDelayedWalls : liveGexContext.delayedWalls;
+    const effStaticWalls = hasButterflySync ? liveGexContext.allStaticWalls : liveGexContext.staticWalls;
 
     const visibleGexRows = activeGexList.filter((r) => r.nq_strike >= minP && r.nq_strike <= maxP);
     const maxAbsGex = Math.max(...visibleGexRows.map((r) => Math.abs(r.gex)), 1);
@@ -3898,8 +3916,8 @@ export function OrderflowFootprintChart({
       delayedSourceRows,
       'gex',
       '15M',
-      liveGexContext.delayedWalls.cw,
-      liveGexContext.delayedWalls.pw,
+      effDelayedWalls.cw,
+      effDelayedWalls.pw,
       liveGexContext.delayedWindow.startMs,
       liveGexContext.delayedWindow.endMs,
     );
@@ -3907,8 +3925,8 @@ export function OrderflowFootprintChart({
       staticSourceRows,
       'gex',
       'DAILY',
-      liveGexContext.staticWalls.cw,
-      liveGexContext.staticWalls.pw,
+      effStaticWalls.cw,
+      effStaticWalls.pw,
       liveGexContext.staticWindow.startMs,
       liveGexContext.staticWindow.endMs,
     );
@@ -3916,8 +3934,8 @@ export function OrderflowFootprintChart({
       delayedSourceRows,
       'dex',
       '15M',
-      liveGexContext.delayedWalls.cw,
-      liveGexContext.delayedWalls.pw,
+      effDelayedWalls.cw,
+      effDelayedWalls.pw,
       liveGexContext.delayedWindow.startMs,
       liveGexContext.delayedWindow.endMs,
     );
@@ -3925,8 +3943,8 @@ export function OrderflowFootprintChart({
       staticSourceRows,
       'dex',
       'DAILY',
-      liveGexContext.staticWalls.cw,
-      liveGexContext.staticWalls.pw,
+      effStaticWalls.cw,
+      effStaticWalls.pw,
       liveGexContext.staticWindow.startMs,
       liveGexContext.staticWindow.endMs,
     );
@@ -4011,6 +4029,7 @@ export function OrderflowFootprintChart({
       maxAbsGex: Math.max(maxAbsGex, gex15mSel.maxAbs, gexDailySel.maxAbs, 1),
       maxAbsDex: Math.max(maxAbsDex, dex15mSel.maxAbs, dexDailySel.maxAbs, 1),
       gexStrikeStep,
+      wallTol,
       gex15mZones: gex15mSel.zones,
       gexDailyZones: gexDailySel.zones,
       dex15mZones: dex15mSel.zones,
@@ -4037,6 +4056,9 @@ export function OrderflowFootprintChart({
     liveSpot,
     replayActive,
     activeCandles,
+    hasButterflySync,
+    allow15mFeed,
+    allowDailyFeed,
     effectiveGex15m,
     effectiveGexDaily,
     effectiveDex15m,
@@ -4081,7 +4103,7 @@ export function OrderflowFootprintChart({
     const f0 = getFeedData(activeButterflyPair[0]);
     const f1 = getFeedData(activeButterflyPair[1]);
 
-    const wallTol = Math.max(spotRef * 0.0006, sideProfiles.gexStrikeStep * 0.2, 0.05);
+    const wallTol = sideProfiles.wallTol;
     const isWallRow = (r: GexStrikeRow, walls: { cw: number | null; pw: number | null }) =>
       (walls.cw !== null && Math.abs(r.nq_strike - walls.cw) <= wallTol) ||
       (walls.pw !== null && Math.abs(r.nq_strike - walls.pw) <= wallTol);
@@ -4185,14 +4207,44 @@ export function OrderflowFootprintChart({
     stepDiffs.sort((a, b) => a - b);
     const medianStrikeStep = stepDiffs.length > 0 ? stepDiffs[Math.floor(stepDiffs.length * 0.5)] : sideProfiles.gexStrikeStep;
 
+    const resolvePeakDexKey = (slot: 0 | 1, sign: 1 | -1) => {
+      let bestKey = -1;
+      let bestVal = 0;
+      for (const item of rows) {
+        const r = slot === 0 ? item.r0 : item.r1;
+        if (!r || !Number.isFinite(r.dex)) continue;
+        if (sign > 0 ? r.dex > bestVal : r.dex < bestVal) {
+          bestVal = r.dex;
+          bestKey = item.strikeKey;
+        }
+      }
+      return bestKey;
+    };
+
     return {
       rows,
       spotRef,
       spotKey,
       wallTol,
       medianStrikeStep: Math.max(medianStrikeStep, 0.05),
-      w0: { id: f0.id, meta: f0.meta, walls: f0.walls, flipKey: resolveFlipKey(f0.walls.flip), maxAbs: maxAbs0 },
-      w1: { id: f1.id, meta: f1.meta, walls: f1.walls, flipKey: resolveFlipKey(f1.walls.flip), maxAbs: maxAbs1 },
+      w0: {
+        id: f0.id,
+        meta: f0.meta,
+        walls: f0.walls,
+        flipKey: resolveFlipKey(f0.walls.flip),
+        peakPosDexKey: f0.meta.metric === 'dex' ? resolvePeakDexKey(0, 1) : -1,
+        peakNegDexKey: f0.meta.metric === 'dex' ? resolvePeakDexKey(0, -1) : -1,
+        maxAbs: maxAbs0,
+      },
+      w1: {
+        id: f1.id,
+        meta: f1.meta,
+        walls: f1.walls,
+        flipKey: resolveFlipKey(f1.walls.flip),
+        peakPosDexKey: f1.meta.metric === 'dex' ? resolvePeakDexKey(1, 1) : -1,
+        peakNegDexKey: f1.meta.metric === 'dex' ? resolvePeakDexKey(1, -1) : -1,
+        maxAbs: maxAbs1,
+      },
     };
   }, [
     activeButterflyPair,
@@ -4205,6 +4257,7 @@ export function OrderflowFootprintChart({
     replayActive,
     activeCandles,
     sideProfiles.gexStrikeStep,
+    sideProfiles.wallTol,
   ]);
 
   // Smooth zoom intensity [0..1] based on candle zoom + visible GEX strikes
@@ -4251,7 +4304,8 @@ export function OrderflowFootprintChart({
       const showTwoWings = showGexDeltaCol && gexVisible && plotW > 380;
       const wingGap = showTwoWings ? 12 : 0;
       const maxSingleWingW = Math.min(260, Math.floor((plotW * 0.46 - wingGap) * 0.5));
-      const wingTargetW = showTwoWings ? Math.max(108, Math.min(maxSingleWingW, Math.round(plotW * (0.175 + zoomBoost * 0.045)))) : 0;
+      const minSingleWingW = Math.min(76, maxSingleWingW);
+      const wingTargetW = showTwoWings ? Math.max(minSingleWingW, Math.min(maxSingleWingW, Math.round(plotW * (0.175 + zoomBoost * 0.045)))) : 0;
       const gexWingW = wingTargetW;
       const dexWingW = wingTargetW;
       // Wing 0 center = gexZeroX, Wing 1 center = dexZeroX
@@ -6546,10 +6600,11 @@ export function OrderflowFootprintChart({
             entry.rank <= 2 ? (renderZones ? 0.72 : 0.85) : isMajor ? (renderZones ? 0.44 : 0.55) : renderZones ? 0.2 : 0.26,
           );
         }
-        if (gexLevelFilter.showFlip && liveGexContext.staticWalls.flip) {
+        if (gexLevelFilter.showFlip && (hasButterflySync ? liveGexContext.allStaticWalls.flip : liveGexContext.staticWalls.flip)) {
+          const dFlip = hasButterflySync ? liveGexContext.allStaticWalls.flip : liveGexContext.staticWalls.flip;
           drawWallRay(
-            liveGexContext.staticWalls.flip,
-            `DAILY FLIP ${fmtAxisPrice(liveGexContext.staticWalls.flip)}`,
+            dFlip,
+            `DAILY FLIP ${fmtAxisPrice(dFlip!)}`,
             '#94a3b8',
             isLight ? '#475569' : '#cbd5e1',
             [5, 4],
@@ -6584,10 +6639,11 @@ export function OrderflowFootprintChart({
             entry.rank <= 2 ? (renderZones ? 0.75 : 0.88) : isMajor ? (renderZones ? 0.45 : 0.58) : renderZones ? 0.22 : 0.28,
           );
         }
-        if (gexLevelFilter.showFlip && liveGexContext.delayedWalls.flip) {
+        if (gexLevelFilter.showFlip && (hasButterflySync ? liveGexContext.allDelayedWalls.flip : liveGexContext.delayedWalls.flip)) {
+          const mFlip = hasButterflySync ? liveGexContext.allDelayedWalls.flip : liveGexContext.delayedWalls.flip;
           drawWallRay(
-            liveGexContext.delayedWalls.flip,
-            `15M FLIP ${fmtAxisPrice(liveGexContext.delayedWalls.flip)}`,
+            mFlip,
+            `15M FLIP ${fmtAxisPrice(mFlip!)}`,
             '#a78bfa',
             isLight ? '#6d28d9' : '#ddd6fe',
             [5, 4],
@@ -8333,7 +8389,7 @@ export function OrderflowFootprintChart({
           const isHovBar =
             isHoveredWing &&
             wingHover !== null &&
-            Math.abs(wingHover.nqStrike - item.nqStrike) <= Math.max(chartButterflyGrid.medianStrikeStep * 0.15, 0.05);
+            wingHover.strikeKey === item.strikeKey;
 
           if (isHovBar) {
             ctx.globalAlpha = 1;
@@ -8344,19 +8400,20 @@ export function OrderflowFootprintChart({
           const putV = metric === 'gex' ? (typeof r.put_gex === 'number' ? r.put_gex : null) : (typeof r.put_dex === 'number' ? r.put_dex : null);
           const callV = metric === 'gex' ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
           const netV = metric === 'gex' ? r.gex : r.dex;
+          const minDrawVal = maxAbs * 0.001;
 
           ctx.globalAlpha = isHovBar ? 1 : 0.96;
-          if (putV !== null && putV < 0) {
+          if (putV !== null && putV < -minDrawVal) {
             const pw = Math.max(1.5, Math.min(halfW, (Math.abs(putV) / maxAbs) * halfW));
             ctx.fillStyle = PUT_COL;
             ctx.fillRect(zeroX - pw, gy - singleBarH * 0.5, pw, singleBarH);
           }
-          if (callV !== null && callV > 0) {
+          if (callV !== null && callV > minDrawVal) {
             const cw = Math.max(1.5, Math.min(halfW, (Math.abs(callV) / maxAbs) * halfW));
             ctx.fillStyle = CALL_COL;
             ctx.fillRect(zeroX, gy - singleBarH * 0.5, cw, singleBarH);
           }
-          if (netV !== 0) {
+          if (Math.abs(netV) > minDrawVal) {
             const nw = Math.max(1.5, Math.min(halfW, (Math.abs(netV) / maxAbs) * halfW));
             ctx.fillStyle = NET_COL;
             if (netV < 0) ctx.fillRect(zeroX - nw, gy - singleBarH * 0.5, nw, singleBarH);
@@ -9043,31 +9100,60 @@ export function OrderflowFootprintChart({
       (!replayActive && panBars <= 0 && endTs === null && liveSpot > 0 ? liveSpot : activeCandles[activeCandles.length - 1]?.c) || 0;
     const spotY = refSpot > 0 && refSpot >= chartStats.minP && refSpot <= chartStats.maxP ? Math.round(priceToY(refSpot)) + 0.5 : null;
 
-    if (showWallLines && effectiveShowGex) {
+    if (showWallLines && (effectiveShowGex || effectiveShowDex)) {
       const wallFlags: Array<{ price: number | null; tag: string; bg: string; border: string; fg: string }> = [];
+      const staticW = hasButterflySync ? liveGexContext.allStaticWalls : liveGexContext.staticWalls;
+      const delayedW = hasButterflySync ? liveGexContext.allDelayedWalls : liveGexContext.delayedWalls;
       if (effectiveGexDaily) {
         const prefix = effectiveGex15m ? 'D ' : '';
         if (gexLevelFilter.showCw) {
-          wallFlags.push({ price: liveGexContext.staticWalls.cw, tag: `${prefix}CW`, bg: isLight ? '#ecfdf5' : '#064e3b', border: '#10b981', fg: isLight ? '#047857' : '#6ee7b7' });
+          wallFlags.push({ price: staticW.cw, tag: `${prefix}CW`, bg: isLight ? '#ecfdf5' : '#064e3b', border: '#10b981', fg: isLight ? '#047857' : '#6ee7b7' });
         }
         if (gexLevelFilter.showPw) {
-          wallFlags.push({ price: liveGexContext.staticWalls.pw, tag: `${prefix}PW`, bg: isLight ? '#fff1f2' : '#4c0519', border: '#ef4444', fg: isLight ? '#b91c1c' : '#fca5a5' });
+          wallFlags.push({ price: staticW.pw, tag: `${prefix}PW`, bg: isLight ? '#fff1f2' : '#4c0519', border: '#ef4444', fg: isLight ? '#b91c1c' : '#fca5a5' });
         }
         if (gexLevelFilter.showFlip) {
-          wallFlags.push({ price: liveGexContext.staticWalls.flip, tag: `${prefix}FLIP`, bg: isLight ? '#f1f5f9' : '#1e293b', border: '#94a3b8', fg: isLight ? '#334155' : '#cbd5e1' });
+          wallFlags.push({ price: staticW.flip, tag: `${prefix}FLIP`, bg: isLight ? '#f1f5f9' : '#1e293b', border: '#94a3b8', fg: isLight ? '#334155' : '#cbd5e1' });
         }
       }
       if (effectiveGex15m) {
         const prefix = effectiveGexDaily ? '15M ' : '';
         if (gexLevelFilter.showCw) {
-          wallFlags.push({ price: liveGexContext.delayedWalls.cw, tag: `${prefix}CW`, bg: isLight ? '#ecfdf5' : '#064e3b', border: '#34d399', fg: isLight ? '#047857' : '#a7f3d0' });
+          wallFlags.push({ price: delayedW.cw, tag: `${prefix}CW`, bg: isLight ? '#ecfdf5' : '#064e3b', border: '#34d399', fg: isLight ? '#047857' : '#a7f3d0' });
         }
         if (gexLevelFilter.showPw) {
-          wallFlags.push({ price: liveGexContext.delayedWalls.pw, tag: `${prefix}PW`, bg: isLight ? '#fff1f2' : '#4c0519', border: '#fb7185', fg: isLight ? '#b91c1c' : '#fecdd3' });
+          wallFlags.push({ price: delayedW.pw, tag: `${prefix}PW`, bg: isLight ? '#fff1f2' : '#4c0519', border: '#fb7185', fg: isLight ? '#b91c1c' : '#fecdd3' });
         }
         if (gexLevelFilter.showFlip) {
-          wallFlags.push({ price: liveGexContext.delayedWalls.flip, tag: `${prefix}FLIP`, bg: isLight ? '#f5f3ff' : '#2e1065', border: '#a78bfa', fg: isLight ? '#6d28d9' : '#ddd6fe' });
+          wallFlags.push({ price: delayedW.flip, tag: `${prefix}FLIP`, bg: isLight ? '#f5f3ff' : '#2e1065', border: '#a78bfa', fg: isLight ? '#6d28d9' : '#ddd6fe' });
         }
+      }
+      const pushPeakDexFlags = (
+        rows: typeof sideProfiles.allDex15mRows,
+        prefix: string,
+        posBorder: string,
+        negBorder: string,
+      ) => {
+        let bestPos: { s: number; v: number } | null = null;
+        let bestNeg: { s: number; v: number } | null = null;
+        for (const e of rows) {
+          const v = e.row.dex;
+          if (!Number.isFinite(v)) continue;
+          if (v > 0 && gexLevelFilter.showDexPos && (!bestPos || v > bestPos.v)) bestPos = { s: e.row.nq_strike, v };
+          if (v < 0 && gexLevelFilter.showDexNeg && (!bestNeg || v < bestNeg.v)) bestNeg = { s: e.row.nq_strike, v };
+        }
+        if (bestPos) {
+          wallFlags.push({ price: bestPos.s, tag: `${prefix}+D`, bg: isLight ? '#f0f9ff' : '#0c4a6e', border: posBorder, fg: isLight ? '#0369a1' : '#bae6fd' });
+        }
+        if (bestNeg) {
+          wallFlags.push({ price: bestNeg.s, tag: `${prefix}-D`, bg: isLight ? '#faf5ff' : '#3b0764', border: negBorder, fg: isLight ? '#6d28d9' : '#e9d5ff' });
+        }
+      };
+      if (effectiveDex15m) {
+        pushPeakDexFlags(sideProfiles.allDex15mRows, effectiveDexDaily ? '15M ' : '', '#0ea5e9', '#c084fc');
+      }
+      if (effectiveDexDaily) {
+        pushPeakDexFlags(sideProfiles.allDexDailyRows, effectiveDex15m ? 'D ' : '', '#38bdf8', '#a855f7');
       }
       const drawnWallYs: number[] = spotY !== null ? [spotY] : [];
       for (const wf of wallFlags) {
@@ -9312,8 +9398,9 @@ export function OrderflowFootprintChart({
     showWallLines,
     activeButterflyPair,
     chartButterflyGrid,
+    hasButterflySync,
     wingHover?.cloudId,
-    wingHover?.nqStrike,
+    wingHover?.strikeKey,
     showGexZones,
     showDexZones,
     showGex15mWalls,
@@ -10121,9 +10208,9 @@ export function OrderflowFootprintChart({
           ? 'tpo'
           : showDomCol && layout.domEdgeW > 0 && x >= layout.domLeft && x <= layout.domRight
             ? 'dom'
-            : showGexDeltaCol && layout.dexWingW > 0 && x >= layout.dexZeroX - layout.dexWingW * 0.5 - 3 && x <= layout.dexZeroX + layout.dexWingW * 0.5 + 3
+            : showGexDeltaCol && gexVisible && layout.dexWingW > 0 && x >= layout.dexZeroX - layout.dexWingW * 0.5 - 3 && x <= layout.dexZeroX + layout.dexWingW * 0.5 + 3
               ? 'dex'
-              : showGexDeltaCol && layout.gexWingW > 0 && x >= layout.gexZeroX - layout.gexWingW * 0.5 - 3 && x <= layout.gexZeroX + layout.gexWingW * 0.5 + 3
+              : showGexDeltaCol && gexVisible && layout.gexWingW > 0 && x >= layout.gexZeroX - layout.gexWingW * 0.5 - 3 && x <= layout.gexZeroX + layout.gexWingW * 0.5 + 3
                 ? 'gex'
                 : inFixedVp
                   ? 'vp'
@@ -10163,10 +10250,13 @@ export function OrderflowFootprintChart({
         const callVal = isGex ? (typeof r.call_gex === 'number' ? r.call_gex : null) : (typeof r.call_dex === 'number' ? r.call_dex : null);
         const netVal = isGex ? r.gex : r.dex;
         const confPct = isGex ? (r.gex_confidence_pct ?? null) : (r.dex_confidence_pct ?? null);
-        const isCw = wingMeta.walls.cw !== null && Math.abs(r.nq_strike - wingMeta.walls.cw) <= chartButterflyGrid.wallTol;
-        const isPw = wingMeta.walls.pw !== null && Math.abs(r.nq_strike - wingMeta.walls.pw) <= chartButterflyGrid.wallTol;
+        const isCw = isGex && wingMeta.walls.cw !== null && Math.abs(r.nq_strike - wingMeta.walls.cw) <= chartButterflyGrid.wallTol;
+        const isPw = isGex && wingMeta.walls.pw !== null && Math.abs(r.nq_strike - wingMeta.walls.pw) <= chartButterflyGrid.wallTol;
+        const isPeakPosDex = !isGex && bestItem.strikeKey === wingMeta.peakPosDexKey;
+        const isPeakNegDex = !isGex && bestItem.strikeKey === wingMeta.peakNegDexKey;
         setWingHover({
           cloudId: wingMeta.id,
+          strikeKey: bestItem.strikeKey,
           label: wingMeta.meta.label,
           metric: wingMeta.meta.metric,
           strike: r.strike,
@@ -10179,7 +10269,9 @@ export function OrderflowFootprintChart({
           confPct,
           isCw,
           isPw,
-          isFlip: bestItem.strikeKey === wingMeta.flipKey,
+          isFlip: isGex && bestItem.strikeKey === wingMeta.flipKey,
+          isPeakPosDex,
+          isPeakNegDex,
           isSpot: bestItem.strikeKey === chartButterflyGrid.spotKey,
           x: e.clientX,
           y: e.clientY,
@@ -12179,8 +12271,8 @@ export function OrderflowFootprintChart({
                     ...(effectiveShowGex ? sideProfiles.gexOnlyZones.map((z) => ({ ...z, zType: 'GEX' as const })) : []),
                     ...(effectiveShowDex ? sideProfiles.dexOnlyZones.map((z) => ({ ...z, zType: 'DEX' as const })) : []),
                   ];
-                  const st = liveGexContext.staticWalls;
-                  const dl = liveGexContext.delayedWalls;
+                  const st = hasButterflySync ? liveGexContext.allStaticWalls : liveGexContext.staticWalls;
+                  const dl = hasButterflySync ? liveGexContext.allDelayedWalls : liveGexContext.delayedWalls;
                   return (
                     <div className="space-y-3 font-mono text-[11px]">
                       <div className="flex items-center justify-between">
@@ -12756,33 +12848,41 @@ export function OrderflowFootprintChart({
                           <span>Labels &amp; Axis Price Flags</span>
                           <input type="checkbox" checked={showWallLines} onChange={(e) => setShowWallLines(e.target.checked)} className="accent-emerald-500" />
                         </label>
-                        {allow15mFeed && (
-                          <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-300">
-                            <span>15m Delayed GEX Feed</span>
-                            <input
-                              type="checkbox"
-                              checked={effectiveGex15m}
-                              onChange={(e) => {
-                                if (e.target.checked) setShowGexZones(true);
-                                setShowGex15mWalls(e.target.checked);
-                              }}
-                              className="accent-emerald-500"
-                            />
-                          </label>
-                        )}
-                        {allowDailyFeed && (
-                          <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-300">
-                            <span>Daily Static GEX Feed</span>
-                            <input
-                              type="checkbox"
-                              checked={effectiveGexDaily}
-                              onChange={(e) => {
-                                if (e.target.checked) setShowGexZones(true);
-                                setShowGexDailyWalls(e.target.checked);
-                              }}
-                              className="accent-amber-500"
-                            />
-                          </label>
+                        {hasButterflySync ? (
+                          <div className="px-2 py-1 rounded border border-slate-700/60 bg-[#0b0e14] text-[9.5px] text-slate-400">
+                            Lines &amp; axis flags automatically match your 2 selected butterfly clouds.
+                          </div>
+                        ) : (
+                          <>
+                            {allow15mFeed && (
+                              <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-300">
+                                <span>15m Delayed GEX Feed</span>
+                                <input
+                                  type="checkbox"
+                                  checked={effectiveGex15m}
+                                  onChange={(e) => {
+                                    if (e.target.checked) setShowGexZones(true);
+                                    setShowGex15mWalls(e.target.checked);
+                                  }}
+                                  className="accent-emerald-500"
+                                />
+                              </label>
+                            )}
+                            {allowDailyFeed && (
+                              <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-300">
+                                <span>Daily Static GEX Feed</span>
+                                <input
+                                  type="checkbox"
+                                  checked={effectiveGexDaily}
+                                  onChange={(e) => {
+                                    if (e.target.checked) setShowGexZones(true);
+                                    setShowGexDailyWalls(e.target.checked);
+                                  }}
+                                  className="accent-amber-500"
+                                />
+                              </label>
+                            )}
+                          </>
                         )}
                         {allow15mFeed && (
                           <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
@@ -12845,7 +12945,7 @@ export function OrderflowFootprintChart({
                             )}
                           </div>
                         )}
-                        {allow15mFeed && (
+                        {!hasButterflySync && allow15mFeed && (
                           <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-300">
                             <span>15m DEX Walls (Dashed)</span>
                             <input
@@ -12859,7 +12959,7 @@ export function OrderflowFootprintChart({
                             />
                           </label>
                         )}
-                        {allowDailyFeed && (
+                        {!hasButterflySync && allowDailyFeed && (
                           <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-300">
                             <span>Daily Static DEX Walls (Solid)</span>
                             <input
@@ -14669,6 +14769,8 @@ export function OrderflowFootprintChart({
             {wingHover.isCw && <div className="text-[9.5px] text-emerald-400 font-semibold">Call Wall</div>}
             {wingHover.isPw && <div className="text-[9.5px] text-rose-400 font-semibold">Put Wall</div>}
             {wingHover.isFlip && <div className="text-[9.5px] text-amber-400 font-semibold">Gamma Flip</div>}
+            {wingHover.isPeakPosDex && <div className="text-[9.5px] text-sky-300 font-semibold">Peak +DEX</div>}
+            {wingHover.isPeakNegDex && <div className="text-[9.5px] text-purple-300 font-semibold">Peak -DEX</div>}
             {wingHover.isSpot && <div className="text-[9.5px] text-sky-400 font-semibold">Nearest to Spot</div>}
             {wingHover.putVal !== null && (
               <div className="flex justify-between gap-3">

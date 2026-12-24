@@ -160,9 +160,10 @@ function ExposureButterflyPanel({
           />
           {items.map((it) => {
             const isHov = hovered?.item.key === it.key;
-            const putW = it.putVal !== null && it.putVal < 0 ? toPct(it.putVal) : 0;
-            const callW = it.callVal !== null && it.callVal > 0 ? toPct(it.callVal) : 0;
-            const netW = toPct(it.netVal);
+            const minDrawVal = maxAbs * 0.001;
+            const putW = it.putVal !== null && it.putVal < -minDrawVal ? toPct(it.putVal) : 0;
+            const callW = it.callVal !== null && it.callVal > minDrawVal ? toPct(it.callVal) : 0;
+            const netW = Math.abs(it.netVal) > minDrawVal ? toPct(it.netVal) : 0;
             const netNeg = it.netVal < 0;
 
             return (
@@ -423,9 +424,9 @@ function buildButterflyItems(
       accPct: isGex ? (row.gex_confidence_pct ?? local.gexPct) : (row.dex_confidence_pct ?? local.dexPct),
       accReason: isGex ? (row.confidence_reason || local.gexReason) : local.dexReason,
       isSpot: key === spotRowKey,
-      isCw: feed.callWallNq !== null && Math.abs(row.nq_strike - feed.callWallNq) <= wallTol,
-      isPw: feed.putWallNq !== null && Math.abs(row.nq_strike - feed.putWallNq) <= wallTol,
-      isFlip: key === flipRowKey,
+      isCw: isGex && feed.callWallNq !== null && Math.abs(row.nq_strike - feed.callWallNq) <= wallTol,
+      isPw: isGex && feed.putWallNq !== null && Math.abs(row.nq_strike - feed.putWallNq) <= wallTol,
+      isFlip: isGex && key === flipRowKey,
     };
   });
 }
