@@ -4,6 +4,7 @@ import {
   getButterflyCloudMeta,
   type ButterflyCloudId,
   type ButterflyCloudPair,
+  type ButterflyCloudSlot,
 } from '../lib/butterflyCloudPrefs';
 
 function MiniButterflyGlyph({ seed }: { seed: number }) {
@@ -60,7 +61,11 @@ export function ButterflyCloudInlineSetup({ onConfirm, compact = false }: Butter
     });
   };
 
-  const canConfirm = selected.length === 2;
+  const handleConfirm = () => {
+    if (selected.length === 2) onConfirm([selected[0], selected[1]]);
+    else if (selected.length === 1) onConfirm([selected[0], 'none']);
+    else onConfirm(['none', 'none']);
+  };
 
   return (
     <div
@@ -70,10 +75,10 @@ export function ButterflyCloudInlineSetup({ onConfirm, compact = false }: Butter
     >
       <div className="text-center">
         <div className={`font-semibold tracking-tight text-slate-100 ${compact ? 'text-[12px]' : 'text-sm'}`}>
-          Select 2 Butterfly Clouds
+          Select Butterfly Clouds
         </div>
         <div className={`text-slate-400 mt-0.5 ${compact ? 'text-[9.5px]' : 'text-[11px]'}`}>
-          Pick any 2 to display here. Switch anytime.
+          Pick 1 or 2 clouds, or leave empty. Switch anytime.
         </div>
       </div>
 
@@ -117,7 +122,7 @@ export function ButterflyCloudInlineSetup({ onConfirm, compact = false }: Butter
       <div className="flex items-center justify-between gap-2 pt-0.5">
         <div className="flex items-center gap-1 text-[9.5px] font-mono text-slate-400 truncate">
           {selected.length === 0
-            ? '0 / 2 selected'
+            ? 'Empty (0 / 2)'
             : selected.map((id, i) => (
                 <span
                   key={id}
@@ -128,18 +133,26 @@ export function ButterflyCloudInlineSetup({ onConfirm, compact = false }: Butter
                 </span>
               ))}
         </div>
-        <button
-          type="button"
-          disabled={!canConfirm}
-          onClick={() => {
-            if (canConfirm) onConfirm([selected[0], selected[1]]);
-          }}
-          className={`shrink-0 rounded font-semibold transition-colors bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-35 disabled:cursor-not-allowed ${
-            compact ? 'px-2.5 py-1 text-[10px]' : 'px-3.5 py-1.5 text-[11px]'
-          }`}
-        >
-          {canConfirm ? 'Show' : `Pick ${2 - selected.length}`}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onConfirm(['none', 'none'])}
+            className={`rounded font-mono border border-[#263246] bg-[#111722] hover:border-slate-400 text-slate-300 hover:text-white transition-colors ${
+              compact ? 'px-2 py-1 text-[9.5px]' : 'px-2.5 py-1.5 text-[10.5px]'
+            }`}
+          >
+            Empty
+          </button>
+          <button
+            type="button"
+            onClick={handleConfirm}
+            className={`rounded font-semibold transition-colors bg-rose-600 hover:bg-rose-500 text-white ${
+              compact ? 'px-2.5 py-1 text-[10px]' : 'px-3.5 py-1.5 text-[11px]'
+            }`}
+          >
+            {selected.length === 2 ? 'Show 2' : selected.length === 1 ? 'Show 1' : 'Apply'}
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -158,9 +171,9 @@ export function ButterflyCloudSelectorInline({
 }: ButterflyCloudSelectorInlineProps) {
   const safeValue: ButterflyCloudPair = value || ['15m_gex', '15m_dex'];
 
-  const handlePick = (slot: 0 | 1, nextId: ButterflyCloudId) => {
+  const handlePick = (slot: 0 | 1, nextId: ButterflyCloudSlot) => {
     const other: 0 | 1 = slot === 0 ? 1 : 0;
-    if (safeValue[other] === nextId) {
+    if (nextId !== 'none' && safeValue[other] === nextId) {
       const swapped: ButterflyCloudPair = slot === 0 ? [nextId, safeValue[0]] : [safeValue[1], nextId];
       onChange(swapped);
       return;
@@ -169,28 +182,51 @@ export function ButterflyCloudSelectorInline({
     onChange(next);
   };
 
+  const handleSwap = () => {
+    if (safeValue[0] === safeValue[1]) return;
+    onChange([safeValue[1], safeValue[0]]);
+  };
+
   if (compact) {
     return (
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-1">
         <select
           value={safeValue[0]}
-          onChange={(e) => handlePick(0, e.target.value as ButterflyCloudId)}
+          onChange={(e) => handlePick(0, e.target.value as ButterflyCloudSlot)}
           aria-label="Butterfly Cloud 1"
-          className="px-1.5 py-0.5 rounded border border-purple-500/50 bg-[#0b0f17] text-[10px] font-mono text-purple-200 focus:outline-none focus:border-purple-400"
+          className={`px-1.5 py-0.5 rounded border bg-[#0b0f17] text-[10px] font-mono focus:outline-none ${
+            safeValue[0] === 'none'
+              ? 'border-[#1e2736] text-slate-400 focus:border-slate-500'
+              : 'border-purple-500/50 text-purple-200 focus:border-purple-400'
+          }`}
         >
+          <option value="none">Empty</option>
           {BUTTERFLY_CLOUD_OPTIONS.map((opt) => (
             <option key={opt.id} value={opt.id}>
               {opt.label}
             </option>
           ))}
         </select>
-        <span className="text-[10px] text-slate-500">+</span>
+        <button
+          type="button"
+          onClick={handleSwap}
+          title="Swap Wing 1 and Wing 2"
+          aria-label="Swap butterfly clouds"
+          className="px-1 py-0.5 rounded border border-[#1e2736] bg-[#0b0f17] text-[9.5px] text-slate-400 hover:text-slate-100 hover:border-slate-500 transition-colors"
+        >
+          ⇄
+        </button>
         <select
           value={safeValue[1]}
-          onChange={(e) => handlePick(1, e.target.value as ButterflyCloudId)}
+          onChange={(e) => handlePick(1, e.target.value as ButterflyCloudSlot)}
           aria-label="Butterfly Cloud 2"
-          className="px-1.5 py-0.5 rounded border border-amber-400/50 bg-[#0b0f17] text-[10px] font-mono text-amber-200 focus:outline-none focus:border-amber-300"
+          className={`px-1.5 py-0.5 rounded border bg-[#0b0f17] text-[10px] font-mono focus:outline-none ${
+            safeValue[1] === 'none'
+              ? 'border-[#1e2736] text-slate-400 focus:border-slate-500'
+              : 'border-amber-400/50 text-amber-200 focus:border-amber-300'
+          }`}
         >
+          <option value="none">Empty</option>
           {BUTTERFLY_CLOUD_OPTIONS.map((opt) => (
             <option key={opt.id} value={opt.id}>
               {opt.label}
@@ -202,36 +238,81 @@ export function ButterflyCloudSelectorInline({
   }
 
   return (
-    <div className="grid grid-cols-2 gap-1.5">
-      {BUTTERFLY_CLOUD_OPTIONS.map((opt) => {
-        const slotIdx = value ? value.indexOf(opt.id) : -1;
-        const active = slotIdx !== -1;
-        return (
-          <button
-            key={opt.id}
-            type="button"
-            onClick={() => {
-              if (!value) {
-                const other = opt.id === '15m_gex' ? '15m_dex' : '15m_gex';
-                onChange([opt.id, other]);
-                return;
-              }
-              if (active) return;
-              onChange([value[1], opt.id]);
-            }}
-            className={`px-2 py-1 rounded border text-[10px] font-mono flex items-center justify-between transition-colors ${
-              active
-                ? slotIdx === 0
-                  ? 'border-purple-500/70 bg-purple-500/20 text-purple-200 font-semibold'
-                  : 'border-amber-400/70 bg-amber-400/20 text-amber-200 font-semibold'
-                : 'border-[#1e2736] bg-[#0b0e14] text-slate-400 hover:text-slate-200 hover:border-slate-600'
+    <div className="space-y-1.5">
+      <div className="grid grid-cols-[1fr_auto_1fr] gap-1.5 items-end">
+        <label className="space-y-0.5">
+          <span className="block text-[9.5px] text-purple-300/90 font-mono">Wing 1 (Left)</span>
+          <select
+            value={safeValue[0]}
+            onChange={(e) => handlePick(0, e.target.value as ButterflyCloudSlot)}
+            aria-label="Butterfly Wing 1"
+            className={`w-full px-2 py-1 rounded border bg-[#0b0e14] text-[10.5px] font-mono focus:outline-none ${
+              safeValue[0] === 'none'
+                ? 'border-[#1e2736] text-slate-400 focus:border-slate-500'
+                : 'border-purple-500/60 text-purple-200 focus:border-purple-400'
             }`}
           >
-            <span>{opt.label}</span>
-            {active && <span className="text-[9px] opacity-85">#{slotIdx + 1}</span>}
-          </button>
-        );
-      })}
+            <option value="none">Empty</option>
+            {BUTTERFLY_CLOUD_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={handleSwap}
+          title="Swap Wing 1 and Wing 2"
+          aria-label="Swap butterfly wings"
+          className="px-2 py-1 rounded border border-[#1e2736] bg-[#111621] text-[10.5px] text-slate-300 hover:text-white hover:border-slate-500 transition-colors"
+        >
+          ⇄
+        </button>
+        <label className="space-y-0.5">
+          <span className="block text-[9.5px] text-amber-300/90 font-mono">Wing 2 (Right)</span>
+          <select
+            value={safeValue[1]}
+            onChange={(e) => handlePick(1, e.target.value as ButterflyCloudSlot)}
+            aria-label="Butterfly Wing 2"
+            className={`w-full px-2 py-1 rounded border bg-[#0b0e14] text-[10.5px] font-mono focus:outline-none ${
+              safeValue[1] === 'none'
+                ? 'border-[#1e2736] text-slate-400 focus:border-slate-500'
+                : 'border-amber-400/60 text-amber-200 focus:border-amber-300'
+            }`}
+          >
+            <option value="none">Empty</option>
+            {BUTTERFLY_CLOUD_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="flex items-center justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={() => onChange(['none', 'none'])}
+          className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-[9.5px] font-mono text-slate-400 hover:text-slate-100 hover:border-slate-500 transition-colors"
+        >
+          Set Both Empty
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange(['15m_gex', '15m_dex'])}
+          className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-[9.5px] font-mono text-slate-400 hover:text-emerald-200 hover:border-emerald-500/60 transition-colors"
+        >
+          15m Pair
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange(['daily_gex', 'daily_dex'])}
+          className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-[9.5px] font-mono text-slate-400 hover:text-amber-200 hover:border-amber-500/60 transition-colors"
+        >
+          Daily Pair
+        </button>
+      </div>
     </div>
   );
 }

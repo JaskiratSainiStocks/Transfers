@@ -342,7 +342,7 @@ export function MultiWorkspaceGrid({
       candlesInFlightRef.current[key] = true;
       try {
         const isDeep = forceDeep || !deepLoadedKeysRef.current[key];
-        const limit = isDeep ? 160 : 8;
+        const limit = isDeep ? 160 : 24;
         const params = new URLSearchParams({
           symbol,
           timeframe,

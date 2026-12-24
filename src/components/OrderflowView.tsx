@@ -15,6 +15,7 @@ import {
   type PublicSnapshot,
 } from '../lib/quantMath';
 import {
+  detectCandleIntegrityIssues,
   loadOrderflowCandlesFromIdb,
   mergeCandleSeries,
   saveOrderflowCandlesToIdb,
@@ -220,6 +221,7 @@ export function OrderflowView({
   timeframeRef.current = timeframe;
   const seenLiveTradeKeysRef = useRef<Set<string>>(new Set());
   const effectiveBucketSizeRef = useRef<number>(1);
+  const lastGapRepairMsRef = useRef<number>(0);
 
   useEffect(() => {
     setEndTs(null);
@@ -306,16 +308,17 @@ export function OrderflowView({
     };
   }, [symbol, timeframe, bucketStep, endTs]);
 
-  // Deep initial fetch (1000 bars) OR fast incremental live-edge sync (40 bars) merged into full buffer
+  // Deep initial fetch (240 bars) OR fast incremental live-edge sync (merged & reconciled into full buffer)
   const fetchCandles = useCallback(
-    async (isDeepLoad: boolean) => {
+    async (isDeepLoad: boolean, overrideLimit?: number) => {
       if (!orderflowAvailable) return;
       if (!isDeepLoad && inFlightRef.current) return;
       inFlightRef.current = true;
       const reqKey = `${symbol}|${timeframe}|${bucketStep}|${endTs ?? 'live'}`;
       try {
-        const fetchLimit = endTs !== null ? 360 : isDeepLoad ? 240 : Math.min(48, Math.max(candleLimitRef.current + 6, 28));
-        const focusArg = `&focus=${Math.min(Math.max(candleLimitRef.current, 12), 36)}`;
+        const baseLimit = endTs !== null ? 360 : isDeepLoad ? 240 : Math.min(96, Math.max(candleLimitRef.current + 16, 48));
+        const fetchLimit = overrideLimit ? Math.max(baseLimit, Math.min(480, overrideLimit)) : baseLimit;
+        const focusArg = `&focus=${Math.min(Math.max(candleLimitRef.current, 16), 48)}`;
         const url = `/api/orderflow/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&bucket=${bucketStep}&limit=${fetchLimit}${focusArg}${endTs !== null ? `&endTs=${endTs}` : ''}`;
         const res = await guardedFetch(url);
         if (!res || !res.ok) return;
@@ -380,8 +383,8 @@ export function OrderflowView({
                 h: nextHi,
                 l: nextLo,
                 c: nextClose,
-                v: prevSameBar ? Math.max(tail.v, prevSameBar.v) : tail.v,
-                n: prevSameBar ? Math.max(tail.n || 0, prevSameBar.n || 0) : tail.n,
+                v: isTailActive && prevSameBar ? Math.max(tail.v, prevSameBar.v) : tail.v,
+                n: isTailActive && prevSameBar ? Math.max(tail.n || 0, prevSameBar.n || 0) : tail.n,
               };
             }
             setCandles(nextMerged);
@@ -406,15 +409,68 @@ export function OrderflowView({
     void fetchCandles(true);
   }, [fetchCandles]);
 
-  // Authoritative REST exchange candle sync (10s while market is open; live ticks stream via SSE)
+  // Authoritative REST exchange candle sync (5s while market is open; live ticks stream via SSE)
   useEffect(() => {
     if (!autoRefresh || !marketOpen || !orderflowAvailable || endTs !== null) return;
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void fetchCandles(false);
-    }, 10_000);
+    }, 5_000);
     return () => clearInterval(timer);
   }, [autoRefresh, marketOpen, orderflowAvailable, endTs, fetchCandles]);
+
+  // Continuous candle/footprint/volume integrity watchdog + immediate catch-up on tab focus or reconnect
+  useEffect(() => {
+    if (!autoRefresh || !orderflowAvailable || endTs !== null) return;
+    const runIntegrityCheck = (forceTail = false) => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const nowMs = Date.now();
+      if (nowMs - lastGapRepairMsRef.current < 3_500) return;
+      const report = detectCandleIntegrityIssues(candlesRef.current, timeframe, symbol, marketOpenRef.current, nowMs, 120);
+      if (forceTail || report.needsTailRefresh || report.needsRangeResync) {
+        lastGapRepairMsRef.current = nowMs;
+        if (report.needsRangeResync && report.earliestGapEndTs !== null && candlesRef.current.length > 0) {
+          const tailT = candlesRef.current[candlesRef.current.length - 1].t;
+          const stepMs = Math.max(timeframe === '1s' ? 1000 : timeframe === '5s' ? 5000 : timeframe === '15s' ? 15000 : timeframe === '30s' ? 30000 : timeframe === '1m' ? 60000 : timeframe === '5m' ? 300000 : timeframe === '15m' ? 900000 : timeframe === '30m' ? 1800000 : timeframe === '1h' ? 3600000 : timeframe === '4h' ? 14400000 : 86400000, 1000);
+          const barsBack = Math.ceil((tailT - report.earliestGapEndTs) / stepMs) + 24;
+          if (barsBack <= 240) {
+            void fetchCandles(false, Math.max(64, barsBack));
+          } else if (!panUpgradeInFlightRef.current) {
+            // Repair older interior gap without hammering full history
+            panUpgradeInFlightRef.current = true;
+            const repairUrl = `/api/orderflow/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&bucket=${bucketStep}&limit=64&focus=36&endTs=${report.earliestGapEndTs + stepMs * 4}`;
+            void guardedFetch(repairUrl)
+              .then((res) => (res && res.ok ? res.json() : null))
+              .then((data) => {
+                if (data && Array.isArray(data.candles) && data.candles.length > 0) {
+                  setCandles((prev) => mergeCandleSeries(prev, data.candles, 6000, timeframe));
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                panUpgradeInFlightRef.current = false;
+              });
+          }
+        } else {
+          void fetchCandles(false, 64);
+        }
+      }
+    };
+    const watchdog = window.setInterval(() => runIntegrityCheck(false), 4_000);
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && !document.hidden) runIntegrityCheck(true);
+    };
+    const onOnline = () => runIntegrityCheck(true);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(watchdog);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [autoRefresh, orderflowAvailable, endTs, timeframe, symbol, bucketStep, fetchCandles]);
 
   // Event-driven real-time trade & bar-rollover reconciliation synchronized with live SSE ticks
   const reconcileLiveTradesAndBucket = useCallback(() => {
@@ -511,14 +567,23 @@ export function OrderflowView({
       }
       levelAdds.set(lvlPx, curLvl);
     }
-    if (seenLiveTradeKeysRef.current.size > 400) {
-      const keys = Array.from(seenLiveTradeKeysRef.current);
-      for (let k = 0; k < keys.length - 200; k++) {
-        seenLiveTradeKeysRef.current.delete(keys[k]);
+    if (seenLiveTradeKeysRef.current.size > 4000) {
+      const cutoffTs = bucketStart - 60_000;
+      for (const k of Array.from(seenLiveTradeKeysRef.current)) {
+        const tsPrefix = Number(k.slice(0, k.indexOf('|')));
+        if (!Number.isFinite(tsPrefix) || tsPrefix < cutoffTs) {
+          seenLiveTradeKeysRef.current.delete(k);
+        }
       }
     }
 
     const isLongCalTf = tf === '1d' || tf === '1w' || tf === '1M';
+    // If 1+ candles were skipped (e.g. tab sleep or brief disconnect), trigger immediate catch-up fetch instead of silently freezing!
+    if (!isLongCalTf && bucketStart - last.t > stepMs * 1.5 && now - lastGapRepairMsRef.current >= 2_500) {
+      lastGapRepairMsRef.current = now;
+      const missedBars = Math.min(240, Math.max(48, Math.ceil((bucketStart - last.t) / stepMs) + 16));
+      void fetchCandles(false, missedBars);
+    }
     const needsBucketRollover = !isLongCalTf && bucketStart > last.t && bucketStart - last.t <= stepMs * 1.5;
     const needsPricePatch =
       Math.abs(last.c - curSpot) > 1e-8 ||
@@ -648,7 +713,7 @@ export function OrderflowView({
       copy[copy.length - 1] = updatedTail;
       return copy;
     });
-  }, [autoRefresh, orderflowAvailable, endTs, bucketStep]);
+  }, [autoRefresh, orderflowAvailable, endTs, bucketStep, fetchCandles]);
 
   useEffect(() => {
     if (!marketOpen) return;

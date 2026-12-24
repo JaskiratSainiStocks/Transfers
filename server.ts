@@ -1264,7 +1264,9 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
   const anchorTarget = targetSpot || indexSpot;
   const emVol = anchorTarget > 0 && sc.vxnProxy > 0 ? anchorTarget * (sc.vxnProxy / 100) * Math.sqrt(1 / 252) : 0;
   const emStraddle = sc.emStraddleRatioPoints > 0 && ratio > 0 ? sc.emStraddleRatioPoints * ratio : 0;
-  const primaryEm = emStraddle > 0 ? emStraddle : emVol;
+  // Guard against ultra-short-DTE or illiquid/stale 0DTE quotes returning a tiny fraction of a 1-day move
+  const straddleIsSane = emStraddle > 0 && (emVol <= 0 || (emStraddle >= emVol * 0.35 && emStraddle <= emVol * 2.5));
+  const primaryEm = straddleIsSane ? emStraddle : emVol;
 
   const toTarget = (lvl: number) => {
     if (sc.gexUnderlying === spec.cboePrimary) {

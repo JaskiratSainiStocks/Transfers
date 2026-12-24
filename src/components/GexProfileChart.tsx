@@ -476,14 +476,14 @@ export function GexProfileChart({
   );
 
   const panel0Items = useMemo(() => {
-    if (!activePair) return [];
+    if (!activePair || activePair[0] === 'none') return [];
     const meta = getButterflyCloudMeta(activePair[0]);
     const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
     return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
   }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
 
   const panel1Items = useMemo(() => {
-    if (!activePair) return [];
+    if (!activePair || activePair[1] === 'none') return [];
     const meta = getButterflyCloudMeta(activePair[1]);
     const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
     return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
@@ -498,8 +498,10 @@ export function GexProfileChart({
     );
   }
 
-  const meta0 = activePair ? getButterflyCloudMeta(activePair[0]) : null;
-  const meta1 = activePair ? getButterflyCloudMeta(activePair[1]) : null;
+  const slot0 = activePair && activePair[0] !== 'none' ? activePair[0] : null;
+  const slot1 = activePair && activePair[1] !== 'none' ? activePair[1] : null;
+  const meta0 = slot0 ? getButterflyCloudMeta(slot0) : null;
+  const meta1 = slot1 ? getButterflyCloudMeta(slot1) : null;
   const hasSurface = (delayedData?.surface?.length || staticData?.surface?.length || surface.length) > 0;
 
   return (
@@ -560,30 +562,38 @@ export function GexProfileChart({
         </div>
       </div>
 
-      {/* Exactly 2 Butterfly Clouds Side-by-Side (or inline picker right in place when none selected) */}
+      {/* Butterfly Clouds (0, 1, or 2 active slots — or inline setup when unset) */}
       <div className="p-3 bg-[#0c1018]">
-        {!activePair || !meta0 || !meta1 ? (
+        {!activePair ? (
           <div className="py-6">
             <ButterflyCloudInlineSetup onConfirm={handlePairChange} />
           </div>
+        ) : !slot0 && !slot1 ? (
+          <div className="py-10 text-center text-xs font-mono text-slate-400">
+            Both butterfly slots are set to Empty. Pick a cloud in the dropdowns above to display it.
+          </div>
         ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-            <ExposureButterflyPanel
-              cloudId={activePair[0]}
-              symbolLabel={symbolLabel}
-              putLabel={meta0.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
-              callLabel={meta0.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
-              netLabel={meta0.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
-              items={panel0Items}
-            />
-            <ExposureButterflyPanel
-              cloudId={activePair[1]}
-              symbolLabel={symbolLabel}
-              putLabel={meta1.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
-              callLabel={meta1.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
-              netLabel={meta1.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
-              items={panel1Items}
-            />
+          <div className={`grid grid-cols-1 gap-3 ${slot0 && slot1 ? 'xl:grid-cols-2' : ''}`}>
+            {slot0 && meta0 && (
+              <ExposureButterflyPanel
+                cloudId={slot0}
+                symbolLabel={symbolLabel}
+                putLabel={meta0.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
+                callLabel={meta0.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
+                netLabel={meta0.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
+                items={panel0Items}
+              />
+            )}
+            {slot1 && meta1 && (
+              <ExposureButterflyPanel
+                cloudId={slot1}
+                symbolLabel={symbolLabel}
+                putLabel={meta1.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
+                callLabel={meta1.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
+                netLabel={meta1.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
+                items={panel1Items}
+              />
+            )}
           </div>
         )}
       </div>

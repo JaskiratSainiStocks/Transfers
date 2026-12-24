@@ -438,7 +438,7 @@ export function HistoricalGexPanel({
               <span className="text-slate-700 dark:text-slate-200">Spot {fmtPx(activePoint.spot)}</span>
               <span className="text-amber-400">
                 VIX {activePoint.vix > 0 ? activePoint.vix.toFixed(2) : '—'}
-                {activePoint.vxn > 0 ? ` · VXN ${activePoint.vxn.toFixed(2)}` : ''}
+                {activePoint.vxn > 0 ? ` · ${symbol === 'NQ' ? 'VXN' : 'IV'} ${activePoint.vxn.toFixed(2)}` : ''}
                 {activePoint.vvix > 0 ? ` · VVIX ${activePoint.vvix.toFixed(1)}` : ''}
               </span>
               <span className="text-slate-500 dark:text-slate-400">

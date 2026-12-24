@@ -1,5 +1,6 @@
 export type ButterflyCloudId = '15m_gex' | '15m_dex' | 'daily_gex' | 'daily_dex';
-export type ButterflyCloudPair = [ButterflyCloudId, ButterflyCloudId];
+export type ButterflyCloudSlot = ButterflyCloudId | 'none';
+export type ButterflyCloudPair = [ButterflyCloudSlot, ButterflyCloudSlot];
 
 export interface ButterflyCloudOption {
   id: ButterflyCloudId;
@@ -52,12 +53,25 @@ export function isButterflyCloudId(val: unknown): val is ButterflyCloudId {
   return val === '15m_gex' || val === '15m_dex' || val === 'daily_gex' || val === 'daily_dex';
 }
 
+export function isButterflyCloudSlot(val: unknown): val is ButterflyCloudSlot {
+  return val === 'none' || isButterflyCloudId(val);
+}
+
 export function sanitizeButterflyPair(val: unknown): ButterflyCloudPair | null {
   if (!Array.isArray(val) || val.length !== 2) return null;
   const a = val[0];
   const b = val[1];
-  if (!isButterflyCloudId(a) || !isButterflyCloudId(b) || a === b) return null;
+  if (!isButterflyCloudSlot(a) || !isButterflyCloudSlot(b)) return null;
+  if (a !== 'none' && a === b) return null;
   return [a, b];
+}
+
+export function getActiveCloudIds(pair: ButterflyCloudPair | null): ButterflyCloudId[] {
+  if (!pair) return [];
+  const out: ButterflyCloudId[] = [];
+  if (pair[0] !== 'none') out.push(pair[0]);
+  if (pair[1] !== 'none' && pair[1] !== pair[0]) out.push(pair[1]);
+  return out;
 }
 
 export function readLocalButterflyPair(): ButterflyCloudPair | null {

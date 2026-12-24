@@ -180,17 +180,25 @@ export function mergeCandleSeries(
         levels: prev.levels,
       });
     } else if (isActiveLiveTail && prev) {
-      const mergedV = Math.max(norm.v, prev.v);
-      const usePrevLevels = norm.levels.length === 0 && prev.levels.length > 0;
+      const trustIncomingFootprint =
+        norm.levels.length > 0 &&
+        (norm.levels.length >= prev.levels.length ||
+          (norm.isExactFootprint && !prev.isExactFootprint) ||
+          norm.v >= prev.v * 0.99);
+      const usePrevLevels = !trustIncomingFootprint && prev.levels.length > 0;
+      const mergedV =
+        trustIncomingFootprint && norm.isExactFootprint && !prev.isExactFootprint
+          ? norm.v
+          : Math.max(norm.v, prev.v);
       map.set(st, {
         ...norm,
         h: Math.max(norm.h, prev.h),
         l: Math.min(norm.l, prev.l),
         v: mergedV,
         n: Math.max(norm.n || 0, prev.n || 0),
-        delta: norm.v >= prev.v && norm.levels.length > 0 ? norm.delta : prev.delta,
-        bidVol: norm.v >= prev.v && norm.levels.length > 0 ? norm.bidVol : prev.bidVol,
-        askVol: norm.v >= prev.v && norm.levels.length > 0 ? norm.askVol : prev.askVol,
+        delta: trustIncomingFootprint ? norm.delta : prev.delta,
+        bidVol: trustIncomingFootprint ? norm.bidVol : prev.bidVol,
+        askVol: trustIncomingFootprint ? norm.askVol : prev.askVol,
         pocPrice: usePrevLevels ? prev.pocPrice : norm.pocPrice,
         isExactFootprint: norm.isExactFootprint || prev.isExactFootprint,
         levels: usePrevLevels ? prev.levels : norm.levels,
@@ -201,8 +209,9 @@ export function mergeCandleSeries(
       prev.h === norm.h &&
       prev.l === norm.l &&
       prev.c === norm.c &&
-      prev.v >= norm.v &&
-      prev.levels.length >= norm.levels.length
+      prev.v === norm.v &&
+      prev.levels.length === norm.levels.length &&
+      (prev.isExactFootprint || !norm.isExactFootprint)
     ) {
       continue;
     } else {
@@ -214,6 +223,121 @@ export function mergeCandleSeries(
     .slice(-maxBars);
   return out;
 }
+
+export interface CandleIntegrityReport {
+  hasGap: boolean;
+  gapCount: number;
+  missingFootprintCount: number;
+  zeroVolCount: number;
+  isTailStale: boolean;
+  earliestGapEndTs: number | null;
+  needsTailRefresh: boolean;
+  needsRangeResync: boolean;
+}
+
+function isExpectedFuturesBreak(prevTs: number, curTs: number, isCrypto: boolean): boolean {
+  if (isCrypto) return false;
+  const gapMs = curTs - prevTs;
+  // Normal CME daily maintenance halt (17:00-18:00 ET, ~1h) or weekend close (~49h)
+  if (gapMs >= 50 * 60_000 && gapMs <= 90 * 60_000) {
+    try {
+      const hr = Number(
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/New_York',
+          hour: 'numeric',
+          hour12: false,
+        }).format(new Date(prevTs + 10 * 60_000)),
+      ) % 24;
+      if (hr === 16 || hr === 17) return true;
+    } catch {
+      return false;
+    }
+  }
+  if (gapMs >= 44 * 3_600_000 && gapMs <= 76 * 3_600_000) return true;
+  return false;
+}
+
+/**
+ * Continuously inspects recent candles for timestamp gaps (skipped candles),
+ * zero-volume placeholders, missing footprints, or a stale live tail bar.
+ */
+export function detectCandleIntegrityIssues(
+  candles: OrderflowCandle[],
+  timeframe: OrderflowTimeframe,
+  symbol: string,
+  marketOpen: boolean,
+  nowMs = Date.now(),
+  lookbackBars = 120,
+): CandleIntegrityReport {
+  const stepMs = TF_SNAP_MS[timeframe] || 60_000;
+  const empty: CandleIntegrityReport = {
+    hasGap: false,
+    gapCount: 0,
+    missingFootprintCount: 0,
+    zeroVolCount: 0,
+    isTailStale: false,
+    earliestGapEndTs: null,
+    needsTailRefresh: false,
+    needsRangeResync: false,
+  };
+  if (!candles.length) {
+    return { ...empty, isTailStale: marketOpen, needsTailRefresh: marketOpen, needsRangeResync: marketOpen };
+  }
+  const uSym = String(symbol || '').toUpperCase();
+  const isCrypto = uSym === 'BTC' || uSym === 'ETH' || uSym === 'SOL';
+  const isLongCal = timeframe === '1d' || timeframe === '1w' || timeframe === '1M';
+  const startIdx = Math.max(0, candles.length - lookbackBars);
+  let gapCount = 0;
+  let missingFootprintCount = 0;
+  let zeroVolCount = 0;
+  let earliestGapEndTs: number | null = null;
+  let hasAnyFootprint = false;
+  let hasAnyVolume = false;
+
+  for (let i = startIdx; i < candles.length; i++) {
+    const c = candles[i];
+    if (c.levels && c.levels.length > 0) hasAnyFootprint = true;
+    if ((c.v || 0) > 0) hasAnyVolume = true;
+  }
+
+  for (let i = startIdx; i < candles.length; i++) {
+    const c = candles[i];
+    if (i > startIdx && !isLongCal) {
+      const prev = candles[i - 1];
+      const dt = c.t - prev.t;
+      if (dt > stepMs * 1.45 && !isExpectedFuturesBreak(prev.t, c.t, isCrypto)) {
+        gapCount += 1;
+        if (earliestGapEndTs === null) earliestGapEndTs = c.t;
+      }
+    }
+    const isTail = i === candles.length - 1;
+    if (!isTail && hasAnyVolume && (c.v || 0) <= 0) {
+      zeroVolCount += 1;
+      if (earliestGapEndTs === null) earliestGapEndTs = c.T || c.t + stepMs;
+    }
+    if (!isTail && hasAnyFootprint && (!Array.isArray(c.levels) || c.levels.length === 0)) {
+      missingFootprintCount += 1;
+      if (earliestGapEndTs === null) earliestGapEndTs = c.T || c.t + stepMs;
+    }
+  }
+
+  const tail = candles[candles.length - 1];
+  const tailEnd = tail.T || tail.t + stepMs;
+  const staleGraceMs = isLongCal ? 6 * 3_600_000 : Math.max(stepMs * 1.25, 12_000);
+  const isTailStale = marketOpen && nowMs - tailEnd > staleGraceMs;
+
+  return {
+    hasGap: gapCount > 0,
+    gapCount,
+    missingFootprintCount,
+    zeroVolCount,
+    isTailStale,
+    earliestGapEndTs,
+    needsTailRefresh: isTailStale || gapCount > 0 || zeroVolCount > 0,
+    needsRangeResync: gapCount > 0 || missingFootprintCount > 0 || zeroVolCount > 0,
+  };
+}
+
 
 export async function saveOrderflowCandlesToIdb(
   symbol: string,
