@@ -13,6 +13,7 @@ import {
   type TradeSnapshotContext,
 } from '../lib/quantMath';
 import { getFuturesSessionDayKey } from './chart/chartTimeAndSession';
+import { inspectPineV5V6Script, runPineV5V6Backtest } from '../lib/pineV5V6Engine';
 
 export type StructuralTpTarget =
   | 'NONE'
@@ -901,12 +902,13 @@ export function extractRulesFromPineCode(
   const shortConditions = shortExpr ? splitTopAnd(shortExpr) : fallback?.shortConditions || [];
 
   if (!pineCode.trim()) {
-    warnings.push('Paste PineScript v5 strategy code or generate one via the AI Strategy Creator.');
+    warnings.push('Paste a PineScript v5 or v6 strategy script to run a backtest.');
   } else {
     if (longConditions.length === 0 && shortConditions.length === 0) {
-      warnings.push(
-        'No entry triggers detected. Define `longCond = ...` / `shortCond = ...` or `if (<cond>) strategy.entry(..., strategy.long)`.',
-      );
+      const meta = inspectPineV5V6Script(pineCode);
+      if (!meta.isValid) {
+        warnings.push('No strategy.entry(...) call detected.');
+      }
     }
     if (stopLossPct === null && stopLossTicks === null) {
       warnings.push('No Stop Loss detected in PineScript (`stopLossTicks` or `stopLossPct`); using 0.60% safety SL.');
@@ -1341,6 +1343,52 @@ export function runPineScriptAutoBacktest(params: {
   } = params;
 
   const parsed = extractRulesFromPineCode(pineCode);
+  const pineExec = runPineV5V6Backtest({
+    symbol,
+    timeframe,
+    startDate,
+    endDate,
+    candles,
+    pointMultiplier,
+    pineCode,
+    greeksLookup: (ts) => resolveGreekProfileAtTimestamp(ts, greeksTimeline, intradayGexFrames),
+  });
+  if (pineExec.meta.isValid) {
+    const resolvedTitle = (runName && runName.trim()) || pineExec.meta.strategyTitle;
+    const effCapital = pineExec.meta.initialCapital > 0 ? pineExec.meta.initialCapital : initialCapital;
+    const result = summarizeRunFromTrades({
+      id: `auto_${Date.now()}`,
+      name: `${resolvedTitle} (v${pineExec.meta.pineVersion})`,
+      mode: 'auto_pinescript',
+      symbol,
+      timeframe,
+      startDate,
+      endDate,
+      initialCapital: effCapital,
+      trades: pineExec.trades,
+      pineCode,
+      htfTimeframe: 'none',
+      stressConfig: {
+        spreadTicks: 0,
+        slippageTicks: pineExec.meta.slippageTicks,
+        commissionPerSide: pineExec.meta.commissionValue,
+      },
+      indicatorSeries: pineExec.indicatorSeries,
+    });
+    return {
+      result,
+      markers: pineExec.markers,
+      parsed: {
+        ...parsed,
+        strategyTitle: pineExec.meta.strategyTitle,
+        parsedQty: pineExec.meta.defaultQtyValue,
+        isValid: true,
+        warnings: pineExec.meta.warnings,
+      },
+      debugBars: [],
+    };
+  }
+
   const resolvedName = (runName && runName.trim()) || parsed.strategyTitle;
   const rawQty = parsed.parsedQty !== null ? parsed.parsedQty : qty;
   const activeQty =

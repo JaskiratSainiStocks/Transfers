@@ -25,13 +25,16 @@ import {
   fetchBinanceMonthly1mZip,
   fetchBinanceRestKlines,
   fetchOkxCandles,
+  listCachedBinanceAggDays,
   loadCachedBinanceAggTicksInRange,
 } from './historicalArchive.ts';
 import {
+  listCachedDukascopyDays,
   loadDukascopy1mBarsInRange,
   loadDukascopyTicksInRange,
 } from './dukascopyTicks.ts';
 import {
+  listCachedAlpacaOrderflowDays,
   loadAlpacaOrderflow1mBarsInRange,
   loadAlpacaOrderflowTicksInRange,
 } from './alpacaOrderflow.ts';
@@ -2094,7 +2097,19 @@ export class HyperliquidInstrumentFeed {
       const tfMsArch = TF_MS[tf] || 60_000;
       const archStart = Math.max(0, targetEnd - Math.max(limit + 60, 240) * tfMsArch);
       if (ageDays > maxAllowed || maxAllowed === 0) {
-        const dukaBars1m = loadDukascopy1mBarsInRange(tickerSym, archStart, targetEnd);
+        const futuresPriceByDate = new Map<string, number>();
+        const dailyLocal = this.getLocalBarsMap('1d');
+        for (const bar of dailyLocal.values()) {
+          if (bar.c > 0) {
+            futuresPriceByDate.set(tsToIsoDate(bar.t), bar.c);
+          }
+        }
+        const dukaBars1m = loadDukascopy1mBarsInRange(
+          tickerSym,
+          archStart,
+          targetEnd,
+          futuresPriceByDate.size > 0 ? futuresPriceByDate : undefined,
+        );
         if (dukaBars1m.length > 0) {
           const resampled = tf === '1m' ? dukaBars1m : this.aggregate1mBars(dukaBars1m, tf);
           return { bars: resampled, sourceLabel: `Dukascopy Tick Proxy (${tickerSym} ${tf})` };
@@ -3969,15 +3984,60 @@ export class HyperliquidInstrumentFeed {
     const spanHours =
       tickCount >= 2 ? Number(((latestTick - earliestTick) / 3_600_000).toFixed(2)) : 0;
 
+    const tickerSym = resolveTickerFromCoinKey(this.coin);
+    const dukaDays =
+      tickerSym && (tickerSym === 'NQ' || tickerSym === 'ES' || tickerSym === 'GC')
+        ? listCachedDukascopyDays(tickerSym)
+        : [];
+    const binanceAggDays =
+      tickerSym && (tickerSym === 'BTC' || tickerSym === 'GC')
+        ? listCachedBinanceAggDays(tickerSym)
+        : [];
+    const alpacaDays =
+      tickerSym && (tickerSym === 'NQ' || tickerSym === 'ES' || tickerSym === 'GC')
+        ? listCachedAlpacaOrderflowDays(tickerSym)
+        : [];
+    const archivedDaySet = new Set<string>([...dukaDays, ...binanceAggDays, ...alpacaDays]);
+    const sortedArchivedDays = [...archivedDaySet].sort();
+    const earliestArchiveTs = sortedArchivedDays.length > 0 ? Date.parse(`${sortedArchivedDays[0]}T00:00:00Z`) : 0;
+    const latestArchiveTs =
+      sortedArchivedDays.length > 0
+        ? Date.parse(`${sortedArchivedDays[sortedArchivedDays.length - 1]}T23:59:59Z`)
+        : 0;
+
+    const mergedEarliestTs =
+      earliestTick > 0 && earliestArchiveTs > 0
+        ? Math.min(earliestTick, earliestArchiveTs)
+        : earliestTick || earliestArchiveTs;
+    const mergedLatestTs = Math.max(latestTick, latestArchiveTs);
+    const mergedSpanHours =
+      mergedEarliestTs > 0 && mergedLatestTs > mergedEarliestTs
+        ? Number(((mergedLatestTs - mergedEarliestTs) / 3_600_000).toFixed(2))
+        : spanHours;
+
+    const archiveParts: string[] = [];
+    if (dukaDays.length > 0) archiveParts.push(`Dukascopy ${dukaDays.length}d`);
+    if (binanceAggDays.length > 0) archiveParts.push(`Binance aggTrades ${binanceAggDays.length}d`);
+    if (alpacaDays.length > 0) archiveParts.push(`Alpaca IEX ${alpacaDays.length}d`);
+
+    const archiveNote =
+      archiveParts.length > 0
+        ? `${archiveParts.join(' · ')} + live stream`
+        : binancePair
+          ? `Binance ${binancePair} live WS aggTrades + archive`
+          : `CME ${yahooSymbol} live stream + 1m–1M archive`;
+
     return {
       orderflow_ticks: {
         count: tickCount,
-        earliest_iso: earliestTick > 0 ? new Date(earliestTick).toISOString() : null,
-        latest_iso: latestTick > 0 ? new Date(latestTick).toISOString() : null,
-        span_hours: spanHours,
-        archive_note: binancePair
-          ? `Binance ${binancePair} live WS aggTrades + archive`
-          : `CME ${yahooSymbol} live stream + 1m–1M archive`,
+        archived_tick_days: sortedArchivedDays.length,
+        dukascopy_days: dukaDays.length,
+        binance_agg_days: binanceAggDays.length,
+        alpaca_days: alpacaDays.length,
+        earliest_iso: mergedEarliestTs > 0 ? new Date(mergedEarliestTs).toISOString() : null,
+        latest_iso: mergedLatestTs > 0 ? new Date(mergedLatestTs).toISOString() : null,
+        span_hours: mergedSpanHours,
+        archive_note: archiveNote,
       },
       candles: {
         source: binancePair ? `Binance ${binancePair}` : `CME Globex (${yahooSymbol})`,
@@ -3986,7 +4046,7 @@ export class HyperliquidInstrumentFeed {
         latest_iso: latestBarTs > 0 ? new Date(latestBarTs).toISOString() : null,
         horizon_note: binancePair
           ? 'Binance Vision 1m–1d + daily aggTrades ZIPs back to 2017 (zero API key)'
-          : 'Yahoo: 1m 7d · 5m–30m 58d · 1h–4h 725d (2y) · 1d 26y+ (2000–Present)',
+          : 'Yahoo: 1m 7d · 5m–30m 58d · 1h–4h 725d (2y) · 1d 26y+ + Dukascopy ticks back to 2003–2013',
         by_tf: byTf,
       },
     };

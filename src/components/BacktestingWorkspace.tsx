@@ -32,8 +32,6 @@ import {
 } from 'lucide-react';
 import {
   getTickSize,
-  type AiRunReview,
-  type AiTradeReviewItem,
   type BacktestAvailabilityResponse,
   type BacktestChartMarker,
   type BacktestRunResult,
@@ -75,6 +73,7 @@ import {
   parsePineHeader,
   savePineIndicators,
 } from '../lib/pineV5Engine';
+import { inspectPineV5V6Script } from '../lib/pineV5V6Engine';
 import {
   OrderflowFootprintChart,
   type ChartDrawing,
@@ -406,12 +405,11 @@ function loadStoredRuns(): BacktestRunResult[] {
   }
 }
 
-export type BacktestSubTab = 'manual' | 'ai_pine' | 'auto_pine' | 'results' | 'monte_carlo' | 'walk_forward';
+export type BacktestSubTab = 'manual' | 'auto_pine' | 'results' | 'monte_carlo' | 'walk_forward';
 
 interface BacktestingWorkspaceProps {
   symbol: string;
   onSymbolChange?: (symbol: string) => void;
-  onOpenAiSettings?: () => void;
   cloudRuns?: BacktestRunResult[];
   onSaveRunToCloud?: (run: BacktestRunResult) => void;
   onDeleteRunFromCloud?: (runId: string) => void;
@@ -422,31 +420,6 @@ interface BacktestingWorkspaceProps {
   onCloudPrefsChange?: (prefs: Record<string, unknown>) => void;
   timezone?: ChartTimezone;
   onTimezoneChange?: (tz: ChartTimezone) => void;
-}
-
-interface AiChatMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  missingQuestions?: string[];
-  quickSuggestions?: string[];
-}
-
-interface AiPineResponse {
-  status: 'needs_info' | 'ready';
-  assistantMessage: string;
-  missingQuestions: string[];
-  quickSuggestions: string[];
-  name: string;
-  summary: string;
-  pineCode: string;
-  longConditions: string[];
-  shortConditions: string[];
-  tpTarget?: string;
-  stopLossPct: number;
-  takeProfitPct: number;
-  stopLossTicks: number;
-  takeProfitTicks: number;
 }
 
 const BT_TIMEFRAMES: OrderflowTimeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M'];
@@ -518,7 +491,6 @@ function fmtSignedDollars(v: number): string {
 export function BacktestingWorkspace({
   symbol,
   onSymbolChange,
-  onOpenAiSettings,
   cloudRuns,
   onSaveRunToCloud,
   onDeleteRunFromCloud,
@@ -531,31 +503,6 @@ export function BacktestingWorkspace({
   onTimezoneChange,
 }: BacktestingWorkspaceProps) {
   const [subTab, setSubTab] = useState<BacktestSubTab>('manual');
-  const [aiProvidersStatus, setAiProvidersStatus] = useState<{
-    anyConfigured: boolean;
-    defaultProvider: string | null;
-    configured: { gemini: boolean; openai: boolean; anthropic: boolean };
-  } | null>(null);
-  const [aiNeedsKeyAlert, setAiNeedsKeyAlert] = useState<boolean>(false);
-  const getPreferredAiProvider = () => {
-    try {
-      return localStorage.getItem('deepgex_ai_provider_v1') || 'auto';
-    } catch {
-      return 'auto';
-    }
-  };
-  useEffect(() => {
-    let active = true;
-    fetch('/api/ai/providers-status')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (active && data) setAiProvidersStatus(data);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [subTab]);
 
   // Availability & Session State
   const [availability, setAvailability] = useState<BacktestAvailabilityResponse | null>(null);
@@ -668,21 +615,16 @@ export function BacktestingWorkspace({
   const [ruleBuilderOpen, setRuleBuilderOpen] = useState<boolean>(false);
   const [ruleBuilderSide, setRuleBuilderSide] = useState<'LONG' | 'SHORT'>('LONG');
 
-  // Smart Conversational AI PineScript Creator State
-  const [aiInput, setAiInput] = useState<string>('');
-  const [aiMessages, setAiMessages] = useState<AiChatMessage[]>([]);
-  const [aiGenerating, setAiGenerating] = useState<boolean>(false);
-  const [aiError, setAiError] = useState<string>('');
-  const [aiDraft, setAiDraft] = useState<AiPineResponse | null>(null);
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
-
-  // Pure PineScript Code Auto Backtest State (no preset strategy)
+  // PineScript v5/v6 Auto Backtest State (mandatory date range only)
   const [pineName, setPineName] = useState<string>('');
   const [pineCode, setPineCode] = useState<string>('');
+  const [autoStartDate, setAutoStartDate] = useState<string>('');
+  const [autoEndDate, setAutoEndDate] = useState<string>('');
+  const [autoRunning, setAutoRunning] = useState<boolean>(false);
   const [autoMarkers, setAutoMarkers] = useState<BacktestChartMarker[]>([]);
   const [autoError, setAutoError] = useState<string>('');
 
-  // Shared Backtest Results Ledger, AI Coach, Replay Modal & Comparison State
+  // Shared Backtest Results Ledger, Replay Modal & Comparison State
   const [runs, setRuns] = useState<BacktestRunResult[]>(() => loadStoredRuns());
   const [activeRunId, setActiveRunId] = useState<string>(() => loadStoredRuns()[0]?.id || '');
   const [mcIterations, setMcIterations] = useState<1000 | 2000 | 5000 | 10000>(10000);
@@ -691,9 +633,6 @@ export function BacktestingWorkspace({
   const [mcComputing, setMcComputing] = useState<boolean>(false);
   const [stressCurve, setStressCurve] = useState<{ runId: string; rows: SlippageStressPoint[] } | null>(null);
   const [sensitivityGrid, setSensitivityGrid] = useState<{ runId: string; cells: ParameterSensitivityCell[] } | null>(null);
-  const [aiReviewLoading, setAiReviewLoading] = useState<boolean>(false);
-  const [aiReviewError, setAiReviewError] = useState<string>('');
-  const [expandedTradeReviewId, setExpandedTradeReviewId] = useState<string | null>(null);
   const [compareRunIds, setCompareRunIds] = useState<string[]>([]);
   const [replayModalState, setReplayModalState] = useState<{
     trade: BacktestTrade;
@@ -749,7 +688,7 @@ export function BacktestingWorkspace({
       for (const cr of cloudRuns) {
         if (!cr?.id) continue;
         const cur = byId.get(cr.id);
-        if (!cur || cur.trades.length !== cr.trades.length || Boolean(cur.aiReview) !== Boolean(cr.aiReview)) {
+        if (!cur || cur.trades.length !== cr.trades.length) {
           byId.set(cr.id, cr);
           changed = true;
         }
@@ -760,12 +699,7 @@ export function BacktestingWorkspace({
   }, [cloudRuns]);
 
   const parsedPinePreview = useMemo(() => extractRulesFromPineCode(pineCode), [pineCode]);
-
-  useEffect(() => {
-    if (chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
-    }
-  }, [aiMessages, aiGenerating]);
+  const pineV5V6Meta = useMemo(() => inspectPineV5V6Script(pineCode), [pineCode]);
 
   // Fetch verified available days whenever symbol changes
   useEffect(() => {
@@ -1574,129 +1508,80 @@ export function BacktestingWorkspace({
     onSaveRunToCloud?.(run);
   };
 
-  // ==================== SMART MULTI-TURN AI STRATEGY CREATOR ====================
-  const sendAiMessage = async (textOverride?: string) => {
-    const text = (textOverride ?? aiInput).trim();
-    if (!text || aiGenerating) return;
-    const userMsg: AiChatMessage = {
-      id: `u_${Date.now()}`,
-      role: 'user',
-      content: text,
-    };
-    const nextHistory = [...aiMessages, userMsg];
-    setAiMessages(nextHistory);
-    if (!textOverride) setAiInput('');
-    setAiGenerating(true);
-    setAiError('');
-
-    try {
-      const res = await fetch('/api/ai/pinescript', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
-          symbol,
-          timeframe,
-          provider: getPreferredAiProvider(),
-        }),
-      });
-      const data: AiPineResponse & { error?: string; needsAiKey?: boolean } = await res.json();
-      if (!res.ok) {
-        if (data.needsAiKey || res.status === 503) setAiNeedsKeyAlert(true);
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      setAiNeedsKeyAlert(false);
-
-      const assistantMsg: AiChatMessage = {
-        id: `a_${Date.now()}`,
-        role: 'assistant',
-        content: data.assistantMessage || data.summary || 'Parameters reviewed.',
-        missingQuestions: data.status === 'needs_info' ? data.missingQuestions : undefined,
-        quickSuggestions: data.status === 'needs_info' ? data.quickSuggestions : undefined,
-      };
-      setAiMessages((prev) => [...prev, assistantMsg]);
-
-      if (data.status === 'ready' && data.pineCode?.trim()) {
-        setAiDraft(data);
-      }
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'AI Strategy Architect request failed');
-    } finally {
-      setAiGenerating(false);
-    }
-  };
-
-  const resetAiConversation = () => {
-    setAiMessages([]);
-    setAiDraft(null);
-    setAiError('');
-    setAiInput('');
-  };
-
-  // ==================== PURE PINESCRIPT CODE AUTO BACKTEST ====================
+  // ==================== PINESCRIPT v5 / v6 AUTO BACKTEST ====================
   const handleRunAutoBacktest = async (codeOverride?: string, nameOverride?: string) => {
     const codeToRun = (codeOverride ?? pineCode).trim();
     setAutoError('');
+
+    if (!autoStartDate || !autoEndDate) {
+      setAutoError('Please enter both a Start Date and an End Date before running a backtest.');
+      return;
+    }
+    if (autoStartDate > autoEndDate) {
+      setAutoError('Start Date must be on or before End Date.');
+      return;
+    }
     if (!codeToRun) {
-      setAutoError('Paste PineScript v5 strategy code first, or create one using the AI PineScript Creator.');
+      setAutoError('Paste a PineScript v5 or v6 strategy script first.');
       return;
     }
 
-    const parsedCheck = extractRulesFromPineCode(codeToRun);
-    if (!parsedCheck.isValid) {
-      setAutoError(parsedCheck.warnings[0] || 'Could not detect entry rules in your PineScript code.');
+    const meta = inspectPineV5V6Script(codeToRun);
+    if (!meta.isValid) {
+      setAutoError(meta.warnings[0] || 'No strategy.entry(...) call detected in your PineScript code.');
       return;
     }
 
-    let activeSession = session;
-    if (
-      !activeSession ||
-      activeSession.symbol !== symbol ||
-      activeSession.timeframe !== timeframe ||
-      activeSession.start_date !== startDate ||
-      activeSession.end_date !== endDate
-    ) {
-      activeSession = await loadBacktestSession(startDate, endDate);
+    setAutoRunning(true);
+    try {
+      const url = `/api/backtest/session?symbol=${encodeURIComponent(symbol)}&start=${encodeURIComponent(autoStartDate)}&end=${encodeURIComponent(autoEndDate)}&timeframe=${encodeURIComponent(timeframe)}&bucket=${bucketStep}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load session data (HTTP ${res.status})`);
+      }
+      const loadedSession = data as BacktestSessionResponse;
+      if (!loadedSession.candles || loadedSession.candles.length < 3) {
+        setAutoError(`No candle data available for ${symbol} (${timeframe}) between ${autoStartDate} and ${autoEndDate}.`);
+        return;
+      }
+
+      const { result, markers, debugBars } = runPineScriptAutoBacktest({
+        runName: nameOverride ?? pineName,
+        symbol,
+        timeframe,
+        startDate: loadedSession.start_date,
+        endDate: loadedSession.end_date,
+        candles: loadedSession.candles,
+        greeksTimeline: loadedSession.greeks_timeline,
+        intradayGexFrames: loadedSession.intraday_gex_frames,
+        pineCode: codeToRun,
+        qty: meta.defaultQtyValue,
+        pointMultiplier: loadedSession.point_multiplier,
+        initialCapital: meta.initialCapital,
+        htfTimeframe: 'none',
+        stressConfig: {
+          spreadTicks: 0,
+          slippageTicks: meta.slippageTicks,
+          commissionPerSide: meta.commissionValue,
+        },
+        fillAssumption: 'conservative',
+      });
+      setAutoMarkers(markers);
+      setAutoDebugBars(debugBars);
+      setInspectedBarDebug(debugBars[debugBars.length - 1] ?? null);
+      setPortfolioBreakdown([]);
+      setInspectedAutoTradeId(null);
+      setRuns((prev) => [result, ...prev]);
+      setActiveRunId(result.id);
+      setSensitivityGrid(null);
+      setStressCurve(null);
+      onSaveRunToCloud?.(result);
+    } catch (err) {
+      setAutoError(err instanceof Error ? err.message : 'Auto backtest failed.');
+    } finally {
+      setAutoRunning(false);
     }
-    if (!activeSession || !activeSession.candles.length) return;
-
-    const trailNum = overrideTrailTicks.trim() ? Math.max(0, Number(overrideTrailTicks) || 0) : null;
-    const beNum = overrideBeTicks.trim() ? Math.max(0, Number(overrideBeTicks) || 0) : null;
-    const cdNum = overrideCooldownBars.trim() ? Math.max(0, Number(overrideCooldownBars) || 0) : null;
-    const maxDayNum = overrideMaxPerDay.trim() ? Math.max(0, Number(overrideMaxPerDay) || 0) : null;
-
-    const { result, markers, debugBars } = runPineScriptAutoBacktest({
-      runName: nameOverride ?? pineName,
-      symbol,
-      timeframe,
-      startDate: activeSession.start_date,
-      endDate: activeSession.end_date,
-      candles: activeSession.candles,
-      greeksTimeline: activeSession.greeks_timeline,
-      intradayGexFrames: activeSession.intraday_gex_frames,
-      pineCode: codeToRun,
-      qty: orderQty,
-      pointMultiplier: activeSession.point_multiplier,
-      initialCapital,
-      htfTimeframe,
-      stressConfig,
-      fillAssumption,
-      trailingStopTicksOverride: trailNum,
-      breakevenTriggerTicksOverride: beNum,
-      exitEodOverride: overrideExitEod ? true : null,
-      cooldownBarsOverride: cdNum,
-      maxTradesPerDayOverride: maxDayNum,
-    });
-    setAutoMarkers(markers);
-    setAutoDebugBars(debugBars);
-    setInspectedBarDebug(debugBars[debugBars.length - 1] ?? null);
-    setPortfolioBreakdown([]);
-    setInspectedAutoTradeId(null);
-    setRuns((prev) => [result, ...prev]);
-    setActiveRunId(result.id);
-    setSensitivityGrid(null);
-    setStressCurve(null);
-    onSaveRunToCloud?.(result);
   };
 
   // Multi-Symbol Portfolio Backtest (#81)
@@ -1946,36 +1831,6 @@ export function BacktestingWorkspace({
     });
     setCompareRunIds((prev) => prev.filter((id) => id !== runId));
     onDeleteRunFromCloud?.(runId);
-  };
-
-  // Explicit User Request: AI Trade-by-Trade Summary ("What I did wrong / right")
-  const handleAnalyzeTradesWithAi = async () => {
-    if (!activeRun || !activeRun.trades.length || aiReviewLoading) return;
-    setAiReviewLoading(true);
-    setAiReviewError('');
-    try {
-      const res = await fetch('/api/ai/analyze-trades', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run: activeRun, provider: getPreferredAiProvider() }),
-      });
-      const data: (AiRunReview & { error?: string; needsAiKey?: boolean }) | undefined = await res.json();
-      if (!res.ok || !data) {
-        if (data?.needsAiKey || res.status === 503) setAiNeedsKeyAlert(true);
-        throw new Error(data?.error || `HTTP ${res.status}`);
-      }
-      setAiNeedsKeyAlert(false);
-      const updatedRun: BacktestRunResult = { ...activeRun, aiReview: data };
-      setRuns((prev) => prev.map((r) => (r.id === activeRun.id ? updatedRun : r)));
-      onSaveRunToCloud?.(updatedRun);
-      if (data.tradeReviews?.length) {
-        setExpandedTradeReviewId(data.tradeReviews[0].tradeId);
-      }
-    } catch (err) {
-      setAiReviewError(err instanceof Error ? err.message : 'AI Trade Analysis failed');
-    } finally {
-      setAiReviewLoading(false);
-    }
   };
 
   // Part 4.2: Open Interactive Trade Replay Chart Modal for any completed trade
@@ -2268,7 +2123,6 @@ export function BacktestingWorkspace({
 
   const subTabs: Array<{ id: BacktestSubTab; label: string }> = [
     { id: 'manual', label: 'Manual Backtester' },
-    { id: 'ai_pine', label: 'AI PineScript Creator' },
     { id: 'auto_pine', label: 'PineScript Auto Backtest' },
     { id: 'results', label: `Results${runs.length ? ` (${runs.length})` : ''}` },
     { id: 'monte_carlo', label: 'Monte Carlo' },
@@ -2419,9 +2273,20 @@ export function BacktestingWorkspace({
                         <div className="text-[9px] text-slate-400">{matchedDays[0] || '—'} → {matchedDays[matchedDays.length - 1] || '—'}</div>
                       </div>
                       <div className="dc-subpanel px-2.5 py-1.5 rounded border border-sky-500/25">
-                        <div className="text-[10px] text-sky-400 font-sans font-semibold">Greeks / GEX Days</div>
-                        <div className="text-sm font-bold text-slate-100">{greeksDays.length.toLocaleString()} d</div>
-                        <div className="text-[9px] text-slate-400">From {availability?.greeks_earliest_date || greeksDays[0] || '—'}</div>
+                        <div className="text-[10px] text-sky-400 font-sans font-semibold">
+                          {availability?.iv_index_days ? `Greeks + ${symbol === 'GC' ? 'GVZ' : 'DVOL'}` : 'Greeks / GEX Days'}
+                        </div>
+                        <div className="text-sm font-bold text-slate-100">
+                          {(availability?.iv_index_days
+                            ? Math.max(greeksDays.length, availability.iv_index_days)
+                            : greeksDays.length
+                          ).toLocaleString()} d
+                        </div>
+                        <div className="text-[9px] text-slate-400">
+                          {availability?.iv_index_days
+                            ? `${greeksDays.length}d OI · ${availability.iv_index_days.toLocaleString()}d IV`
+                            : `From ${availability?.greeks_earliest_date || greeksDays[0] || '—'}`}
+                        </div>
                       </div>
                       <div className="dc-subpanel px-2.5 py-1.5 rounded border border-amber-500/25">
                         <div className="text-[10px] text-amber-400 font-sans font-semibold">Volume / OHLCV</div>
@@ -2430,8 +2295,12 @@ export function BacktestingWorkspace({
                       </div>
                       <div className="dc-subpanel px-2.5 py-1.5 rounded border border-violet-500/25">
                         <div className="text-[10px] text-violet-400 font-sans font-semibold">Orderflow / Footprint</div>
-                        <div className="text-sm font-bold text-slate-100">{orderflowDays.length.toLocaleString()} d</div>
-                        <div className="text-[9px] text-slate-400">From {availability?.orderflow_earliest_date || orderflowDays[0] || '—'}</div>
+                        <div className="text-sm font-bold text-slate-100">
+                          {(availability?.footprint_available_days ?? orderflowDays.length).toLocaleString()} d
+                        </div>
+                        <div className="text-[9px] text-slate-400">
+                          {(availability?.footprint_cached_days ?? 0).toLocaleString()}d cached · from {availability?.footprint_earliest_date || availability?.orderflow_earliest_date || orderflowDays[0] || '—'}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -3334,1209 +3203,310 @@ export function BacktestingWorkspace({
         </div>
       )}
 
-      {/* ==================== 2. SMART MULTI-TURN AI PINESCRIPT CREATOR ==================== */}
-      {subTab === 'ai_pine' && (
-        <div className="space-y-4">
-          {((aiProvidersStatus && !aiProvidersStatus.anyConfigured) || aiNeedsKeyAlert) && (
-            <div className="border border-amber-500/50 bg-amber-500/10 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="space-y-1">
-                <div className="font-semibold text-amber-200 flex items-center gap-1.5">
-                  <ShieldAlert className="w-4 h-4 text-amber-400" />
-                  <span>AI API Key Required for Strategy Creator</span>
-                </div>
-                <p className="text-amber-300/90">
-                  Connect any supported provider — Google Gemini, OpenAI (GPT), or Anthropic (Claude) — via your server .env file or Secrets to generate strategies.
-                </p>
-              </div>
-              {onOpenAiSettings && (
-                <button
-                  type="button"
-                  onClick={onOpenAiSettings}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold whitespace-nowrap shrink-0"
-                >
-                  <Settings className="w-3.5 h-3.5" />
-                  <span>Go to Settings → AI Providers</span>
-                </button>
-              )}
-            </div>
-          )}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-stretch">
-          {/* Conversational Parameter Architect */}
-          <section className="dc-panel p-5 flex flex-col justify-between gap-4 min-h-[480px]">
-            <div className="space-y-3 flex-1 flex flex-col min-h-0">
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--dc-border)] pb-3">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-sky-400" />
+      {/* ==================== 2. PINESCRIPT v5 / v6 AUTO BACKTEST ==================== */}
+      {subTab === 'auto_pine' && (() => {
+        const dateRangeValid = Boolean(autoStartDate && autoEndDate && autoStartDate <= autoEndDate);
+        const latestAutoRun = runs.find((r) => r.mode === 'auto_pinescript') || null;
+        return (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-[1.35fr_0.65fr] gap-4 items-start">
+              {/* Left: Clean PineScript v5/v6 Code Editor */}
+              <section className="dc-panel p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      AI Strategy Architect ({symbol} · {timeframe})
-                    </h3>
-                    <p className="text-[11px] text-slate-400">
-                      Describe any setup naturally—casual phrasing or rough grammar works. AI compiles directly to runnable PineScript v5.
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        PineScript Auto Backtest
+                      </h3>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300">
+                        v5 &amp; v6 Supported
+                      </span>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 border border-[var(--dc-border)] text-slate-300">
+                        {symbol} · {timeframe}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Every setting (capital, qty, commission, slippage, SL/TP) is read directly from your PineScript.
                     </p>
                   </div>
-                </div>
-                {aiMessages.length > 0 && (
                   <button
                     type="button"
-                    onClick={resetAiConversation}
-                    className="px-2.5 py-1 rounded border border-[var(--dc-border)] dc-subpanel text-[11px] text-slate-300 hover:text-white shrink-0"
-                  >
-                    New Strategy
-                  </button>
-                )}
-              </div>
-
-              <div
-                ref={chatScrollRef}
-                className="flex-1 overflow-y-auto space-y-3 pr-1 max-h-[360px]"
-              >
-                {aiMessages.length === 0 ? (
-                  <div className="space-y-3 pt-1">
-                    <div className="dc-subpanel p-3.5 text-xs text-slate-300 space-y-2">
-                      <div className="font-semibold text-slate-100">Supported DeepGEX Strategy Variables &amp; Targets</div>
-                      <p className="font-mono text-[11px] text-sky-400 leading-relaxed">
-                        poc · vah · val · hvn_above · lvn_above · poc_rejection_long · poc_rejection_short · absorption · absorption_buy · absorption_sell · delta · cvd · vwap · ema9/21/50 · rsi14 · net_gex · net_dex · call_wall · put_wall · gamma_flip · near_cw · near_pw · near_flip · gex_bounce_long · gex_fade_short · abs_at_wall · positive_gex · negative_gex · above_flip · below_flip
-                      </p>
-                      <p className="text-[11px] text-slate-400">
-                        Write in plain English—AI understands Volume Profile rejections (POC/VAH/VAL), absorption confirmation, and dynamic HVN/LVN take-profit targets.
-                      </p>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] text-slate-400 font-medium">Starter ideas (click to test):</div>
-                      {[
-                        'backtest using a rejection at poc and use absorption as a confirmation and place tp at hvn or lvn',
-                        'Buy when price breaks above gamma_flip and vwap with positive net_gex and positive delta.',
-                        'Short Call Wall sweeps in positive GEX when RSI > 60 and seller delta triggers, with 25 ticks SL and 60 ticks TP.',
-                      ].map((starter, i) => (
-                        <button
-                          key={i}
-                          type="button"
-                          onClick={() => void sendAiMessage(starter)}
-                          className="w-full text-left px-3 py-2 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-300 hover:border-sky-500/60 hover:text-white transition-colors"
-                        >
-                          {starter}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  aiMessages.map((msg) => (
-                    <div
-                      key={msg.id}
-                      className={`p-3 rounded-lg text-xs leading-relaxed ${
-                        msg.role === 'user'
-                          ? 'bg-sky-600/20 border border-sky-500/35 text-slate-100 ml-8'
-                          : 'dc-subpanel border border-[var(--dc-border)] text-slate-200 mr-4'
-                      }`}
-                    >
-                      <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
-                        {msg.role === 'user' ? 'You' : 'AI Strategy Architect'}
-                      </div>
-                      <div className="whitespace-pre-wrap">{msg.content}</div>
-
-                      {msg.missingQuestions && msg.missingQuestions.length > 0 && (
-                        <ul className="mt-2 space-y-1 border-t border-[var(--dc-border)] pt-2 text-[11px] text-amber-300 list-disc list-inside">
-                          {msg.missingQuestions.map((q, qi) => (
-                            <li key={qi}>{q}</li>
-                          ))}
-                        </ul>
-                      )}
-
-                      {msg.quickSuggestions && msg.quickSuggestions.length > 0 && (
-                        <div className="mt-2.5 flex flex-wrap gap-1.5">
-                          {msg.quickSuggestions.map((sug, si) => (
-                            <button
-                              key={si}
-                              type="button"
-                              disabled={aiGenerating}
-                              onClick={() => void sendAiMessage(sug)}
-                              className="px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-[11px] font-mono text-sky-300 transition-colors"
-                            >
-                              {sug}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))
-                )}
-
-                {aiGenerating && (
-                  <div className="dc-subpanel p-3 text-xs text-sky-400 font-mono mr-8">
-                    Analyzing parameters &amp; validating PineScript rules...
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-2 border-t border-[var(--dc-border)] pt-3">
-              {aiError && (
-                <div className="border border-rose-500/40 bg-rose-500/10 rounded px-3 py-2 text-xs text-rose-400">
-                  {aiError}
-                </div>
-              )}
-              <div className="flex gap-2 items-end">
-                <textarea
-                  rows={2}
-                  value={aiInput}
-                  onChange={(e) => setAiInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void sendAiMessage();
+                    onClick={() =>
+                      setPineCode([
+                        '//@version=5',
+                        'strategy("EMA Cross Example", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.0, slippage=1)',
+                        'fastLen = input.int(9, "Fast EMA")',
+                        'slowLen = input.int(21, "Slow EMA")',
+                        'fast = ta.ema(close, fastLen)',
+                        'slow = ta.ema(close, slowLen)',
+                        'if ta.crossover(fast, slow)',
+                        '    strategy.entry("Long", strategy.long)',
+                        'if ta.crossunder(fast, slow)',
+                        '    strategy.entry("Short", strategy.short)',
+                      ].join('\n'))
                     }
-                  }}
-                  placeholder={
-                    aiMessages.length > 0
-                      ? 'Answer the AI question or refine TP/SL, entry rules, direction...'
-                      : 'Describe your entry trigger, direction, Stop Loss & Take Profit...'
-                  }
-                  className="flex-1 p-2.5 rounded border border-[var(--dc-border)] bg-[#0b0e14] text-xs font-mono text-slate-100 focus:outline-none focus:ring-1 focus:ring-sky-500"
-                />
-                <button
-                  type="button"
-                  disabled={aiGenerating || !aiInput.trim()}
-                  onClick={() => void sendAiMessage()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50 shrink-0"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{aiMessages.length > 0 ? 'Reply' : 'Build'}</span>
-                </button>
-              </div>
-            </div>
-          </section>
-
-          {/* Generated PineScript v5 Output */}
-          <section className="dc-panel p-5 space-y-3 flex flex-col min-h-[480px]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--dc-border)] pb-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <Code2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <h3 className="text-sm font-semibold text-slate-100 truncate">
-                  {aiDraft ? aiDraft.name : 'Generated Runnable PineScript v5'}
-                </h3>
-              </div>
-              {aiDraft && (
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPineName(aiDraft.name);
-                      setPineCode(aiDraft.pineCode);
-                      setSubTab('auto_pine');
-                    }}
-                    className="px-3 py-1.5 rounded border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-xs font-semibold"
+                    className="px-2.5 py-1 rounded border border-[var(--dc-border)] dc-subpanel text-[11px] font-mono text-slate-300 hover:text-white"
                   >
-                    Open in Auto Backtest
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPineName(aiDraft.name);
-                      setPineCode(aiDraft.pineCode);
-                      setSubTab('auto_pine');
-                      void handleRunAutoBacktest(aiDraft.pineCode, aiDraft.name);
-                    }}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
-                  >
-                    <Play className="w-3 h-3" />
-                    <span>Run Now</span>
+                    Load v5 Example
                   </button>
                 </div>
-              )}
-            </div>
 
-            {aiDraft ? (
-              <>
-                <p className="text-xs text-slate-400">{aiDraft.summary}</p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono">
-                  <div className="dc-subpanel p-2">
-                    <div className="text-slate-500 text-[10px]">Risk Brackets</div>
-                    <div className="text-emerald-400 font-semibold mt-0.5">
-                      {aiDraft.stopLossTicks > 0 || aiDraft.takeProfitTicks > 0
-                        ? `SL ${aiDraft.stopLossTicks}t · ${aiDraft.tpTarget && aiDraft.tpTarget !== 'NONE' ? `TP ${aiDraft.tpTarget}` : `TP ${aiDraft.takeProfitTicks}t`}`
-                        : `SL ${aiDraft.stopLossPct}% · ${aiDraft.tpTarget && aiDraft.tpTarget !== 'NONE' ? `TP ${aiDraft.tpTarget}` : `TP ${aiDraft.takeProfitPct}%`}`}
-                    </div>
-                  </div>
-                  <div className="dc-subpanel p-2 truncate">
-                    <div className="text-slate-500 text-[10px]">Long Rules</div>
-                    <div className="text-sky-300 truncate mt-0.5">
-                      {aiDraft.longConditions.length ? aiDraft.longConditions.join(' & ') : 'Disabled'}
-                    </div>
-                  </div>
-                  <div className="dc-subpanel p-2 truncate">
-                    <div className="text-slate-500 text-[10px]">Short Rules</div>
-                    <div className="text-rose-300 truncate mt-0.5">
-                      {aiDraft.shortConditions.length ? aiDraft.shortConditions.join(' & ') : 'Disabled'}
-                    </div>
-                  </div>
-                </div>
-                <pre className="flex-1 max-h-[340px] overflow-auto p-3.5 rounded border border-[var(--dc-border)] bg-[#0b0e14] text-[11.5px] font-mono text-slate-200 leading-relaxed">
-                  {aiDraft.pineCode}
-                </pre>
-              </>
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center border border-dashed border-[var(--dc-border)] rounded-lg p-8 text-center space-y-2">
-                <HelpCircle className="w-7 h-7 text-slate-500" />
-                <div className="text-xs font-medium text-slate-300">
-                  {aiMessages.length > 0
-                    ? 'Waiting on your parameter answers before generating PineScript...'
-                    : 'No PineScript generated yet'}
-                </div>
-                <p className="text-[11px] text-slate-500 max-w-sm">
-                  Answer any follow-up questions from the AI Strategy Architect on the left (such as exact Stop Loss and Take Profit placement) to unlock valid, runnable PineScript v5 code.
-                </p>
-              </div>
-            )}
-          </section>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== 3. PURE PINESCRIPT CODE AUTO BACKTEST ==================== */}
-      {subTab === 'auto_pine' && (
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_0.8fr] gap-4">
-            <section className="dc-panel p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      PineScript v5 Auto Backtest ({symbol} · {timeframe})
-                    </h3>
-                    {availability && (
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
-                        {(availability.matched_count ?? availability.matched_days?.length ?? 0).toLocaleString()} GEX+Vol matched days
+                {/* Mandatory Date Range Bar (ONLY external parameter) */}
+                <div className="rounded-lg border border-[var(--dc-border)] bg-[#0b0e14] p-3 flex flex-wrap items-end justify-between gap-3">
+                  <div className="flex flex-wrap items-end gap-3">
+                    <label className="space-y-1 text-[11px]">
+                      <span className="block text-slate-300 font-medium">
+                        Start Date <span className="text-rose-400">*</span>
                       </span>
+                      <input
+                        type="date"
+                        required
+                        value={autoStartDate}
+                        onChange={(e) => {
+                          setAutoStartDate(e.target.value);
+                          setAutoError('');
+                        }}
+                        min={availability?.earliest_date || undefined}
+                        max={availability?.latest_date || undefined}
+                        className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-[#111722] text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px]">
+                      <span className="block text-slate-300 font-medium">
+                        End Date <span className="text-rose-400">*</span>
+                      </span>
+                      <input
+                        type="date"
+                        required
+                        value={autoEndDate}
+                        onChange={(e) => {
+                          setAutoEndDate(e.target.value);
+                          setAutoError('');
+                        }}
+                        min={autoStartDate || availability?.earliest_date || undefined}
+                        max={availability?.latest_date || undefined}
+                        className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-[#111722] text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+                      />
+                    </label>
+                    {availability?.earliest_date && availability?.latest_date && (
+                      <div className="text-[10.5px] font-mono text-slate-400 pb-1.5">
+                        Available: {availability.earliest_date} → {availability.latest_date}
+                      </div>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-400">
-                    Runs directly over your matched GEX, DEX, Greeks, Orderflow, and Volume history ({startDate || '—'} → {endDate || '—'}).
-                  </p>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {(() => {
-                    const savedList = loadSavedPineIndicators();
-                    return savedList.length > 0 ? (
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          const hit = savedList.find((x) => x.id === e.target.value);
-                          if (hit) setPineCode(hit.code);
-                          e.target.value = '';
-                        }}
-                        className="px-2 py-1.5 rounded border border-emerald-500/40 bg-[#0b0e14] text-xs text-emerald-300 font-mono focus:outline-none"
-                        title="Load a custom PineScript v5 script saved from the chart Indicators tab"
-                      >
-                        <option value="">Load My Script ({savedList.length})</option>
-                        {savedList.map((sc) => (
-                          <option key={sc.id} value={sc.id}>
-                            {sc.name}
-                          </option>
-                        ))}
-                      </select>
-                    ) : null;
-                  })()}
                   <button
                     type="button"
-                    disabled={!pineCode.trim()}
-                    onClick={() => {
-                      const trimmed = pineCode.trim();
-                      if (!trimmed) return;
-                      const header = parsePineHeader(trimmed);
-                      const existing = loadSavedPineIndicators();
-                      const matchIdx = existing.findIndex((x) => x.name === header.title);
-                      const nextItem = {
-                        id: matchIdx >= 0 ? existing[matchIdx].id : `pine_${Date.now()}`,
-                        name: header.title,
-                        code: trimmed,
-                        enabled: true,
-                        overlay: header.overlay,
-                        updatedAt: Date.now(),
-                      };
-                      const next =
-                        matchIdx >= 0
-                          ? existing.map((x, idx) => (idx === matchIdx ? nextItem : x))
-                          : [nextItem, ...existing];
-                      savePineIndicators(next);
-                      setAutoError('');
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-emerald-500/40 dc-subpanel text-xs text-emerald-300 hover:text-emerald-200 disabled:opacity-40"
-                    title="Save this PineScript v5 script to your chart Indicators tab so it plots live and stays synced"
-                  >
-                    <span>Save to Indicators</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSubTab('ai_pine')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-sky-400 hover:text-sky-300"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Create with AI</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRuleBuilderOpen((v) => !v)}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded border text-xs ${
-                      ruleBuilderOpen
-                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                        : 'border-[var(--dc-border)] dc-subpanel text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <Layers className="w-3.5 h-3.5" />
-                    <span>Rule Blocks</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!pineCode.trim()}
-                    onClick={handleSavePineVersion}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-300 hover:text-white disabled:opacity-40"
-                    title="Save snapshot to PineScript Version History"
-                  >
-                    <History className="w-3.5 h-3.5" />
-                    <span>Save Ver</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVersionsOpen((v) => !v)}
-                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-300 hover:text-white"
-                  >
-                    <span>Versions ({pineVersions.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sessionLoading || !pineCode.trim()}
-                    onClick={() => void handleRunOptimizer()}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-violet-500/50 bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 text-xs font-semibold disabled:opacity-40"
-                  >
-                    <Sliders className="w-3.5 h-3.5" />
-                    <span>Optimize Grid</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sessionLoading || !pineCode.trim()}
+                    disabled={autoRunning || !dateRangeValid || !pineCode.trim()}
                     onClick={() => void handleRunAutoBacktest()}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors"
                   >
                     <Play className="w-3.5 h-3.5" />
-                    <span>{sessionLoading ? 'Loading History...' : 'Run PineScript Backtest'}</span>
+                    <span>{autoRunning ? 'Running...' : 'Run Backtest'}</span>
                   </button>
                 </div>
-              </div>
 
-              {/* #87 No-Code GEX & Orderflow Rule Builder */}
-              {ruleBuilderOpen && (
-                <div className="dc-subpanel p-2.5 space-y-2 text-[11px] border border-emerald-500/30">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-emerald-300">No-Code GEX &amp; Orderflow Rule Blocks</span>
-                    <div className="inline-flex items-center p-0.5 rounded border border-[var(--dc-border)] bg-[#0b0e14]">
-                      {(['LONG', 'SHORT'] as const).map((sd) => (
-                        <button
-                          key={sd}
-                          type="button"
-                          onClick={() => setRuleBuilderSide(sd)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold ${
-                            ruleBuilderSide === sd
-                              ? sd === 'LONG'
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-rose-600 text-white'
-                              : 'text-slate-400'
-                          }`}
-                        >
-                          Append to {sd}
-                        </button>
-                      ))}
-                    </div>
+                {!dateRangeValid && (
+                  <div className="text-[11px] font-mono text-amber-300">
+                    Required: select both a Start Date and an End Date to run a backtest.
                   </div>
-                  <div className="flex flex-wrap gap-1.5 font-mono">
-                    {[
-                      { label: 'Net GEX > 0', expr: 'net_gex > 0' },
-                      { label: 'Net GEX < 0', expr: 'net_gex < 0' },
-                      { label: 'Call Wall Dist ≤ 15', expr: 'call_wall_dist <= 15' },
-                      { label: 'Put Wall Dist ≤ 15', expr: 'put_wall_dist <= 15' },
-                      { label: 'Above Gamma Flip', expr: 'close > gamma_flip' },
-                      { label: 'Below Gamma Flip', expr: 'close < gamma_flip' },
-                      { label: 'Bar Delta > 200', expr: 'bar_delta > 200' },
-                      { label: 'Bar Delta < -200', expr: 'bar_delta < -200' },
-                      { label: 'CVD Slope > 0', expr: 'cvd_slope > 0' },
-                      { label: 'Bid Absorption', expr: 'absorption_buy' },
-                      { label: 'Ask Absorption', expr: 'absorption_sell' },
-                      { label: 'POC Rejection (L)', expr: 'poc_rejection_long' },
-                    ].map((blk) => (
-                      <button
-                        key={blk.label}
-                        type="button"
-                        onClick={() => injectRuleBlockIntoPine(blk.expr)}
-                        className="px-2 py-1 rounded border border-[var(--dc-border)] bg-[#0b0e14] hover:border-sky-500/60 text-slate-200 text-[10.5px]"
-                      >
-                        + {blk.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* #86 Strategy Version History & Line Diff */}
-              {versionsOpen && (
-                <div className="dc-subpanel p-3 space-y-2 text-xs border border-[var(--dc-border)]">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-200">Saved Strategy Snapshots &amp; Diff</span>
-                    <button
-                      type="button"
-                      onClick={() => setVersionsOpen(false)}
-                      className="text-[11px] text-slate-400 hover:text-white"
-                    >
-                      Close ×
-                    </button>
-                  </div>
-                  {pineVersions.length === 0 ? (
-                    <div className="text-[11px] text-slate-400">No versions saved yet. Click Save Ver to capture snapshots.</div>
-                  ) : (
-                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                      {pineVersions.map((ver) => (
-                        <div key={ver.id} className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded border border-[var(--dc-border)] bg-[#0b0e14] text-[11px] font-mono">
-                          <span className="text-slate-200 truncate">
-                            {ver.label} · <span className="text-slate-400">{formatZoneStamp(ver.createdAt, timezone)}</span>
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setDiffSnapshotId((id) => (id === ver.id ? null : ver.id))}
-                              className="px-2 py-0.5 rounded border border-sky-500/40 text-sky-300 hover:bg-sky-500/15"
-                            >
-                              {diffSnapshotId === ver.id ? 'Hide Diff' : 'Diff'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPineCode(ver.code)}
-                              className="px-2 py-0.5 rounded border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15"
-                            >
-                              Restore
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPineVersions((prev) => prev.filter((x) => x.id !== ver.id))}
-                              className="px-1.5 py-0.5 rounded text-rose-400 hover:bg-rose-500/15"
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {diffSnapshotId && (() => {
-                    const targetVer = pineVersions.find((v) => v.id === diffSnapshotId);
-                    if (!targetVer) return null;
-                    const diffRows = computeLineDiff(targetVer.code, pineCode);
-                    return (
-                      <div className="max-h-44 overflow-y-auto rounded border border-[var(--dc-border)] bg-[#080a0e] p-2 font-mono text-[10.5px] space-y-0.5">
-                        {diffRows.map((dr, idx) => (
-                          <div
-                            key={idx}
-                            className={
-                              dr.kind === 'add'
-                                ? 'bg-emerald-500/15 text-emerald-300 px-1'
-                                : dr.kind === 'del'
-                                  ? 'bg-rose-500/15 text-rose-300 px-1'
-                                  : 'text-slate-400 px-1'
-                            }
-                          >
-                            {dr.kind === 'add' ? '+ ' : dr.kind === 'del' ? '- ' : '  '}
-                            {dr.text}
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
-
-              <textarea
-                rows={13}
-                value={pineCode}
-                onChange={(e) => {
-                  setPineCode(e.target.value);
-                  setAutoError('');
-                }}
-                spellCheck={false}
-                placeholder={`//@version=5\nstrategy("My Custom Strategy", overlay=true, default_qty_value=1)\nstrategy.risk.max_intraday_loss(1500, strategy.cash)\n\nstopLossTicks   = input.int(20, "SL Ticks")\ntakeProfitTicks = input.int(40, "TP Ticks")\n\nema9  = ta.ema(close, 9)\nema21 = ta.ema(close, 21)\nlongCond  = close > gamma_flip and ema9 > ema21 and delta > 0\nshortCond = close < gamma_flip and ema9 < ema21 and delta < 0\n\nif (longCond)\n    strategy.entry("L", strategy.long)\nif (shortCond)\n    strategy.entry("S", strategy.short)`}
-                className="w-full p-3 rounded border border-[var(--dc-border)] bg-[#0b0e14] text-[11.5px] font-mono text-slate-100 leading-relaxed focus:outline-none focus:ring-1 focus:ring-sky-500"
-              />
-
-              {/* Live PineScript Rule Parser Inspector */}
-              <div className="dc-subpanel p-2.5 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
-                {pineCode.trim() ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <span className={parsedPinePreview.isValid ? 'text-emerald-400 font-semibold flex items-center gap-1' : 'text-amber-400'}>
-                        {parsedPinePreview.isValid && <CheckCircle2 className="w-3.5 h-3.5" />}
-                        {parsedPinePreview.strategyTitle}
-                      </span>
-                      <span className="text-slate-400">
-                        Long: <span className="text-sky-300">{parsedPinePreview.longConditions.join(' & ') || '—'}</span>
-                      </span>
-                      <span className="text-slate-400">
-                        Short: <span className="text-rose-300">{parsedPinePreview.shortConditions.join(' & ') || '—'}</span>
-                      </span>
-                    </div>
-                    <span className="text-slate-300">
-                      {parsedPinePreview.stopLossTicks !== null
-                        ? `SL ${parsedPinePreview.stopLossTicks}t`
-                        : parsedPinePreview.stopLossPct !== null
-                          ? `SL ${parsedPinePreview.stopLossPct}%`
-                          : 'SL 0.6%'}{' '}
-                      ·{' '}
-                      {parsedPinePreview.tpTarget !== 'NONE'
-                        ? `TP @ ${parsedPinePreview.tpTarget}`
-                        : parsedPinePreview.takeProfitTicks !== null
-                          ? `TP ${parsedPinePreview.takeProfitTicks}t`
-                          : parsedPinePreview.takeProfitPct !== null
-                            ? `TP ${parsedPinePreview.takeProfitPct}%`
-                            : 'TP 1.4%'}
-                      {(parsedPinePreview.trailingStopTicks || overrideTrailTicks) && ` · Trail ${overrideTrailTicks || parsedPinePreview.trailingStopTicks}t`}
-                      {(parsedPinePreview.breakevenTriggerTicks || overrideBeTicks) && ` · BE ${overrideBeTicks || parsedPinePreview.breakevenTriggerTicks}t`}
-                      {(parsedPinePreview.exitEod || overrideExitEod) && ' · EOD'}
-                      {parsedPinePreview.riskRules.maxIntradayLossDollars !== null &&
-                        ` · MaxDayLoss $${parsedPinePreview.riskRules.maxIntradayLossDollars}`}
-                      {parsedPinePreview.riskRules.maxIntradayLossPct !== null &&
-                        ` · MaxDayLoss ${parsedPinePreview.riskRules.maxIntradayLossPct}%`}
-                      {parsedPinePreview.riskRules.maxPositionSize !== null &&
-                        ` · MaxPos ${parsedPinePreview.riskRules.maxPositionSize}`}
-                      {parsedPinePreview.riskRules.maxConsLossDays !== null &&
-                        ` · MaxLossDays ${parsedPinePreview.riskRules.maxConsLossDays}`}
-                    </span>
-                  </>
-                ) : (
-                  <span className="text-slate-500">
-                    Waiting for PineScript code — no preset strategies active. Paste code or generate one with AI.
-                  </span>
                 )}
-              </div>
 
-              {autoError && (
-                <div className="border border-rose-500/40 bg-rose-500/10 rounded px-3 py-2 text-xs text-rose-400">
-                  {autoError}
-                </div>
-              )}
-            </section>
-
-            <section className="dc-panel p-4 space-y-3 text-xs">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Execution Parameters &amp; Date Window
-              </h3>
-              <div className="grid grid-cols-2 gap-3 font-mono">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Start Day (Available)</span>
-                  <select
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  >
-                    {scopedAvailableDays
-                      .slice(-400)
-                      .reverse()
-                      .map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">End Day (Available)</span>
-                  <select
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  >
-                    {scopedAvailableDays
-                      .slice(-400)
-                      .reverse()
-                      .map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Timeframe</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={pineName}
+                    onChange={(e) => setPineName(e.target.value)}
+                    placeholder="Optional run name..."
+                    className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-[#0b0e14] text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+                  />
                   <select
                     value={timeframe}
                     onChange={(e) => void handleTimeframeChange(e.target.value as OrderflowTimeframe)}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
+                    aria-label="Chart timeframe"
+                    className="px-2.5 py-1.5 rounded border border-[var(--dc-border)] bg-[#0b0e14] text-xs font-mono text-slate-200 focus:outline-none focus:border-sky-500"
                   >
-                    {BT_TIMEFRAMES.map((tf) => (
+                    {(['1m', '5m', '15m', '30m', '1h', '4h', '1d'] as OrderflowTimeframe[]).map((tf) => (
                       <option key={tf} value={tf}>
                         {tf}
                       </option>
                     ))}
                   </select>
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Initial Capital ($)</span>
-                  <input
-                    type="number"
-                    min={1000}
-                    step={5000}
-                    value={initialCapital}
-                    onChange={(e) => setInitialCapital(Math.max(1000, Number(e.target.value) || 100000))}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Default Qty (fallback)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    value={orderQty}
-                    onChange={(e) => setOrderQty(Math.max(1, Number(e.target.value) || 1))}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Run Label (optional)</span>
-                  <input
-                    type="text"
-                    value={pineName}
-                    onChange={(e) => setPineName(e.target.value)}
-                    placeholder="Auto from strategy()"
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">HTF Confluence Filter</span>
-                  <select
-                    value={htfTimeframe}
-                    onChange={(e) => setHtfTimeframe(e.target.value as OrderflowTimeframe | 'none')}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="none">Off (Single TF)</option>
-                    <option value="15m">15m HTF Trend</option>
-                    <option value="1h">1h HTF Trend</option>
-                    <option value="4h">4h HTF Trend</option>
-                    <option value="1d">1D HTF Trend</option>
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Comm / Side ($)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={0.25}
-                    value={commissionPerSide}
-                    onChange={(e) => setCommissionPerSide(Math.max(0, Number(e.target.value) || 0))}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Spread (ticks)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={0.25}
-                    value={spreadTicks}
-                    onChange={(e) => setSpreadTicks(Math.max(0, Number(e.target.value) || 0))}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Slippage (ticks/side)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={0.25}
-                    value={slippageTicks}
-                    onChange={(e) => setSlippageTicks(Math.max(0, Number(e.target.value) || 0))}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Fill Assumption</span>
-                  <select
-                    value={fillAssumption}
-                    onChange={(e) => setFillAssumption(e.target.value as FillAssumption)}
-                    className="px-2 py-1.5 rounded border border-[var(--dc-border)] bg-white dark:bg-[#0d1118] text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="conservative">Conservative (SL First)</option>
-                    <option value="polarity">Candle Polarity</option>
-                    <option value="optimistic">Optimistic (TP First)</option>
-                  </select>
-                </label>
-              </div>
-
-              {/* Part 3.1: Trailing Stop, Breakeven, EOD, Cooldown & Daily Cap Overrides */}
-              <div className="pt-2.5 border-t border-[var(--dc-border)] space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-slate-300">Advanced Exit &amp; Risk Rules</span>
-                  <button
-                    type="button"
-                    onClick={syncExitOverridesIntoPine}
-                    disabled={!pineCode.trim()}
-                    className="text-[10.5px] font-mono text-sky-400 hover:underline disabled:opacity-40"
-                  >
-                    Sync Exits into Pine
-                  </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[10px] text-slate-400">Trail (ticks)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      placeholder="Off"
-                      value={overrideTrailTicks}
-                      onChange={(e) => setOverrideTrailTicks(e.target.value)}
-                      className="px-2 py-1 rounded border border-[var(--dc-border)] bg-[#0d1118] text-slate-100"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[10px] text-slate-400">BE Trigger (t)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      placeholder="Off"
-                      value={overrideBeTicks}
-                      onChange={(e) => setOverrideBeTicks(e.target.value)}
-                      className="px-2 py-1 rounded border border-[var(--dc-border)] bg-[#0d1118] text-slate-100"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[10px] text-slate-400">Cooldown (bars)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      placeholder="0"
-                      value={overrideCooldownBars}
-                      onChange={(e) => setOverrideCooldownBars(e.target.value)}
-                      className="px-2 py-1 rounded border border-[var(--dc-border)] bg-[#0d1118] text-slate-100"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1">
-                    <span className="text-[10px] text-slate-400">Max Trades/Day</span>
-                    <input
-                      type="number"
-                      min={0}
-                      placeholder="Unlim"
-                      value={overrideMaxPerDay}
-                      onChange={(e) => setOverrideMaxPerDay(e.target.value)}
-                      className="px-2 py-1 rounded border border-[var(--dc-border)] bg-[#0d1118] text-slate-100"
-                    />
-                  </label>
-                </div>
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={overrideExitEod}
-                    onChange={(e) => setOverrideExitEod(e.target.checked)}
-                    className="accent-sky-500"
-                  />
-                  <span>Flatten open trades at EOD session roll</span>
-                </label>
-              </div>
 
-              {/* #81 Multi-Symbol Portfolio Backtest Selector */}
-              <div className="pt-2.5 border-t border-[var(--dc-border)] space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-slate-300">
-                    Multi-Symbol Portfolio Basket ({portfolioSymbols.length} selected)
+                <textarea
+                  rows={16}
+                  value={pineCode}
+                  onChange={(e) => {
+                    setPineCode(e.target.value);
+                    setAutoError('');
+                  }}
+                  spellCheck={false}
+                  placeholder={'//@version=5 (or //@version=6)\nstrategy("My Strategy", overlay=true, initial_capital=100000, default_qty_value=1, commission_value=2.0, slippage=1)\n\nfast = ta.ema(close, 9)\nslow = ta.ema(close, 21)\n\nif ta.crossover(fast, slow)\n    strategy.entry("Long", strategy.long)\nif ta.crossunder(fast, slow)\n    strategy.entry("Short", strategy.short)'}
+                  className="w-full p-3 rounded border border-[var(--dc-border)] bg-[#090c12] text-xs font-mono text-slate-100 leading-relaxed focus:outline-none focus:border-sky-500"
+                />
+
+                {autoError && (
+                  <div className="rounded border border-rose-500/45 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 font-mono">
+                    {autoError}
+                  </div>
+                )}
+              </section>
+
+              {/* Right: Live Parsed Script Inspector (read directly from PineScript) */}
+              <section className="dc-panel p-4 space-y-3">
+                <div className="flex items-center justify-between border-b border-[var(--dc-border)] pb-2">
+                  <div className="flex items-center gap-2">
+                    <Code2 className="w-4 h-4 text-sky-400" />
+                    <h4 className="text-xs font-semibold text-slate-100 uppercase tracking-wider">
+                      Script Inspector
+                    </h4>
+                  </div>
+                  <span
+                    className={
+                      'text-[10px] font-mono px-1.5 py-0.5 rounded ' +
+                      (pineV5V6Meta.isValid
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border border-[var(--dc-border)]')
+                    }
+                  >
+                    {pineCode.trim() ? 'Pine v' + pineV5V6Meta.pineVersion : 'Waiting'}
                   </span>
-                  <button
-                    type="button"
-                    disabled={portfolioRunning || !pineCode.trim() || portfolioSymbols.length < 2}
-                    onClick={() => void handleRunPortfolioBacktest()}
-                    className="px-2.5 py-1 rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[11px] font-semibold disabled:opacity-40"
-                  >
-                    {portfolioRunning ? 'Running Portfolio...' : `Run Portfolio (${portfolioSymbols.join('+')})`}
-                  </button>
                 </div>
-                <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
-                  {(['NQ', 'ES', 'GC', 'BTC'] as const).map((sym) => {
-                    const checked = portfolioSymbols.includes(sym);
-                    return (
-                      <label
-                        key={sym}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border cursor-pointer ${
-                          checked
-                            ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                            : 'border-[var(--dc-border)] bg-[#0d1118] text-slate-400'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            if (e.target.checked) {
-                              setPortfolioSymbols((prev) => [...prev, sym]);
-                            } else {
-                              setPortfolioSymbols((prev) => (prev.length > 1 ? prev.filter((x) => x !== sym) : prev));
-                            }
-                          }}
-                          className="accent-sky-500"
-                        />
-                        <span>{sym}</span>
-                      </label>
-                    );
-                  })}
+
+                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                  <div className="dc-subpanel p-2">
+                    <div className="text-[9.5px] text-slate-500 uppercase">Initial Capital</div>
+                    <div className="text-slate-100 font-semibold mt-0.5">
+                      {'$' + pineV5V6Meta.initialCapital.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="dc-subpanel p-2">
+                    <div className="text-[9.5px] text-slate-500 uppercase">Order Qty</div>
+                    <div className="text-slate-100 font-semibold mt-0.5">
+                      {pineV5V6Meta.defaultQtyValue} ({pineV5V6Meta.defaultQtyType.replace(/_/g, ' ')})
+                    </div>
+                  </div>
+                  <div className="dc-subpanel p-2">
+                    <div className="text-[9.5px] text-slate-500 uppercase">Commission</div>
+                    <div className="text-slate-100 font-semibold mt-0.5">
+                      {pineV5V6Meta.commissionValue} ({pineV5V6Meta.commissionType.replace(/_/g, ' ')})
+                    </div>
+                  </div>
+                  <div className="dc-subpanel p-2">
+                    <div className="text-[9.5px] text-slate-500 uppercase">Slippage</div>
+                    <div className="text-slate-100 font-semibold mt-0.5">
+                      {pineV5V6Meta.slippageTicks} ticks
+                    </div>
+                  </div>
                 </div>
-                {portfolioBreakdown.length > 0 && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[11px]">
-                    {portfolioBreakdown.map((pb) => (
-                      <div key={pb.symbol} className="dc-subpanel p-2">
-                        <div className="text-[10px] text-slate-400">{pb.symbol} · {pb.trades}T ({pb.winRatePct}%)</div>
-                        <div className={`font-semibold ${pb.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {fmtSignedDollars(pb.netPnl)}
+
+                <div className="space-y-1.5 text-[11px] font-mono">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Detected Inputs ({pineV5V6Meta.detectedInputs.length})
+                  </div>
+                  {pineV5V6Meta.detectedInputs.length === 0 ? (
+                    <div className="text-slate-500 text-[10.5px]">None detected</div>
+                  ) : (
+                    <div className="max-h-28 overflow-y-auto space-y-1">
+                      {pineV5V6Meta.detectedInputs.map((inp) => (
+                        <div key={inp.name} className="flex items-center justify-between px-2 py-1 rounded bg-[#0b0e14] border border-[var(--dc-border)]">
+                          <span className="text-sky-300">{inp.name}</span>
+                          <span className="text-slate-200">{String(inp.value)}</span>
                         </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-1.5 text-[11px] font-mono">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Entries ({pineV5V6Meta.detectedEntries.length}) &amp; Exits ({pineV5V6Meta.detectedExits.length})
+                  </div>
+                  {pineV5V6Meta.detectedEntries.length === 0 && pineV5V6Meta.detectedExits.length === 0 ? (
+                    <div className="text-slate-500 text-[10.5px]">No strategy.entry / exit calls yet.</div>
+                  ) : (
+                    <div className="max-h-36 overflow-y-auto space-y-1">
+                      {pineV5V6Meta.detectedEntries.map((e, i) => (
+                        <div key={'ent_' + i} className="px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 truncate" title={e}>
+                          {e}
+                        </div>
+                      ))}
+                      {pineV5V6Meta.detectedExits.map((e, i) => (
+                        <div key={'ext_' + i} className="px-2 py-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 truncate" title={e}>
+                          {e}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {pineV5V6Meta.warnings.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-[var(--dc-border)]">
+                    {pineV5V6Meta.warnings.map((w, i) => (
+                      <div key={i} className="text-[10.5px] font-mono text-amber-300">
+                        • {w}
                       </div>
                     ))}
                   </div>
                 )}
-              </div>
+              </section>
+            </div>
 
-              {activeRun && (
-                <div className="pt-3 border-t border-[var(--dc-border)] space-y-2">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>Latest Run Summary</span>
-                    <button
-                      type="button"
-                      onClick={() => setSubTab('results')}
-                      className="text-sky-400 hover:underline font-medium"
-                    >
-                      View Full Results →
-                    </button>
+            {/* Clean Last Run Summary (no chart) */}
+            {latestAutoRun && (
+              <section className="dc-panel p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      {latestAutoRun.name} — {latestAutoRun.symbol} ({latestAutoRun.timeframe})
+                    </div>
+                    <div className="text-[10.5px] font-mono text-slate-400">
+                      {latestAutoRun.startDate} → {latestAutoRun.endDate}
+                    </div>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 font-mono">
-                    <div className="dc-subpanel p-2">
-                      <div className="text-[10px] text-slate-400">Total PnL</div>
-                      <div className={`text-sm font-semibold ${activeRun.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {fmtSignedDollars(activeRun.netPnl)}
-                      </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveRunId(latestAutoRun.id);
+                      setSubTab('results');
+                    }}
+                    className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+                  >
+                    View Full Results &amp; Trades →
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs font-mono tabular-nums">
+                  <div className="dc-subpanel p-2.5">
+                    <div className="text-[10px] text-slate-500 uppercase">Net PnL</div>
+                    <div className={'text-sm font-bold mt-0.5 ' + (latestAutoRun.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400')}>
+                      {fmtSignedDollars(latestAutoRun.netPnl)}
                     </div>
-                    <div className="dc-subpanel p-2">
-                      <div className="text-[10px] text-slate-400">Trades / Mo</div>
-                      <div className="text-sm font-semibold text-slate-100">
-                        {activeRun.totalTrades} · {activeRun.avgTradesPerMonth}/mo
-                      </div>
+                  </div>
+                  <div className="dc-subpanel p-2.5">
+                    <div className="text-[10px] text-slate-500 uppercase">Trades</div>
+                    <div className="text-sm font-bold text-slate-100 mt-0.5">{latestAutoRun.totalTrades}</div>
+                  </div>
+                  <div className="dc-subpanel p-2.5">
+                    <div className="text-[10px] text-slate-500 uppercase">Win Rate</div>
+                    <div className="text-sm font-bold text-sky-400 mt-0.5">{latestAutoRun.winRatePct.toFixed(1)}%</div>
+                  </div>
+                  <div className="dc-subpanel p-2.5">
+                    <div className="text-[10px] text-slate-500 uppercase">Profit Factor</div>
+                    <div className="text-sm font-bold text-amber-300 mt-0.5">
+                      {Number.isFinite(latestAutoRun.profitFactor) ? latestAutoRun.profitFactor.toFixed(2) : '∞'}
                     </div>
-                    <div className="dc-subpanel p-2">
-                      <div className="text-[10px] text-slate-400">Sharpe / R:R</div>
-                      <div className="text-sm font-semibold text-sky-400">
-                        {activeRun.sharpeRatio} · {activeRun.rewardRiskRatio ?? activeRun.realizedPayoffRatio ?? '—'}R
-                      </div>
-                    </div>
+                  </div>
+                  <div className="dc-subpanel p-2.5">
+                    <div className="text-[10px] text-slate-500 uppercase">Max DD</div>
+                    <div className="text-sm font-bold text-rose-400 mt-0.5">{latestAutoRun.maxDrawdownPct.toFixed(2)}%</div>
                   </div>
                 </div>
-              )}
-            </section>
+              </section>
+            )}
           </div>
-
-          {/* Part 3.2: Parameter Grid Optimizer Results */}
-          {optimizerOpen && optimizerResults.length > 0 && (
-            <section className="dc-panel p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h4 className="text-xs font-semibold text-slate-100">
-                    Grid Optimizer Top Combinations ({optimizerResults.length} tested)
-                  </h4>
-                  <p className="text-[11px] text-slate-400">
-                    Ranked by Sharpe Ratio &amp; Net PnL. Click Apply to inject parameters directly into your PineScript and run.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setOptimizerOpen(false)}
-                  className="text-xs text-slate-400 hover:text-white"
-                >
-                  Close ×
-                </button>
-              </div>
-              <div className="overflow-x-auto max-h-60 overflow-y-auto border border-[var(--dc-border)] rounded">
-                <table className="w-full text-xs text-left font-mono tabular-nums">
-                  <thead className="bg-[#151b26] text-slate-400 border-b border-[var(--dc-border)] sticky top-0">
-                    <tr>
-                      <th className="py-1.5 px-3">Rank</th>
-                      <th className="py-1.5 px-3">SL / TP Ticks</th>
-                      <th className="py-1.5 px-3">Exit Rule</th>
-                      <th className="py-1.5 px-3 text-right">Trades</th>
-                      <th className="py-1.5 px-3 text-right">Win %</th>
-                      <th className="py-1.5 px-3 text-right">PF</th>
-                      <th className="py-1.5 px-3 text-right">Sharpe</th>
-                      <th className="py-1.5 px-3 text-right">Max DD</th>
-                      <th className="py-1.5 px-3 text-right">Net PnL</th>
-                      <th className="py-1.5 px-3 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--dc-border)]">
-                    {optimizerResults.slice(0, 12).map((cand, idx) => (
-                      <tr key={cand.id} className="hover:bg-slate-800/40">
-                        <td className="py-1.5 px-3 text-slate-400">#{idx + 1}</td>
-                        <td className="py-1.5 px-3 text-slate-200">
-                          {cand.slTicksUsed}t / {cand.tpTicksUsed}t
-                        </td>
-                        <td className="py-1.5 px-3 text-sky-300">
-                          {cand.trailingStopTicks
-                            ? `Trail ${cand.trailingStopTicks}t`
-                            : cand.breakevenTriggerTicks
-                              ? `BE @ ${cand.breakevenTriggerTicks}t`
-                              : 'Fixed Bracket'}
-                        </td>
-                        <td className="py-1.5 px-3 text-right">{cand.totalTrades}</td>
-                        <td className="py-1.5 px-3 text-right">{cand.winRatePct}%</td>
-                        <td className="py-1.5 px-3 text-right">{cand.profitFactor}</td>
-                        <td className="py-1.5 px-3 text-right text-sky-400 font-semibold">{cand.sharpeRatio}</td>
-                        <td className="py-1.5 px-3 text-right text-amber-400">-{cand.maxDrawdownPct}%</td>
-                        <td className={`py-1.5 px-3 text-right font-semibold ${cand.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {fmtSignedDollars(cand.netPnl)}
-                        </td>
-                        <td className="py-1.5 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => applyOptimizerCandidate(cand)}
-                            className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-sans font-semibold"
-                          >
-                            Apply
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          )}
-
-          {session && session.candles.length > 0 && (
-            <>
-              {(autoOverlay.greek?.mode === 'cboe_vol_only' || autoOverlay.greek?.mode === 'cboe_vol_bsm') && (
-                <div className="flex items-center justify-between px-3 py-1.5 rounded border border-amber-500/40 bg-amber-500/10 text-[11px] font-mono text-amber-300">
-                  <span>CBOE VOLATILITY ONLY — No free public historical option OI chain archived for this date (zones left blank, zero fake OI)</span>
-                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 font-semibold">CBOE VOL ONLY</span>
-                </div>
-              )}
-              {autoOverlay.greek?.mode === 'eod_archive' && (
-                <div className="flex items-center justify-between px-3 py-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-[11px] font-mono text-emerald-300">
-                  <span>EOD OPTION ARCHIVE — Historical GEX/DEX reconstructed directly from archived public option chain open interest</span>
-                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 font-semibold">REAL EOD OI</span>
-                </div>
-              )}
-              <div className="flex items-center justify-end mb-2">
-                <button
-                  type="button"
-                  onClick={() => setShowFootprint((v) => !v)}
-                  title="Toggle Footprint clusters inside candles (off shows OHLC candlesticks only)"
-                  className={`px-2.5 py-1 rounded border text-[11px] font-medium whitespace-nowrap ${
-                    showFootprint
-                      ? 'bg-sky-600/90 text-white border-sky-500'
-                      : 'dc-subpanel border-[var(--dc-border)] text-slate-300 hover:text-white'
-                  }`}
-                >
-                  {showFootprint ? 'Footprint: On' : 'Footprint: Off (OHLC)'}
-                </button>
-              </div>
-              <OrderflowFootprintChart
-                symbol={`${symbol} AUTO BACKTEST`}
-                candles={session.candles}
-                timeframe={timeframe}
-                bucketStep={bucketStep}
-                candleLimit={candleLimit}
-                endTs={session.candles[session.candles.length - 1].t}
-                lastUpdatedMs={session.candles[session.candles.length - 1].t}
-                autoRefresh={false}
-                showFootprint={showFootprint}
-                onShowFootprintChange={setShowFootprint}
-                historyBarsCount={session.candles.length}
-                liveTicksCount={0}
-                localCachedCount={session.candles.length}
-                historySource={session.history_source}
-                gexLevels={autoOverlay.overlay.gexLevels}
-                gexKeyLevels={autoOverlay.overlay.gexKeyLevels}
-                depthFrames={sessionDepthFrames}
-                externalGexZoneFrames={session.intraday_gex_frames}
-                liveSpot={session.candles[session.candles.length - 1].c}
-                callWallNq={autoOverlay.greek?.call_wall_nq ?? null}
-                putWallNq={autoOverlay.greek?.put_wall_nq ?? null}
-                gammaFlipNq={autoOverlay.greek?.gamma_flip_nq ?? null}
-                netGex={autoOverlay.greek?.net_gex ?? null}
-                netDex={autoOverlay.greek?.net_dex ?? null}
-                tradeMarkers={autoMarkers}
-                overlaySeries={
-                  activeRun?.mode === 'auto_pinescript' && activeRun?.symbol === symbol
-                    ? activeRun.indicatorSeries
-                    : undefined
-                }
-                cloudDrawings={cloudDrawingsBySym?.[symbol]}
-                cloudFixedVp={cloudFixedVpBySym?.[symbol] ?? null}
-                onCloudChartStateChange={handleSymbolCloudChartStateChange}
-                cloudPrefs={cloudPrefs}
-                onCloudPrefsChange={onCloudPrefsChange}
-                timezone={timezone}
-                onTimezoneChange={onTimezoneChange}
-                onBarClick={(bar) => {
-                  const found = autoDebugBars.reduce<SignalDebugBar | null>((best, cur) => {
-                    if (!best) return cur;
-                    return Math.abs(cur.t - bar.t) < Math.abs(best.t - bar.t) ? cur : best;
-                  }, null);
-                  if (found) setInspectedBarDebug(found);
-                }}
-                onMarkerClick={(m) => {
-                  if (m.tradeId) setInspectedAutoTradeId(m.tradeId);
-                  const found = autoDebugBars.reduce<SignalDebugBar | null>((best, cur) => {
-                    if (!best) return cur;
-                    return Math.abs(cur.t - m.time) < Math.abs(best.t - m.time) ? cur : best;
-                  }, null);
-                  if (found) setInspectedBarDebug(found);
-                }}
-                onTimeframeChange={(tf) => void handleTimeframeChange(tf)}
-                onBucketStepChange={(step) => setBucketStep(step)}
-                onCandleLimitChange={(lim) => setCandleLimit(lim)}
-                onEndTsChange={() => {}}
-              />
-
-              {/* #82 Visual Strategy Signal Debugger */}
-              {inspectedBarDebug && (
-                <div className="dc-panel p-4 space-y-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--dc-border)] pb-2">
-                    <div className="flex items-center gap-2 font-mono">
-                      <span className="font-semibold text-sky-400">Visual Signal Debugger</span>
-                      <span className="text-slate-400">{formatZoneStamp(inspectedBarDebug.t, timezone)}</span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                          inspectedBarDebug.fired === 'LONG'
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : inspectedBarDebug.fired === 'SHORT'
-                              ? 'bg-rose-500/20 text-rose-300'
-                              : 'bg-slate-800 text-slate-300'
-                        }`}
-                      >
-                        SIGNAL: {inspectedBarDebug.fired}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-3 text-[11px] font-mono text-slate-300">
-                      <span>C {inspectedBarDebug.close.toFixed(2)}</span>
-                      <span>VWAP {inspectedBarDebug.vwap.toFixed(2)}</span>
-                      <span>Δ {inspectedBarDebug.delta}</span>
-                      <span>RSI {inspectedBarDebug.rsi14}</span>
-                      <button
-                        type="button"
-                        onClick={() => setInspectedBarDebug(null)}
-                        className="text-slate-400 hover:text-white font-sans"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono text-[11px]">
-                    <div className="dc-subpanel p-2.5 space-y-1">
-                      <div className="text-[10px] font-sans uppercase tracking-wider text-sky-400 font-semibold">
-                        Long Rule Conditions
-                      </div>
-                      {inspectedBarDebug.longChecks.length === 0 ? (
-                        <div className="text-slate-500">No long conditions defined.</div>
-                      ) : (
-                        inspectedBarDebug.longChecks.map((ck, idx) => (
-                          <div key={idx} className="flex items-center justify-between gap-2">
-                            <span className="text-slate-200 truncate">{ck.expr}</span>
-                            <span className={ck.passed ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                              {ck.passed ? 'PASS' : 'FAIL'}
-                            </span>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                    <div className="dc-subpanel p-2.5 space-y-1">
-                      <div className="text-[10px] font-sans uppercase tracking-wider text-rose-400 font-semibold">
-                        Short Rule Conditions
-                      </div>
-                      {inspectedBarDebug.shortChecks.length === 0 ? (
-                        <div className="text-slate-500">No short conditions defined.</div>
-                      ) : (
-                        inspectedBarDebug.shortChecks.map((ck, idx) => (
-                          <div key={idx} className="flex items-center justify-between gap-2">
-                            <span className="text-slate-200 truncate">{ck.expr}</span>
-                            <span className={ck.passed ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                              {ck.passed ? 'PASS' : 'FAIL'}
-                            </span>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Part 3.4: Live Chart Rule & Orderflow Telemetry Inspector (when clicking any marker) */}
-              {inspectedAutoTradeId && activeRun && (() => {
-                const tr = activeRun.trades.find((t) => t.id === inspectedAutoTradeId);
-                if (!tr) return null;
-                const ec = tr.entryContext;
-                return (
-                  <div className="dc-panel p-4 space-y-2.5 text-xs">
-                    <div className="flex items-center justify-between border-b border-[var(--dc-border)] pb-2">
-                      <div className="flex items-center gap-2 font-mono">
-                        <span className={tr.side === 'LONG' ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                          {tr.side} ×{tr.qty} @ {tr.entryPrice.toFixed(2)} → {tr.exitPrice.toFixed(2)} ({tr.reason})
-                        </span>
-                        <span className={tr.pnlDollars >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                          {fmtSignedDollars(tr.pnlDollars)}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setInspectedAutoTradeId(null)}
-                        className="text-slate-400 hover:text-white"
-                      >
-                        Close Inspector ×
-                      </button>
-                    </div>
-                    {ec ? (
-                      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono tabular-nums text-[11px]">
-                        <div className="dc-subpanel p-2">
-                          <div className="text-[10px] text-slate-400">VP POC / VA</div>
-                          <div className="text-slate-100">{ec.poc ?? '—'}</div>
-                          <div className="text-[10px] text-slate-400">{ec.val ?? '—'}–{ec.vah ?? '—'}</div>
-                        </div>
-                        <div className="dc-subpanel p-2">
-                          <div className="text-[10px] text-slate-400">VWAP / EMA9·21</div>
-                          <div className="text-sky-300">{ec.vwap ?? '—'}</div>
-                          <div className="text-[10px] text-slate-400">{ec.ema9 ?? '—'} / {ec.ema21 ?? '—'}</div>
-                        </div>
-                        <div className="dc-subpanel p-2">
-                          <div className="text-[10px] text-slate-400">Delta / CVD</div>
-                          <div className={(ec.delta ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                            {ec.delta ?? '—'}
-                          </div>
-                          <div className="text-[10px] text-slate-400">CVD {ec.cvd ?? '—'}</div>
-                        </div>
-                        <div className="dc-subpanel p-2">
-                          <div className="text-[10px] text-slate-400">RSI(14) / MAE·MFE</div>
-                          <div className="text-slate-100">RSI {ec.rsi14 ?? '—'}</div>
-                          <div className="text-[10px] text-slate-400">-{tr.maePoints ?? 0} / +{tr.mfePoints ?? 0} pts</div>
-                        </div>
-                        <div className="dc-subpanel p-2">
-                          <div className="text-[10px] text-slate-400">GEX Walls / Flip</div>
-                          <div className="text-amber-300">{ec.callWall ?? '—'} / {ec.putWall ?? '—'}</div>
-                          <div className="text-[10px] text-slate-400">Flip {ec.gammaFlip ?? '—'}</div>
-                        </div>
-                        <div className="dc-subpanel p-2">
-                          <div className="text-[10px] text-slate-400">Fired Rules</div>
-                          <div className="text-sky-300 truncate" title={(ec.firedRules || []).join(' & ')}>
-                            {(ec.firedRules || []).join(' & ') || '—'}
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-slate-400">No telemetry snapshot captured on this legacy trade.</p>
-                    )}
-                  </div>
-                );
-              })()}
-            </>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {/* ==================== 4. CLEAN RESULTS LEDGER & PERFORMANCE METRICS ==================== */}
       {subTab === 'results' && (
@@ -4572,15 +3542,6 @@ export function BacktestingWorkspace({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={aiReviewLoading || !activeRun.trades.length}
-                    onClick={() => void handleAnalyzeTradesWithAi()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-semibold"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>{aiReviewLoading ? 'Analyzing Trades...' : activeRun.aiReview ? 'Re-Analyze with AI' : 'Analyze Trades with AI'}</span>
-                  </button>
                   <button
                     type="button"
                     onClick={() => exportCsv(activeRun)}
@@ -4640,22 +3601,6 @@ export function BacktestingWorkspace({
                   </button>
                 </div>
               </div>
-
-              {aiReviewError && (
-                <div className="border border-rose-500/40 bg-rose-500/10 rounded-lg px-4 py-2.5 text-xs text-rose-400 flex flex-wrap items-center justify-between gap-3">
-                  <span>AI Trade Review error: {aiReviewError}</span>
-                  {(aiNeedsKeyAlert || (aiProvidersStatus && !aiProvidersStatus.anyConfigured)) && onOpenAiSettings && (
-                    <button
-                      type="button"
-                      onClick={onOpenAiSettings}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold whitespace-nowrap shrink-0"
-                    >
-                      <Settings className="w-3 h-3" />
-                      <span>Go to Settings → AI Providers</span>
-                    </button>
-                  )}
-                </div>
-              )}
 
               {/* Primary Requested Metrics Grid */}
               <div className="dc-panel overflow-hidden">
@@ -4719,56 +3664,6 @@ export function BacktestingWorkspace({
                   ))}
                 </div>
               </div>
-
-              {/* AI Execution Coach & Trade-by-Trade Review Panel */}
-              {activeRun.aiReview && (
-                <section className="dc-panel p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--dc-border)] pb-2.5">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-violet-400" />
-                      <h4 className="text-xs font-semibold text-slate-100 uppercase tracking-wider">
-                        AI Session Review &amp; Execution Coach
-                      </h4>
-                    </div>
-                    <div className="flex items-center gap-2 text-[11px] font-mono">
-                      <span className="text-emerald-400">
-                        GOOD: {activeRun.aiReview.tradeReviews.filter((r) => r.verdict === 'GOOD').length}
-                      </span>
-                      <span className="text-amber-400">
-                        MIXED: {activeRun.aiReview.tradeReviews.filter((r) => r.verdict === 'MIXED').length}
-                      </span>
-                      <span className="text-rose-400">
-                        MISTAKE: {activeRun.aiReview.tradeReviews.filter((r) => r.verdict === 'MISTAKE').length}
-                      </span>
-                    </div>
-                  </div>
-
-                  <p className="text-xs text-slate-200 leading-relaxed">{activeRun.aiReview.overallSummary}</p>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                    <div className="dc-subpanel p-3 space-y-1.5">
-                      <div className="font-semibold text-emerald-400 text-[11px] uppercase tracking-wider">
-                        What You Did Right
-                      </div>
-                      <ul className="space-y-1 text-slate-300 list-disc list-inside">
-                        {activeRun.aiReview.strengths.map((s, idx) => (
-                          <li key={idx}>{s}</li>
-                        ))}
-                      </ul>
-                    </div>
-                    <div className="dc-subpanel p-3 space-y-1.5">
-                      <div className="font-semibold text-rose-400 text-[11px] uppercase tracking-wider">
-                        Mistakes &amp; Leaks to Fix
-                      </div>
-                      <ul className="space-y-1 text-slate-300 list-disc list-inside">
-                        {activeRun.aiReview.mistakesToFix.map((m, idx) => (
-                          <li key={idx}>{m}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
-                </section>
-              )}
 
               {/* Secondary Deep Risk Strip (includes MAE/MFE & Stress Cost) */}
               {(() => {
@@ -5134,7 +4029,6 @@ export function BacktestingWorkspace({
                         <th className="py-2 px-3 text-right">MAE / MFE</th>
                         <th className="py-2 px-3 text-right">PnL $</th>
                         <th className="py-2 px-3">Reason</th>
-                        <th className="py-2 px-3">AI Review</th>
                         <th className="py-2 px-3">Setup Tag</th>
                         <th className="py-2 px-3">Note</th>
                         <th className="py-2 px-3 text-right">Replay</th>
@@ -5142,10 +4036,6 @@ export function BacktestingWorkspace({
                     </thead>
                     <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
                       {activeRun.trades.map((t) => {
-                        const review: AiTradeReviewItem | undefined = activeRun.aiReview?.tradeReviews.find(
-                          (r) => r.tradeId === t.id,
-                        );
-                        const isExpanded = expandedTradeReviewId === t.id;
                         return (
                           <Fragment key={t.id}>
                             <tr className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
@@ -5165,25 +4055,6 @@ export function BacktestingWorkspace({
                                 {fmtSignedDollars(t.pnlDollars)}
                               </td>
                               <td className="py-1.5 px-3 text-amber-400">{t.reason}</td>
-                              <td className="py-1.5 px-3">
-                                {review ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => setExpandedTradeReviewId(isExpanded ? null : t.id)}
-                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
-                                      review.verdict === 'GOOD'
-                                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                                        : review.verdict === 'MISTAKE'
-                                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-                                          : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                                    }`}
-                                  >
-                                    {review.verdict} {isExpanded ? '▴' : '▾'}
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-500">—</span>
-                                )}
-                              </td>
                               <td className="py-1.5 px-3 font-sans">
                                 <select
                                   value={t.setupTag || 'Untagged'}
@@ -5217,26 +4088,6 @@ export function BacktestingWorkspace({
                                 </button>
                               </td>
                             </tr>
-                            {isExpanded && review && (
-                              <tr key={`${t.id}_rev`} className="bg-[#0e1420]/90 font-sans">
-                                <td colSpan={12} className="px-4 py-2.5 text-xs border-b border-[var(--dc-border)]">
-                                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                                    <div>
-                                      <span className="text-[10px] uppercase tracking-wider text-emerald-400 font-semibold">Right: </span>
-                                      <span className="text-slate-200">{review.whatYouDidRight}</span>
-                                    </div>
-                                    <div>
-                                      <span className="text-[10px] uppercase tracking-wider text-rose-400 font-semibold">Wrong: </span>
-                                      <span className="text-slate-200">{review.whatWentWrong}</span>
-                                    </div>
-                                    <div>
-                                      <span className="text-[10px] uppercase tracking-wider text-sky-400 font-semibold">Fix: </span>
-                                      <span className="text-slate-200">{review.fix}</span>
-                                    </div>
-                                  </div>
-                                </td>
-                              </tr>
-                            )}
                           </Fragment>
                         );
                       })}

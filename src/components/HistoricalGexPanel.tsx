@@ -122,8 +122,6 @@ export function HistoricalGexPanel({
     let parsed = NaN;
     if (timezone === 'UTC') {
       parsed = Date.parse(jumpDateInput.endsWith('Z') ? jumpDateInput : `${jumpDateInput}Z`);
-    } else if (timezone === 'LOC') {
-      parsed = Date.parse(jumpDateInput);
     } else {
       const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(jumpDateInput);
       if (m) {

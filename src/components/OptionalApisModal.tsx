@@ -12,11 +12,10 @@ import {
 interface SourcesStatusPayload {
   alpacaConfigured?: boolean;
   alpacaFeed?: string;
-  geminiConfigured?: boolean;
 }
 
 interface OptionalApiCardSpec {
-  id: 'alpaca' | 'gemini';
+  id: 'alpaca';
   name: string;
   badge: string;
   configured: boolean;
@@ -73,7 +72,6 @@ export const OptionalApisModal: React.FC<OptionalApisModalProps> = ({ open, onCl
   if (!open) return null;
 
   const alpacaOn = Boolean(status?.alpacaConfigured);
-  const geminiOn = Boolean(status?.geminiConfigured);
 
   const cards: OptionalApiCardSpec[] = [
     {
@@ -97,23 +95,6 @@ export const OptionalApisModal: React.FC<OptionalApisModalProps> = ({ open, onCl
       portalLabel: 'Open Alpaca API Keys Page',
       secondaryUrl: 'https://alpaca.markets/data',
       secondaryLabel: 'Docs',
-    },
-    {
-      id: 'gemini',
-      name: 'Gemini API',
-      badge: 'Optional · AI Tools',
-      configured: geminiOn,
-      statusDetail: geminiOn ? 'Connected' : 'Not added yet',
-      benefits: [
-        'Enables AI PineScript generation from your chart levels and rules',
-        'Enables automated trade review summaries inside the backtester',
-      ],
-      withoutIt:
-        'All charts, Greeks, GEX/DEX levels, footprint orderflow, paper trading, and backtesting work 100% without it.',
-      envVars: ['GEMINI_API_KEY'],
-      copyText: 'GEMINI_API_KEY=',
-      portalUrl: 'https://aistudio.google.com/apikey',
-      portalLabel: 'Open Google AI Studio Keys',
     },
   ];
 

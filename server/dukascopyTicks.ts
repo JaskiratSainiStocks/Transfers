@@ -25,7 +25,7 @@ export interface DukascopyArchivedBar {
 }
 
 export interface DukascopyInstrumentSpec {
-  symbol: 'NQ' | 'ES' | 'GC';
+  symbol: 'NQ' | 'ES' | 'GC' | 'BTC';
   instrument: InstrumentType;
   label: string;
   earliestDate: string;
@@ -53,6 +53,13 @@ export const DUKASCOPY_MARKET_MAP: Record<string, DukascopyInstrumentSpec> = {
     label: 'XAUUSD (Spot Gold proxy)',
     earliestDate: '2003-05-05',
     tickStep: 0.1,
+  },
+  BTC: {
+    symbol: 'BTC',
+    instrument: 'btcusd',
+    label: 'BTCUSD (Bitcoin spot CFD proxy)',
+    earliestDate: '2017-05-07',
+    tickStep: 0.5,
   },
 };
 

@@ -60,20 +60,10 @@ export type SelectedChartObject = { kind: 'drawing'; id: string } | { kind: 'vp_
 export type IndicatorPanelView =
   | 'all'
   | 'vwap'
-  | 'hvn'
-  | 'svp'
-  | 'composite_vp'
-  | 'tpo'
-  | 'delta_flip'
-  | 'poor_hl'
-  | 'orb'
-  | 'levels'
-  | 'gex'
-  | 'bubbles'
-  | 'dom'
-  | 'cvd'
   | 'rsi'
-  | 'pine'
+  | 'cvd'
+  | 'ema'
+  | 'dom'
   | 'style';
 
 export interface ChartStyleCfg {
@@ -91,6 +81,8 @@ export interface VwapIndicatorCfg {
   anchor: 'session' | 'daily' | 'weekly' | 'monthly';
   source: 'hlc3' | 'ohlc4' | 'hl2' | 'close';
   lineColor: string;
+  lineWidth?: number;
+  lineStyle?: 'solid' | 'dashed';
   band1Enabled: boolean;
   band1Mult: number;
   band1Color: string;
@@ -106,6 +98,52 @@ export interface VwapIndicatorCfg {
   autoSwingLow: boolean;
   swingLookback: number;
   showBandLabels: boolean;
+}
+
+export type PriceSource = 'close' | 'open' | 'high' | 'low' | 'hl2' | 'hlc3' | 'ohlc4';
+
+export interface EmaLineCfg {
+  id: string;
+  enabled: boolean;
+  period: number;
+  source: PriceSource;
+  color: string;
+  lineWidth: number;
+  lineStyle: 'solid' | 'dashed';
+}
+
+export interface EmaIndicatorCfg {
+  enabled: boolean;
+  visible: boolean;
+  showLabels: boolean;
+  lines: EmaLineCfg[];
+}
+
+export interface RsiIndicatorCfg {
+  enabled: boolean;
+  visible: boolean;
+  period: number;
+  source: PriceSource;
+  ob: number;
+  os: number;
+  lineColor: string;
+  lineWidth: number;
+  obColor: string;
+  osColor: string;
+  showBandFill: boolean;
+  showMidline: boolean;
+  paneHeight: number;
+}
+
+export interface CvdIndicatorCfg {
+  lineColor: string;
+  lineWidth: number;
+  posBarColor: string;
+  negBarColor: string;
+  showHistogram: boolean;
+  showDivergence: boolean;
+  showZeroLine: boolean;
+  paneHeight: number;
 }
 
 export interface HvnIndicatorCfg {
@@ -222,6 +260,11 @@ export interface DomDepthCfg {
   minSizeFilter: number;
   showPullStack: boolean;
   showSpoofAlerts: boolean;
+  bidColor?: string;
+  askColor?: string;
+  opacity?: number;
+  showSpreadLines?: boolean;
+  barHeightPx?: number;
 }
 
 export interface SessionLevelsCfg {

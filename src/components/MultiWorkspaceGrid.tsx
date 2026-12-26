@@ -1148,7 +1148,6 @@ export function MultiWorkspaceGrid({
                         : undefined
                     }
                     pinnedGammaStrikes={pinnedGammaStrikesBySym?.[pane.symbol]}
-                    intradayGexMigration={snap?.intraday_gex_migration}
                     cloudDrawings={cloudDrawingsBySym?.[pane.symbol]}
                     cloudFixedVp={cloudFixedVpBySym?.[pane.symbol]}
                     onCloudChartStateChange={onCloudChartStateChange}

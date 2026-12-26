@@ -365,6 +365,13 @@ export function ButterflyCloudSelectorInline({
         >
           Daily + VP/Δ
         </button>
+        <button
+          type="button"
+          onClick={() => onChange(['15m_gex', '15m_dex', 'daily_gex'])}
+          className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-[9.5px] font-mono text-slate-400 hover:text-sky-200 hover:border-sky-500/60 transition-colors"
+        >
+          3 Greeks
+        </button>
       </div>
     </div>
   );

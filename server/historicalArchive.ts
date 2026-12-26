@@ -19,6 +19,7 @@ import {
 import type { MarketSpec } from '../src/lib/marketCatalog.ts';
 import {
   ensureHistoricalGexBackfill,
+  getVolatilityIndexSummary,
   loadArchivedGexDays,
   loadArchivedGexFrames,
   lookupArchivedGexDay,
@@ -2487,10 +2488,22 @@ export async function getBacktestAvailability(
   const vixDates = Object.keys(cboeVol.vixByDate).sort();
   const volumeDaysSet = new Set<string>();
   const orderflowDaysSet = new Set<string>();
+  const dukaDays = listCachedDukascopyDays(spec.id);
+  const alpacaOfDays = listCachedAlpacaOrderflowDays(spec.id);
+  const binAggDays = listCachedBinanceAggDays(spec.id);
+  const dukaSpec = getDukascopySpec(spec.id);
+  const alpacaOn = isAlpacaConfigured();
+
+  const footprintEarliestCandidates = [
+    dukaSpec?.earliestDate || null,
+    crypto ? '2017-08-17' : isGold ? '2020-09-01' : null,
+  ].filter((d): d is string => Boolean(d)).sort();
+  const footprintEarliest = footprintEarliestCandidates[0] || null;
+
   if (crypto) {
-    // Binance Vision daily/monthly klines + aggTrades continuous 24/7 since Aug 2017
+    // Binance Vision daily/monthly klines + aggTrades & Dukascopy btcusd continuous 24/7 since May 2017
     for (const d of availableDays) {
-      if (d >= '2017-08-17') {
+      if (d >= (footprintEarliest || '2017-05-07')) {
         volumeDaysSet.add(d);
         orderflowDaysSet.add(d);
       }
@@ -2501,53 +2514,63 @@ export async function getBacktestAvailability(
         volumeDaysSet.add(b.date);
       }
     }
-    if (isGold) {
-      // Binance PAXGUSDT 1m + aggTrades provides free gold orderflow back to Sep 2020
-      let cur = Date.parse('2020-09-01T00:00:00Z');
+    // Include forever-free zero-key Dukascopy tick-by-tick Bid/Ask history (NQ 2013+, ES 2012+, GC 2003+)
+    if (footprintEarliest) {
+      let cur = Date.parse(`${footprintEarliest}T00:00:00Z`);
       const end = Date.parse(`${todayIso}T00:00:00Z`);
       while (cur <= end) {
-        orderflowDaysSet.add(new Date(cur).toISOString().slice(0, 10));
+        const dt = new Date(cur);
+        const dow = dt.getUTCDay();
+        if (dow !== 0 && dow !== 6) {
+          orderflowDaysSet.add(dt.toISOString().slice(0, 10));
+        }
         cur += 86_400_000;
-      }
-    } else {
-      // Equity futures: recent rolling 60d free OHLCV/orderflow window + cached live ticks
-      const recentStart = agoIso(60);
-      for (const b of spotBars) {
-        if (b.date >= recentStart) orderflowDaysSet.add(b.date);
       }
     }
   }
-  const dukaDays = listCachedDukascopyDays(spec.id);
-  const alpacaOfDays = listCachedAlpacaOrderflowDays(spec.id);
-  const binAggDays = listCachedBinanceAggDays(spec.id);
-  const dukaSpec = getDukascopySpec(spec.id);
-  const alpacaOn = isAlpacaConfigured();
 
   for (const cd of cachedBacktestDays) {
     volumeDaysSet.add(cd);
   }
+  const footprintCachedSet = new Set<string>(cachedBacktestDays);
   for (const dd of dukaDays) {
     volumeDaysSet.add(dd);
     orderflowDaysSet.add(dd);
+    footprintCachedSet.add(dd);
   }
   for (const ad of alpacaOfDays) {
     volumeDaysSet.add(ad);
     orderflowDaysSet.add(ad);
+    footprintCachedSet.add(ad);
   }
   for (const bad of binAggDays) {
     volumeDaysSet.add(bad);
     orderflowDaysSet.add(bad);
+    footprintCachedSet.add(bad);
   }
+  const footprintCachedSorted = [...footprintCachedSet].sort();
+  const footprintLatest = footprintCachedSorted[footprintCachedSorted.length - 1] || null;
+  const footprintSources = [
+    dukaSpec ? `Dukascopy (${dukaSpec.instrument})` : null,
+    crypto ? 'Binance Vision (BTCUSDT)' : isGold ? 'Binance Vision (PAXGUSDT)' : null,
+    alpacaOn && !crypto ? `Alpaca IEX (${spec.id === 'NQ' ? 'QQQ' : spec.id === 'ES' ? 'SPY' : 'GLD'})` : null,
+  ].filter(Boolean).join(' · ');
+
   const greeksDays = [...vaultDaysSet].sort();
   const volumeDays = [...volumeDaysSet].sort();
   const orderflowDays = [...orderflowDaysSet].sort();
   const matchedDays = greeksDays.filter((d) => volumeDaysSet.has(d));
 
+  const ivIdx = getVolatilityIndexSummary(spec.id);
+  const ivNote = ivIdx.available
+    ? ` Plus ${ivIdx.count.toLocaleString()}d ${ivIdx.label} (${ivIdx.earliestDate} → ${ivIdx.latestDate}).`
+    : '';
+
   const freeDataNote = crypto
-    ? `BTC has 100% free zero-key Binance Vision 1m + aggTrades volume/orderflow (2017+) matched directly to Deribit options (2018+). Synced locally: ${binAggDays.length} aggTrades day(s).`
+    ? `BTC has ${orderflowDays.length.toLocaleString()}d forever-free footprint history (${footprintEarliest}+ · ${footprintCachedSorted.length}d cached) via Dukascopy btcusd & Binance Vision aggTrades, Deribit rolling 2y options, and Deribit DVOL (2021+).${ivNote}`
     : isGold
-      ? `GC matches GLD daily options with Dukascopy XAUUSD tick proxy (${dukaSpec?.earliestDate || '2003-05-05'}+ · ${dukaDays.length} cached), Binance PAXGUSDT aggTrades (2020+ · ${binAggDays.length} cached), and free Alpaca IEX GLD trades+quotes (2016+ · ${alpacaOfDays.length} cached).${alpacaOn ? '' : ' Optional: add free Alpaca keys to enable IEX GLD import.'}`
-      : `${spec.id} matches daily GEX/options (2008–2025+) with Yahoo/Stooq daily (2000+), free zero-key Dukascopy tick proxy (${dukaSpec?.earliestDate || '2012'}+ · ${dukaDays.length} cached), and free Alpaca IEX ${spec.id === 'NQ' ? 'QQQ' : 'SPY'} trades+quotes (2016+ · ${alpacaOfDays.length} cached).${alpacaOn ? '' : ' Optional: add free Alpaca keys to unlock IEX import.'}`;
+      ? `GC has ${orderflowDays.length.toLocaleString()}d forever-free footprint history (${footprintEarliest}+ · ${footprintCachedSorted.length}d cached) via Dukascopy XAUUSD & Binance PAXGUSDT aggTrades, plus GLD options and FRED GVZCLS gold IV (2008+).${ivNote}`
+      : `${spec.id} has ${orderflowDays.length.toLocaleString()}d forever-free footprint history (${footprintEarliest}+ · ${footprintCachedSorted.length}d cached) via Dukascopy ${dukaSpec?.instrument || ''}, daily GEX/options (2008+), and Yahoo/Stooq daily (2000+).`;
 
   return {
     symbol: spec.id,
@@ -2571,6 +2594,16 @@ export async function getBacktestAvailability(
     orderflow_earliest_date: orderflowDays[0] || null,
     matched_count: matchedDays.length,
     free_data_note: freeDataNote,
+    iv_index_label: ivIdx.label,
+    iv_index_days: ivIdx.count,
+    iv_index_earliest: ivIdx.earliestDate,
+    iv_index_latest: ivIdx.latestDate,
+    iv_index_value: ivIdx.latestValue,
+    footprint_cached_days: footprintCachedSorted.length,
+    footprint_available_days: orderflowDays.length,
+    footprint_earliest_date: footprintEarliest,
+    footprint_latest_date: footprintLatest,
+    footprint_sources: footprintSources || null,
   };
 }
 

@@ -7,6 +7,7 @@ import {
   GEX_DIR,
   ensureDataDirs,
   getGexMarketDir,
+  getGreeksExportDir,
   listFilesRecursive,
   replaceDatedFile,
   resolveGexUnderlyingBucket,
@@ -1167,18 +1168,236 @@ async function backfillDoltHubVolatilityAndGreeks(
 }
 
 /**
- * 5) BTC Full Historical GEX + DEX Backfill via Unauthenticated Deribit History API (2018-04-01 -> today)
+ * 5) Forever-Free Implied Volatility Index Archives:
+ *    - GC: FRED GVZCLS (Cboe Gold ETF Volatility Index, 2008-06-03 -> latest, ~4,660+ trading days)
+ *    - BTC: Deribit DVOL (Bitcoin Volatility Index, 2021-03-24 -> today, ~2,100+ days)
+ *    Stored separately in data/Greeks_All/<MARKET>/ so they never pollute strike-level OI/GEX.
+ */
+export interface DailyIvIndexPoint {
+  date: string;
+  close: number;
+  open?: number;
+  high?: number;
+  low?: number;
+}
+
+export interface DailyIvIndexFile {
+  symbol: 'GC' | 'BTC';
+  label: string;
+  source: string;
+  updatedAt: number;
+  points: DailyIvIndexPoint[];
+}
+
+export interface DailyIvIndexSummary {
+  available: boolean;
+  symbol: string;
+  label: string | null;
+  source: string | null;
+  count: number;
+  earliestDate: string | null;
+  latestDate: string | null;
+  latestValue: number | null;
+}
+
+const ivFileCache = new Map<string, DailyIvIndexFile>();
+
+function getIvIndexFilePath(symbol: 'GC' | 'BTC'): string {
+  const dir = getGreeksExportDir(symbol);
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, symbol === 'GC' ? 'gvz_daily.json.gz' : 'dvol_daily.json.gz');
+}
+
+export function loadVolatilityIndexFile(symbol: string): DailyIvIndexFile | null {
+  const sym = String(symbol || '').toUpperCase().trim();
+  if (sym !== 'GC' && sym !== 'BTC') return null;
+  const cached = ivFileCache.get(sym);
+  if (cached) return cached;
+  const fp = getIvIndexFilePath(sym);
+  if (!fs.existsSync(fp)) return null;
+  try {
+    const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(fp)).toString('utf-8')) as DailyIvIndexFile;
+    if (parsed && Array.isArray(parsed.points)) {
+      ivFileCache.set(sym, parsed);
+      return parsed;
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+  return null;
+}
+
+export function getVolatilityIndexSummary(symbol: string): DailyIvIndexSummary {
+  const sym = String(symbol || '').toUpperCase().trim();
+  const file = loadVolatilityIndexFile(sym);
+  if (!file || file.points.length === 0) {
+    return {
+      available: false,
+      symbol: sym,
+      label: sym === 'GC' ? 'Cboe Gold IV (GVZ)' : sym === 'BTC' ? 'Deribit BTC DVOL' : null,
+      source: sym === 'GC' ? 'FRED GVZCLS' : sym === 'BTC' ? 'Deribit DVOL API' : null,
+      count: 0,
+      earliestDate: null,
+      latestDate: null,
+      latestValue: null,
+    };
+  }
+  const first = file.points[0];
+  const last = file.points[file.points.length - 1];
+  return {
+    available: true,
+    symbol: sym,
+    label: file.label,
+    source: file.source,
+    count: file.points.length,
+    earliestDate: first.date,
+    latestDate: last.date,
+    latestValue: Number.isFinite(last.close) ? Number(last.close.toFixed(2)) : null,
+  };
+}
+
+export async function backfillFredGvzSeries(force = false): Promise<DailyIvIndexSummary> {
+  const manifestKey = 'fred:GC:gvzcls';
+  if (!force && isSourceCompleted(manifestKey, 6 * 3_600_000) && loadVolatilityIndexFile('GC')) {
+    return getVolatilityIndexSummary('GC');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetch('https://fred.stlouisfed.org/graph/fredgraph.csv?id=GVZCLS', {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!res.ok) throw new Error(`FRED GVZCLS HTTP ${res.status}`);
+    const csv = await res.text();
+    const byDate = new Map<string, DailyIvIndexPoint>();
+    const existing = loadVolatilityIndexFile('GC');
+    if (existing) {
+      for (const p of existing.points) byDate.set(p.date, p);
+    }
+    const lines = csv.split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+      const raw = lines[i].trim();
+      if (!raw) continue;
+      const comma = raw.indexOf(',');
+      if (comma < 0) continue;
+      const dateStr = raw.slice(0, comma).trim();
+      const valStr = raw.slice(comma + 1).trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !valStr || valStr === '.') continue;
+      const val = Number(valStr);
+      if (!Number.isFinite(val) || val <= 0) continue;
+      byDate.set(dateStr, { date: dateStr, close: Number(val.toFixed(2)) });
+    }
+    const points = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+    if (points.length > 0) {
+      const payload: DailyIvIndexFile = {
+        symbol: 'GC',
+        label: 'Cboe Gold IV (GVZ)',
+        source: 'FRED GVZCLS',
+        updatedAt: Date.now(),
+        points,
+      };
+      const fp = getIvIndexFilePath('GC');
+      const tmp = `${fp}.tmp`;
+      fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify(payload)));
+      fs.renameSync(tmp, fp);
+      ivFileCache.set('GC', payload);
+      markSourceCompleted(manifestKey, points.length);
+    }
+  } catch (err) {
+    console.warn('[FreeGexBackfill] FRED GVZCLS fetch notice:', err instanceof Error ? err.message : err);
+  } finally {
+    clearTimeout(timer);
+  }
+  return getVolatilityIndexSummary('GC');
+}
+
+export async function backfillDeribitDvolSeries(force = false): Promise<DailyIvIndexSummary> {
+  const manifestKey = 'deribit:BTC:dvol_daily';
+  if (!force && isSourceCompleted(manifestKey, 6 * 3_600_000) && loadVolatilityIndexFile('BTC')) {
+    return getVolatilityIndexSummary('BTC');
+  }
+  const byDate = new Map<string, DailyIvIndexPoint>();
+  const existing = loadVolatilityIndexFile('BTC');
+  if (existing) {
+    for (const p of existing.points) byDate.set(p.date, p);
+  }
+  // Deribit DVOL launched 2021-03-24; fetch in 900-day chunks up to today
+  const startFloor = Date.parse('2021-03-24T00:00:00Z');
+  const nowMs = Date.now();
+  const chunkMs = 900 * 86_400_000;
+  try {
+    let cursor = startFloor;
+    while (cursor < nowMs) {
+      const end = Math.min(nowMs, cursor + chunkMs);
+      const url = `https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${cursor}&end_timestamp=${end}&resolution=1D`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20_000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (res.ok) {
+          const json = (await res.json()) as { result?: { data?: number[][] } };
+          const rows = json?.result?.data || [];
+          for (const row of rows) {
+            if (!Array.isArray(row) || row.length < 5) continue;
+            const ts = Number(row[0]);
+            const o = Number(row[1]);
+            const h = Number(row[2]);
+            const l = Number(row[3]);
+            const c = Number(row[4]);
+            if (!Number.isFinite(ts) || !Number.isFinite(c) || c <= 0) continue;
+            const dateStr = new Date(ts).toISOString().slice(0, 10);
+            byDate.set(dateStr, {
+              date: dateStr,
+              open: Number.isFinite(o) ? Number(o.toFixed(2)) : undefined,
+              high: Number.isFinite(h) ? Number(h.toFixed(2)) : undefined,
+              low: Number.isFinite(l) ? Number(l.toFixed(2)) : undefined,
+              close: Number(c.toFixed(2)),
+            });
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      cursor = end;
+      if (cursor < nowMs) await new Promise((r) => setTimeout(r, 120));
+    }
+    const points = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+    if (points.length > 0) {
+      const payload: DailyIvIndexFile = {
+        symbol: 'BTC',
+        label: 'Deribit BTC DVOL',
+        source: 'Deribit Public API (DVOL 1D)',
+        updatedAt: Date.now(),
+        points,
+      };
+      const fp = getIvIndexFilePath('BTC');
+      const tmp = `${fp}.tmp`;
+      fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify(payload)));
+      fs.renameSync(tmp, fp);
+      ivFileCache.set('BTC', payload);
+      markSourceCompleted(manifestKey, points.length);
+    }
+  } catch (err) {
+    console.warn('[FreeGexBackfill] Deribit DVOL fetch notice:', err instanceof Error ? err.message : err);
+  }
+  return getVolatilityIndexSummary('BTC');
+}
+
+/**
+ * 6) BTC Rolling 2-Year Options GEX + DEX Backfill via Unauthenticated Deribit History API
+ *    Sweeps newest-first (yesterday -> ~760d back) without wasting requests on purged pre-2024 dates.
  */
 async function backfillDeribitBtcDays(
   fetchDeribitFn: (currency: 'BTC' | 'ETH', tsMs: number) => Promise<any>,
-  lookbackDays = 3200,
+  lookbackDays = 760,
 ): Promise<void> {
-  const manifestKey = 'deribit:BTC:max';
-  if (isSourceCompleted(manifestKey, 12 * 3_600_000)) return;
+  const manifestKey = 'deribit:BTC:rolling_2y_v2';
+  if (isSourceCompleted(manifestKey, 6 * 3_600_000)) return;
 
   const existing = getDaysMap('BTC');
   const nowMs = Date.now();
-  const minTs = Date.parse('2018-04-01T00:00:00Z');
+  const minTs = nowMs - lookbackDays * 86_400_000;
   const missingDates: string[] = [];
   for (let d = 1; d <= lookbackDays; d++) {
     const t = nowMs - d * 86_400_000;
@@ -1191,21 +1410,18 @@ async function backfillDeribitBtcDays(
     return;
   }
 
-  // Spread initial samples evenly across the full 2018–2026 range (up to 120 dates/cycle) so deep history fills quickly
-  const stride = missingDates.length > 240 ? Math.max(1, Math.floor(missingDates.length / 90)) : 1;
-  const prioritizedDates = [
-    ...missingDates.filter((_, idx) => idx % stride === 0),
-    ...missingDates.filter((_, idx) => idx % stride !== 0),
-  ];
-
   const batch: ArchivedGexDay[] = [];
   let fetched = 0;
-  for (const dateStr of prioritizedDates) {
+  let saved = 0;
+  let consecutiveEmpty = 0;
+  for (const dateStr of missingDates) {
     const ts = Date.parse(`${dateStr}T20:00:00Z`);
     if (ts < minTs || ts > Date.now()) continue;
+    let hadData = false;
     try {
       const der = await fetchDeribitFn('BTC', ts);
       if (der && Array.isArray(der.gexRows) && der.gexRows.length >= 4 && der.spot > 0) {
+        hadData = true;
         let dexCall: number | null = null;
         let dexPut: number | null = null;
         let maxD = Number.NEGATIVE_INFINITY;
@@ -1252,23 +1468,32 @@ async function backfillDeribitBtcDays(
           sourceKind: 'deribit',
           strikes: strikes.sort((a, b) => a.s - b.s),
         });
+        saved++;
       }
     } catch {
       // continue on transient Deribit errors
     }
 
+    if (hadData) {
+      consecutiveEmpty = 0;
+    } else {
+      consecutiveEmpty++;
+      // Only stop early once past the most recent 60 days so a few quiet weekends never halt a sweep
+      if (fetched > 60 && consecutiveEmpty >= 18) break;
+    }
+
     fetched++;
-    if (batch.length >= 15) {
+    if (batch.length >= 20) {
       upsertArchivedDays('BTC', batch.splice(0, batch.length));
     }
-    await new Promise((r) => setTimeout(r, 200));
-    if (fetched >= 120) break;
+    await new Promise((r) => setTimeout(r, 140));
+    if (fetched >= 420) break;
   }
 
   if (batch.length > 0) {
     upsertArchivedDays('BTC', batch);
   }
-  markSourceCompleted(manifestKey, fetched);
+  markSourceCompleted(manifestKey, saved);
 }
 
 const QQQ_PARQUET_YEARS = [
@@ -1299,7 +1524,6 @@ export function ensureHistoricalGexBackfill(
           backfillBullflowLatest('NQ', 'QQQ', futMap, fallbackRatio),
           backfillEunhoonSnapshots(futMap, new Map()),
         ]);
-        // Un-capped full QQQ real OI parquet archive: 2025 -> 2011 (15 years), paced to avoid GitHub CDN 503 throttling
         if (etfMap.size > 0) {
           for (const yr of QQQ_PARQUET_YEARS) {
             if (githubRawCooldownUntilMs > Date.now()) break;
@@ -1320,7 +1544,6 @@ export function ensureHistoricalGexBackfill(
           backfillEunhoonSnapshots(new Map(), futMap),
           backfillDoltHubVolatilityAndGreeks('ES', 'SPY', futMap, fallbackRatio, '2026-01-01'),
         ]);
-        // Un-capped full SPY real OI parquet archive: 2025 -> 2008 (18 years), paced to avoid GitHub CDN 503 throttling
         if (etfMap.size > 0) {
           for (const yr of SPY_PARQUET_YEARS) {
             if (githubRawCooldownUntilMs > Date.now()) break;
@@ -1332,9 +1555,13 @@ export function ensureHistoricalGexBackfill(
         const futMap = await fetchYahooDailyCloseMap('GC=F');
         await Promise.all([
           backfillBullflowLatest('GC', 'GLD', futMap, 10.82),
+          backfillFredGvzSeries(),
         ]);
-      } else if (sym === 'BTC' && fetchDeribitFn) {
-        await backfillDeribitBtcDays(fetchDeribitFn, 3200);
+      } else if (sym === 'BTC') {
+        await backfillDeribitDvolSeries();
+        if (fetchDeribitFn) {
+          await backfillDeribitBtcDays(fetchDeribitFn, 760);
+        }
       }
     } finally {
       inFlightTasks.delete(key);
@@ -1350,9 +1577,13 @@ export function startBackgroundFreeGexWarmup(
 ) {
   if (warmupStarted) return;
   warmupStarted = true;
-  // Delay 2s after server listen so initial live snapshot / chart requests have full bandwidth first
   setTimeout(async () => {
     try {
+      // Pull lightweight forever-free IV upgrades immediately (<2s total)
+      await Promise.all([
+        backfillFredGvzSeries(),
+        backfillDeribitDvolSeries(),
+      ]);
       await ensureHistoricalGexBackfill('NQ');
       await ensureHistoricalGexBackfill('ES');
       await ensureHistoricalGexBackfill('GC');

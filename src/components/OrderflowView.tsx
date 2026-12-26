@@ -61,7 +61,6 @@ interface OrderflowViewProps {
   timezone?: ChartTimezone;
   onTimezoneChange?: (tz: ChartTimezone) => void;
   pinnedGammaStrikes?: number[];
-  intradayGexMigration?: PublicSnapshot['intraday_gex_migration'];
   cloudDrawings?: ChartDrawing[];
   cloudFixedVp?: FixedVpRange | null;
   onCloudChartStateChange?: (sym: string, drawings: ChartDrawing[], fixedVp: FixedVpRange | null) => void;
@@ -98,7 +97,6 @@ export function OrderflowView({
   timezone = 'ET',
   onTimezoneChange,
   pinnedGammaStrikes = [],
-  intradayGexMigration,
   cloudDrawings,
   cloudFixedVp,
   onCloudChartStateChange,
@@ -1054,7 +1052,6 @@ export function OrderflowView({
                 onHoverCandleTsChange={setSyncHoverTs}
                 onHoverPriceChange={setSyncHoverPrice}
                 pinnedGammaStrikes={pinnedGammaStrikes}
-                intradayGexMigration={intradayGexMigration}
                 showFootprint={showFootprint}
                 onShowFootprintChange={setShowFootprint}
                 onTimeframeChange={(tf) => setSplitTimeframe(tf)}
@@ -1106,7 +1103,6 @@ export function OrderflowView({
               onHoverCandleTsChange={splitView ? setSyncHoverTs : undefined}
               onHoverPriceChange={splitView ? setSyncHoverPrice : undefined}
               pinnedGammaStrikes={pinnedGammaStrikes}
-              intradayGexMigration={intradayGexMigration}
               onTimeframeChange={(tf) => setTimeframe(tf)}
               onBucketStepChange={(step) => setBucketStep(step)}
               onCandleLimitChange={(cnt) => setCandleLimit(cnt)}

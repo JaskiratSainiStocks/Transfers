@@ -12,7 +12,6 @@ import {
   Plus,
   RefreshCw,
   Settings,
-  Sparkles,
   Sun,
   Trash2,
   X,
@@ -36,8 +35,8 @@ import { GexProfileChart } from './components/GexProfileChart';
 import { VixCorrelationChart } from './components/VixCorrelationChart';
 import { OptionsChainMatrix } from './components/OptionsChainMatrix';
 import { OrderflowView } from './components/OrderflowView';
+import type { BacktestAvailabilityResponse } from './lib/quantMath';
 import { HistoricalGexPanel } from './components/HistoricalGexPanel';
-import { GexMigrationTracker } from './components/GexAnalyticsPanels';
 import { GreeksWorkspace } from './components/GreeksWorkspace';
 import { BacktestingWorkspace } from './components/BacktestingWorkspace';
 import { PapertradeWorkspace, type PaperSession } from './components/PapertradeWorkspace';
@@ -46,16 +45,6 @@ import { OptionalApisModal } from './components/OptionalApisModal';
 import { DataFilesPanel } from './components/DataFilesPanel';
 import { guardedFetch } from './lib/fetchGuard';
 import type { ChartDrawing, FixedVpRange } from './components/OrderflowFootprintChart';
-import {
-  clearAllDeepGexLocalStorage,
-  clearAllOrderflowIdb,
-  deleteLocalStorageCacheKey,
-  deleteOrderflowSeriesFromIdb,
-  listIdbSeriesSummary,
-  listLocalStorageCacheSummary,
-  type IdbSeriesSummary,
-  type LocalStorageCacheItem,
-} from './lib/orderflowStorage';
 import {
   deleteBacktestRunFromCloud,
   deleteMultiTemplateFromCloud,
@@ -96,10 +85,26 @@ interface PriceAlertRule {
   triggeredAt?: number;
 }
 
-function fmtBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+interface ExternalSourceFreshnessRow {
+  id: string;
+  market: string;
+  provider: string;
+  dataset: string;
+  cost: string;
+  url: string;
+  earliestDate: string | null;
+  upstreamEarliestDate?: string | null;
+  latestDate: string | null;
+  daysCount: number;
+  availableDays?: number;
+  daysBehind: number | null;
+  status: 'fresh' | 'lagging' | 'empty';
+}
+
+interface ExternalFreshnessResponse {
+  asOf: string;
+  maxLagPolicyDays: number;
+  sources: ExternalSourceFreshnessRow[];
 }
 
 function fmtPrice(val: number | null | undefined): string {
@@ -112,7 +117,7 @@ const PINNED_GAMMA_STORAGE_KEY = 'deepgex_pinned_gamma_strikes_v1';
 
 type MainTabId = 'realtime' | 'greeks' | 'multiscreen' | 'papertrade' | 'backtesting' | 'settings';
 type RealtimeSubTab = 'superchart' | 'gex_greeks';
-type SettingsSubTab = 'health' | 'files' | 'ai' | 'memory';
+type SettingsSubTab = 'health' | 'files' | 'memory';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -160,45 +165,71 @@ function DeepGexTerminalApp() {
   const [realtimeSubTab, setRealtimeSubTab] = useState<RealtimeSubTab>('superchart');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('health');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NQ');
-  const [aiStatus, setAiStatus] = useState<{
-    anyConfigured: boolean;
-    defaultProvider: string | null;
-    configured: { gemini: boolean; openai: boolean; anthropic: boolean };
-    models?: { gemini: string; openai: string; anthropic: string };
-    envGuide?: Array<{
-      id: string;
-      label: string;
-      envVar: string;
-      modelEnvVar: string;
-      defaultModel: string;
-      configured: boolean;
-    }>;
-  } | null>(null);
-  const [aiPreferredProvider, setAiPreferredProvider] = useState<string>(() => {
+  const [archiveSymbol, setArchiveSymbol] = useState<string>('NQ');
+  const [archiveAvail, setArchiveAvail] = useState<BacktestAvailabilityResponse | null>(null);
+  const [archiveFootprintDays, setArchiveFootprintDays] = useState<{ count: number; earliest: string | null; sources: string } | null>(null);
+  const [archiveAvailLoading, setArchiveAvailLoading] = useState<boolean>(false);
+
+  const loadArchiveCoverage = useCallback(async (sym: string) => {
+    setArchiveAvailLoading(true);
     try {
-      return localStorage.getItem('deepgex_ai_provider_v1') || 'auto';
-    } catch {
-      return 'auto';
-    }
-  });
-  const refreshAiStatus = useCallback(async () => {
-    try {
-      const res = await fetch('/api/ai/providers-status');
-      if (res.ok) {
-        setAiStatus(await res.json());
+      const [availRes, provRes] = await Promise.all([
+        fetch(`/api/backtest/availability?symbol=${encodeURIComponent(sym)}`),
+        fetch('/api/orderflow/providers-status'),
+      ]);
+      if (availRes.ok) {
+        const avail = (await availRes.json()) as BacktestAvailabilityResponse;
+        setArchiveAvail(avail);
+      } else {
+        setArchiveAvail(null);
+      }
+      if (provRes.ok) {
+        const prov = (await provRes.json()) as {
+          coverage?: Array<{
+            symbol: string;
+            dukascopy?: { supported: boolean; earliestDate: string | null; cachedDays: string[] };
+            binanceAgg?: { supported: boolean; earliestDate: string | null; cachedDays: string[] };
+            alpacaIex?: { supported: boolean; earliestDate: string | null; cachedDays: string[] };
+          }>;
+        };
+        const row = prov.coverage?.find((c) => c.symbol === sym);
+        if (row) {
+          const allDays = new Set<string>([
+            ...(row.dukascopy?.cachedDays || []),
+            ...(row.binanceAgg?.cachedDays || []),
+            ...(row.alpacaIex?.cachedDays || []),
+          ]);
+          const earliestCandidates = [
+            row.dukascopy?.supported ? row.dukascopy.earliestDate : null,
+            row.binanceAgg?.supported ? row.binanceAgg.earliestDate : null,
+            row.alpacaIex?.supported ? row.alpacaIex.earliestDate : null,
+          ].filter((d): d is string => Boolean(d)).sort();
+          const activeSources = [
+            row.dukascopy?.supported ? 'Dukascopy' : null,
+            row.binanceAgg?.supported ? 'Binance' : null,
+            row.alpacaIex?.supported ? 'Alpaca' : null,
+          ].filter(Boolean).join(' · ');
+          setArchiveFootprintDays({
+            count: allDays.size,
+            earliest: earliestCandidates[0] || null,
+            sources: activeSources || 'Cached tick archive',
+          });
+        } else {
+          setArchiveFootprintDays({ count: 0, earliest: null, sources: 'Cached tick archive' });
+        }
       }
     } catch {
       // non-fatal
+    } finally {
+      setArchiveAvailLoading(false);
     }
   }, []);
+
   useEffect(() => {
-    void refreshAiStatus();
-  }, [refreshAiStatus]);
-  useEffect(() => {
-    if (activeTab === 'settings' && settingsSubTab === 'ai') {
-      void refreshAiStatus();
+    if (activeTab === 'settings' && settingsSubTab === 'health') {
+      void loadArchiveCoverage(archiveSymbol);
     }
-  }, [activeTab, settingsSubTab, refreshAiStatus]);
+  }, [activeTab, settingsSubTab, archiveSymbol, loadArchiveCoverage]);
 
   useEffect(() => {
     if (!MARKET_CATALOG.some((m) => m.id === selectedSymbol)) {
@@ -211,7 +242,7 @@ function DeepGexTerminalApp() {
   const [timezone, setTimezone] = useState<ChartTimezone>(() => {
     try {
       const saved = localStorage.getItem(TIMEZONE_STORAGE_KEY);
-      if (saved === 'ET' || saved === 'UTC' || saved === 'LOC') return saved;
+      if (saved === 'ET' || saved === 'UTC') return saved;
     } catch {
       // ignore
     }
@@ -250,7 +281,6 @@ function DeepGexTerminalApp() {
   const [showHistGex, setShowHistGex] = useState<boolean>(true);
   const [show3dGex, setShow3dGex] = useState<boolean>(true);
   const [showGexSplit, setShowGexSplit] = useState<boolean>(true);
-  const [showMigration, setShowMigration] = useState<boolean>(true);
   const [showVixCorr, setShowVixCorr] = useState<boolean>(false);
   const [showChain, setShowChain] = useState<boolean>(false);
   const [showOptionalApis, setShowOptionalApis] = useState<boolean>(true);
@@ -314,12 +344,9 @@ function DeepGexTerminalApp() {
   authUidRef.current = authUser?.uid ?? null;
   const cloudHydratedUidRef = useRef<string | null>(null);
 
-  // Memory & Cache Manager state (Settings -> Memory)
-  const [idbSummary, setIdbSummary] = useState<IdbSeriesSummary[]>([]);
-  const [lsSummary, setLsSummary] = useState<LocalStorageCacheItem[]>([]);
-  const [memLoading, setMemLoading] = useState<boolean>(false);
-  const [confirmPurgeTarget, setConfirmPurgeTarget] = useState<null | 'idb' | 'ls'>(null);
-  const [memStatusNote, setMemStatusNote] = useState<string>('');
+  // Verified external API & archive freshness state (Settings -> Sync & Storage)
+  const [extFreshness, setExtFreshness] = useState<ExternalFreshnessResponse | null>(null);
+  const [extFreshnessLoading, setExtFreshnessLoading] = useState<boolean>(false);
 
   // Price Alerts (multi-symbol)
   const [priceAlerts, setPriceAlerts] = useState<PriceAlertRule[]>(() => {
@@ -397,7 +424,7 @@ function DeepGexTerminalApp() {
         if (prefs.gexExpiry === 'all' || prefs.gexExpiry === '0dte' || prefs.gexExpiry === 'weekly') {
           setGexExpiry(prefs.gexExpiry);
         }
-        if (prefs.timezone === 'ET' || prefs.timezone === 'UTC' || prefs.timezone === 'LOC') {
+        if (prefs.timezone === 'ET' || prefs.timezone === 'UTC') {
           setTimezone(prefs.timezone);
         }
       }
@@ -884,25 +911,25 @@ function DeepGexTerminalApp() {
     priceAlerts,
   ]);
 
-  const refreshMemorySummary = useCallback(async () => {
-    setMemLoading(true);
+  const refreshExternalFreshness = useCallback(async () => {
+    setExtFreshnessLoading(true);
     try {
-      const [idbRows, lsRows] = await Promise.all([
-        listIdbSeriesSummary(),
-        Promise.resolve(listLocalStorageCacheSummary()),
-      ]);
-      setIdbSummary(idbRows);
-      setLsSummary(lsRows);
+      const res = await fetch('/api/data-sources/freshness');
+      if (res.ok) {
+        setExtFreshness((await res.json()) as ExternalFreshnessResponse);
+      }
+    } catch {
+      // ignore transient network error
     } finally {
-      setMemLoading(false);
+      setExtFreshnessLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (activeTab === 'settings' && settingsSubTab === 'memory') {
-      void refreshMemorySummary();
+      void refreshExternalFreshness();
     }
-  }, [activeTab, settingsSubTab, refreshMemorySummary]);
+  }, [activeTab, settingsSubTab, refreshExternalFreshness]);
 
   const loadCmeConfig = useCallback(async () => {
     try {
@@ -965,22 +992,22 @@ function DeepGexTerminalApp() {
     }
   };
 
-  const handleSync1YArchive = async () => {
+  const handleSync1YArchive = async (targetSym = archiveSymbol) => {
     if (archiveSyncing) return;
     setArchiveSyncing(true);
-    setArchiveSyncNote('Syncing 1Y free history...');
+    setArchiveSyncNote(`Syncing 1Y ${targetSym} history...`);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 45_000);
     try {
-      const res = await fetch(`/api/orderflow/sync-archive?symbol=${encodeURIComponent(selectedSymbol)}&months=12`, {
+      const res = await fetch(`/api/orderflow/sync-archive?symbol=${encodeURIComponent(targetSym)}&months=12`, {
         method: 'POST',
         signal: controller.signal,
       });
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || 'Archive sync failed');
       const count = Number(payload.synced_bars || 0);
-      setArchiveSyncNote(count > 0 ? `Synced ${count.toLocaleString()} historical bars` : 'Archive already up to date');
-      await fetchSnapshot(true);
+      setArchiveSyncNote(count > 0 ? `Synced ${count.toLocaleString()} historical bars for ${targetSym}` : `${targetSym} archive up to date`);
+      await Promise.all([fetchSnapshot(true), loadArchiveCoverage(targetSym)]);
     } catch (err) {
       const aborted = err instanceof DOMException && err.name === 'AbortError';
       setArchiveSyncNote(aborted ? 'Archive sync timed out. Try again shortly.' : err instanceof Error ? err.message : 'Archive sync unavailable');
@@ -1112,7 +1139,7 @@ function DeepGexTerminalApp() {
               className="flex items-center gap-0.5 p-0.5 rounded border border-[var(--dc-border)] dc-subpanel"
               title="Session & Chart Timezone"
             >
-              {(['ET', 'UTC', 'LOC'] as const).map((tz) => (
+              {(['ET', 'UTC'] as const).map((tz) => (
                 <button
                   key={tz}
                   type="button"
@@ -1433,7 +1460,6 @@ function DeepGexTerminalApp() {
                 dataCoverage={snapshot?.data_coverage}
                 compactMode
                 pinnedGammaStrikes={pinnedGammaStrikesBySym[selectedSymbol] || EMPTY_ARRAY}
-                intradayGexMigration={snapshot?.intraday_gex_migration}
                 cloudDrawings={cloudDrawingsBySym[selectedSymbol]}
                 cloudFixedVp={cloudFixedVpBySym[selectedSymbol] ?? null}
                 onCloudChartStateChange={handleCloudChartStateChange}
@@ -1661,7 +1687,6 @@ function DeepGexTerminalApp() {
                           { id: 'histgex', label: 'Historical GEX & Vol', active: showHistGex, toggle: () => setShowHistGex((v) => !v) },
                           { id: '3d', label: '3D GEX Map', active: show3dGex, toggle: () => setShow3dGex((v) => !v) },
                           { id: 'split', label: 'GEX & DEX Profile', active: showGexSplit, toggle: () => setShowGexSplit((v) => !v) },
-                          { id: 'migration', label: 'Wall Migration', active: showMigration, toggle: () => setShowMigration((v) => !v) },
                           { id: 'vix', label: 'VIX Correlation', active: showVixCorr, toggle: () => setShowVixCorr((v) => !v) },
                           { id: 'chain', label: 'Options Chain', active: showChain, toggle: () => setShowChain((v) => !v) },
                         ].map((mod) => (
@@ -1724,8 +1749,6 @@ function DeepGexTerminalApp() {
                         feedModeBadge={activeFeedBadge}
                       />
                     )}
-
-                    {showMigration && <GexMigrationTracker symbol={selectedSymbol} />}
 
                     {showVixCorr && (
                       <VixCorrelationChart
@@ -1815,10 +1838,6 @@ function DeepGexTerminalApp() {
           <BacktestingWorkspace
             symbol={selectedSymbol}
             onSymbolChange={setSelectedSymbol}
-            onOpenAiSettings={() => {
-              setActiveTab('settings');
-              setSettingsSubTab('ai');
-            }}
             timezone={timezone}
             onTimezoneChange={setTimezone}
             cloudRuns={cloudBacktestRuns}
@@ -1835,13 +1854,12 @@ function DeepGexTerminalApp() {
         {/* ==================== MAIN TAB 5: SETTINGS ==================== */}
         {activeTab === 'settings' && (
           <div className="space-y-4">
-            <div className="dc-panel px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="dc-panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 {[
-                  { id: 'health' as const, label: 'Feed Health & 1Y Archive' },
-                  { id: 'files' as const, label: 'Data Files & Downloads' },
-                  { id: 'ai' as const, label: 'AI Providers' },
-                  { id: 'memory' as const, label: 'Cloud Sync & Local Storage' },
+                  { id: 'health' as const, label: 'Data & Archive' },
+                  { id: 'files' as const, label: 'Files & Downloads' },
+                  { id: 'memory' as const, label: 'Sync & Storage' },
                 ].map((sub) => (
                   <button
                     key={sub.id}
@@ -1857,86 +1875,165 @@ function DeepGexTerminalApp() {
                   </button>
                 ))}
               </div>
-              <span className="text-[11px] font-mono text-slate-400">
-                {authUser ? `Cloud Sync Active: ${authUser.email}` : 'Local Browser Storage Mode'}
-              </span>
+              <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400">
+                <span>TZ: {timezone}</span>
+                <span className="text-slate-600">·</span>
+                <span>{authUser ? `Cloud Sync: ${authUser.email}` : 'Local Storage Mode'}</span>
+              </div>
             </div>
 
             {settingsSubTab === 'health' && (
-              <div className="space-y-5">
-                {snapshot?.data_coverage && (
-                  <section className="dc-panel p-4 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          Historical Archive Coverage &amp; Storage ({selectedSymbol})
-                        </h3>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Live zero-key feeds active across Orderflow, Candles, Cboe Vol, Deribit Options, and GEX Vault.
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        {archiveSyncNote && <span className="text-xs font-mono text-emerald-400">{archiveSyncNote}</span>}
-                        <button
-                          type="button"
-                          disabled={archiveSyncing}
-                          onClick={() => void handleSync1YArchive()}
-                          className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium disabled:opacity-50"
-                        >
-                          {archiveSyncing ? 'Syncing 1Y...' : `Sync 1Y ${selectedSymbol} Archive`}
-                        </button>
-                      </div>
+              <div className="space-y-4">
+                <section className="dc-panel p-4 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Historical Archive Coverage
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Inspect verified historical day counts across every dataset for any supported market.
+                      </p>
                     </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center rounded border border-[var(--dc-border)] overflow-hidden">
+                        {(['NQ', 'ES', 'GC', 'BTC'] as const).map((sym, i) => (
+                          <button
+                            key={sym}
+                            type="button"
+                            onClick={() => setArchiveSymbol(sym)}
+                            className={`px-2.5 py-1.5 text-xs font-mono font-semibold transition-colors ${i > 0 ? 'border-l border-[var(--dc-border)]' : ''} ${
+                              archiveSymbol === sym
+                                ? 'bg-sky-600 text-white'
+                                : 'dc-subpanel text-slate-400 hover:text-slate-100'
+                            }`}
+                          >
+                            {sym}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={archiveAvailLoading}
+                        onClick={() => void loadArchiveCoverage(archiveSymbol)}
+                        className="p-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-slate-300 hover:text-white disabled:opacity-50"
+                        title="Refresh archive coverage"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${archiveAvailLoading ? 'animate-spin' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={archiveSyncing}
+                        onClick={() => void handleSync1YArchive(archiveSymbol)}
+                        className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium disabled:opacity-50"
+                      >
+                        {archiveSyncing ? `Syncing ${archiveSymbol}...` : `Sync 1Y ${archiveSymbol}`}
+                      </button>
+                    </div>
+                  </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--dc-border)] border border-[var(--dc-border)] rounded-lg overflow-hidden text-xs">
-                      <div className="p-3">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">Orderflow Ticks</div>
-                        <div className="font-mono font-semibold text-slate-100 mt-1">
-                          {snapshot.data_coverage.orderflow_ticks.count.toLocaleString()} ticks
-                        </div>
-                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                          {snapshot.data_coverage.orderflow_ticks.archive_note}
-                        </div>
+                  {archiveSyncNote && (
+                    <div className="text-xs font-mono text-emerald-400">{archiveSyncNote}</div>
+                  )}
+
+                  {(() => {
+                    const orderflowDays = archiveAvail?.orderflow_days?.length ?? 0;
+                    const footprintCachedDays =
+                      archiveAvail?.footprint_cached_days ??
+                      Math.max(
+                        archiveFootprintDays?.count ?? 0,
+                        archiveAvail?.cached_backtest_days?.length ?? 0,
+                      );
+                    const footprintAvailableDays =
+                      archiveAvail?.footprint_available_days ?? orderflowDays;
+                    const gexDays = archiveAvail?.vault_days?.length ?? 0;
+                    const greeksDays = archiveAvail?.greeks_days?.length ?? 0;
+                    const dexDays = archiveAvail?.greeks_days?.length ?? archiveAvail?.vault_days?.length ?? 0;
+                    const volumeDays = archiveAvail?.volume_days?.length ?? 0;
+                    const candleDays = archiveAvail?.available_days?.length ?? 0;
+                    const matchedDays = archiveAvail?.matched_count ?? archiveAvail?.matched_days?.length ?? 0;
+                    const earliestRange =
+                      archiveAvail?.earliest_date && archiveAvail?.latest_date
+                        ? `${archiveAvail.earliest_date} → ${archiveAvail.latest_date}`
+                        : '—';
+
+                    const cards = [
+                      {
+                        label: 'Orderflow',
+                        days: orderflowDays,
+                        accent: 'text-sky-300',
+                        note: archiveAvail?.orderflow_earliest_date ? `From ${archiveAvail.orderflow_earliest_date}` : 'No days synced',
+                      },
+                      {
+                        label: 'Orderflow Footprint',
+                        days: footprintAvailableDays,
+                        accent: 'text-cyan-300',
+                        note: `${footprintCachedDays.toLocaleString()}d cached · from ${archiveAvail?.footprint_earliest_date || archiveFootprintDays?.earliest || '—'}`,
+                      },
+                      {
+                        label: 'GEX',
+                        days: gexDays,
+                        accent: 'text-emerald-400',
+                        note: gexDays > 0 && archiveAvail?.vault_days?.[0] ? `From ${archiveAvail.vault_days[0]}` : 'Vault snapshots',
+                      },
+                      {
+                        label: 'DEX',
+                        days: dexDays,
+                        accent: 'text-teal-300',
+                        note: archiveAvail?.greeks_earliest_date ? `From ${archiveAvail.greeks_earliest_date}` : 'Options delta exposure',
+                      },
+                      {
+                        label: archiveAvail?.iv_index_days ? `Greeks + ${archiveAvail.symbol === 'GC' ? 'GVZ' : 'DVOL'}` : 'Greeks',
+                        days: archiveAvail?.iv_index_days ? Math.max(greeksDays, archiveAvail.iv_index_days) : greeksDays,
+                        accent: 'text-violet-300',
+                        note: archiveAvail?.iv_index_days
+                          ? `${greeksDays}d OI · ${archiveAvail.iv_index_days.toLocaleString()}d IV (${archiveAvail.iv_index_latest || '—'})`
+                          : archiveAvail?.greeks_earliest_date
+                            ? `From ${archiveAvail.greeks_earliest_date}`
+                            : 'IV · Vanna · Charm',
+                      },
+                      {
+                        label: 'Volume',
+                        days: volumeDays,
+                        accent: 'text-amber-300',
+                        note: archiveAvail?.volume_earliest_date ? `From ${archiveAvail.volume_earliest_date}` : 'Cboe / options vol',
+                      },
+                      {
+                        label: 'Candles',
+                        days: candleDays,
+                        accent: 'text-slate-100',
+                        note: earliestRange,
+                      },
+                      {
+                        label: 'Matched (GEX + Vol)',
+                        days: matchedDays,
+                        accent: 'text-emerald-300',
+                        note: 'Aligned replay days',
+                      },
+                    ];
+
+                    return (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                        {cards.map((card) => (
+                          <div key={card.label} className="p-3 rounded-lg border border-[var(--dc-border)] dc-subpanel">
+                            <div className="text-[10px] uppercase tracking-wider text-slate-400">{card.label}</div>
+                            <div className={`font-mono text-base font-semibold tabular-nums mt-1 ${card.accent}`}>
+                              {archiveAvailLoading && !archiveAvail ? '…' : `${card.days.toLocaleString()} ${card.days === 1 ? 'day' : 'days'}`}
+                            </div>
+                            <div className="text-[10px] text-slate-400 font-mono mt-0.5 truncate" title={card.note}>
+                              {card.note}
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                      <div className="p-3">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">Candle Archive</div>
-                        <div className="font-mono font-semibold text-sky-400 mt-1">
-                          {snapshot.data_coverage.candles.cached_bars_total.toLocaleString()} cached bars
-                        </div>
-                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                          {snapshot.data_coverage.candles.horizon_note}
-                        </div>
-                      </div>
-                      <div className="p-3">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">GEX Depth &amp; Vault</div>
-                        <div className="font-mono font-semibold text-emerald-400 mt-1">
-                          {snapshot.data_coverage.gex.strikes} strikes · {(snapshot.data_coverage.gex.vault_snapshots ?? 0).toLocaleString()} vault
-                        </div>
-                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                          {snapshot.data_coverage.gex.vol_archive_note}
-                        </div>
-                      </div>
-                      <div className="p-3">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">DEX &amp; Greeks Depth</div>
-                        <div className="font-mono font-semibold text-cyan-400 mt-1">
-                          {snapshot.data_coverage.dex.contracts.toLocaleString()} contracts
-                        </div>
-                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                          {snapshot.data_coverage.dex.mode}
-                        </div>
-                      </div>
-                      <div className="p-3">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">VIX &amp; Spot Trail</div>
-                        <div className="font-mono font-semibold text-amber-400 mt-1">
-                          {snapshot.price_trail?.length || 0} trail pts
-                        </div>
-                        <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                          {snapshot.data_coverage.vix_corr.source}
-                        </div>
-                      </div>
-                    </div>
-                  </section>
-                )}
+                    );
+                  })()}
+
+                  {archiveAvail?.free_data_note && (
+                    <p className="text-[11px] font-mono text-slate-400 pt-1">
+                      {archiveAvail.free_data_note}
+                    </p>
+                  )}
+                </section>
 
                 {/* CME Futures Feed Connectors (Zero-Key Public Proxy · NinjaTrader Bridge) */}
                 <section className="dc-panel p-4 space-y-3">
@@ -2153,136 +2250,6 @@ function DeepGexTerminalApp() {
 
             {settingsSubTab === 'files' && <DataFilesPanel />}
 
-            {settingsSubTab === 'ai' && (
-              <div className="space-y-4">
-                <section className="dc-panel p-5 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--dc-border)] pb-3">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-sky-400" />
-                      <div>
-                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          AI Strategy &amp; Review Providers
-                        </h3>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Choose which AI model powers PineScript strategy creation and post-backtest trade coaching. Keys are loaded securely on the server via environment variables.
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void refreshAiStatus()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-300 hover:text-white"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Re-check Status</span>
-                    </button>
-                  </div>
-
-                  <div className="space-y-2">
-                    <label className="text-xs font-medium text-slate-400 flex items-center gap-1.5">
-                      <Settings className="w-3.5 h-3.5" />
-                      <span>Preferred Active Provider</span>
-                    </label>
-                    <div className="flex flex-wrap gap-2">
-                      {[
-                        { id: 'auto', label: 'Auto (first configured)' },
-                        { id: 'gemini', label: 'Google Gemini' },
-                        { id: 'openai', label: 'OpenAI (GPT)' },
-                        { id: 'anthropic', label: 'Anthropic (Claude)' },
-                      ].map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setAiPreferredProvider(opt.id);
-                            try {
-                              localStorage.setItem('deepgex_ai_provider_v1', opt.id);
-                            } catch {
-                              // ignore
-                            }
-                          }}
-                          className={`px-3 py-1.5 rounded border text-xs font-medium transition-colors ${
-                            aiPreferredProvider === opt.id
-                              ? 'border-sky-500 bg-sky-600 text-white'
-                              : 'border-[var(--dc-border)] dc-subpanel text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    {(aiStatus?.envGuide || [
-                      {
-                        id: 'gemini',
-                        label: 'Google Gemini',
-                        envVar: 'GEMINI_API_KEY',
-                        modelEnvVar: 'GEMINI_MODEL',
-                        defaultModel: 'gemini-2.5-flash',
-                        configured: Boolean(aiStatus?.configured?.gemini),
-                      },
-                      {
-                        id: 'openai',
-                        label: 'OpenAI (GPT)',
-                        envVar: 'OPENAI_API_KEY',
-                        modelEnvVar: 'OPENAI_MODEL',
-                        defaultModel: 'gpt-4o-mini',
-                        configured: Boolean(aiStatus?.configured?.openai),
-                      },
-                      {
-                        id: 'anthropic',
-                        label: 'Anthropic (Claude)',
-                        envVar: 'ANTHROPIC_API_KEY',
-                        modelEnvVar: 'ANTHROPIC_MODEL',
-                        defaultModel: 'claude-3-5-sonnet-latest',
-                        configured: Boolean(aiStatus?.configured?.anthropic),
-                      },
-                    ]).map((p) => (
-                      <div key={p.id} className="dc-subpanel rounded-lg p-3.5 space-y-2 border border-[var(--dc-border)]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-slate-100">{p.label}</span>
-                          <span
-                            className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded ${
-                              p.configured
-                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/40'
-                                : 'bg-amber-500/15 text-amber-300 border border-amber-500/40'
-                            }`}
-                          >
-                            {p.configured ? 'CONFIGURED' : 'NOT SET'}
-                          </span>
-                        </div>
-                        <div className="text-[11px] font-mono text-slate-400 space-y-0.5">
-                          <div>Key var: <span className="text-sky-400">{p.envVar}</span></div>
-                          <div>Model var: <span className="text-slate-300">{p.modelEnvVar}</span></div>
-                          <div>Default: {p.defaultModel}</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="dc-subpanel rounded-lg p-4 border border-[var(--dc-border)] space-y-2 text-xs">
-                    <div className="font-semibold text-slate-200">
-                      How to add an AI API key securely (local PC or cloud Secrets)
-                    </div>
-                    <p className="text-slate-400">
-                      For security, API keys are never typed or stored in the browser. Add any one (or all three) to your local <span className="font-mono text-slate-200">.env</span> file (then restart the server) or to your hosting Secrets panel:
-                    </p>
-                    <pre className="p-3 rounded bg-slate-950/80 border border-[var(--dc-border)] font-mono text-[11px] text-emerald-300 overflow-x-auto">{`# Pick one or more providers:
-GEMINI_API_KEY="your_gemini_key"
-OPENAI_API_KEY="your_openai_key"
-ANTHROPIC_API_KEY="your_anthropic_key"
-
-# Optional model overrides:
-GEMINI_MODEL="gemini-2.5-flash"
-OPENAI_MODEL="gpt-4o-mini"
-ANTHROPIC_MODEL="claude-3-5-sonnet-latest"`}</pre>
-                  </div>
-                </section>
-              </div>
-            )}
-
             {settingsSubTab === 'memory' && (
               <div className="space-y-4">
                 <section className="dc-panel p-4 flex flex-wrap items-center justify-between gap-3">
@@ -2332,176 +2299,101 @@ ANTHROPIC_MODEL="claude-3-5-sonnet-latest"`}</pre>
                   )}
                 </section>
 
-                {/* Browser Memory & Cache Manager (IndexedDB + localStorage) */}
-                <section className="dc-panel p-4 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+                {/* Verified External API & Archive Sources (No Local Collector Storage) */}
+                <section className="dc-panel overflow-hidden">
+                  <div className="px-4 py-3 border-b border-[var(--dc-border)] flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        Browser Memory &amp; Cache Manager
+                        Verified External Data Sources &amp; Freshness
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Inspect cached candle archives (IndexedDB) and saved sessions, backtest runs, drawings, and templates (localStorage).
+                        Local browser storage caches have been swept from this view. Only verified forever-free APIs and public archives are tracked (target lag: &le; 7 days).
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
-                      {memStatusNote && <span className="text-xs font-mono text-emerald-400">{memStatusNote}</span>}
-                      <button
-                        type="button"
-                        onClick={() => void refreshMemorySummary()}
-                        disabled={memLoading}
-                        className="px-2.5 py-1 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-300 hover:text-white"
-                      >
-                        {memLoading ? 'Scanning...' : 'Rescan Memory'}
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void refreshExternalFreshness()}
+                      disabled={extFreshnessLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--dc-border)] dc-subpanel text-xs text-slate-700 dark:text-slate-200 hover:text-white disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${extFreshnessLoading ? 'animate-spin' : ''}`} />
+                      <span>{extFreshnessLoading ? 'Checking...' : 'Check Freshness'}</span>
+                    </button>
                   </div>
 
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    {/* IndexedDB Candle Archives */}
-                    <div className="border border-[var(--dc-border)] rounded-lg overflow-hidden">
-                      <div className="px-3.5 py-2.5 bg-slate-100/70 dark:bg-[#131823] border-b border-[var(--dc-border)] flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs font-semibold text-slate-200">
-                          IndexedDB Candle Cache ({idbSummary.length} series · {fmtBytes(idbSummary.reduce((s, r) => s + r.estBytes, 0))})
-                        </div>
-                        {idbSummary.length > 0 && (
-                          confirmPurgeTarget === 'idb' ? (
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await clearAllOrderflowIdb();
-                                  setConfirmPurgeTarget(null);
-                                  setMemStatusNote('Purged all IndexedDB candle series');
-                                  void refreshMemorySummary();
-                                }}
-                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium"
-                              >
-                                Confirm Purge
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmPurgeTarget(null)}
-                                className="px-2 py-1 rounded border border-[var(--dc-border)] text-[11px] text-slate-300"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmPurgeTarget('idb')}
-                              className="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 text-[11px] font-medium"
-                            >
-                              Purge Candle Memory
-                            </button>
-                          )
-                        )}
-                      </div>
-
-                      <div className="max-h-60 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-800/70 text-xs font-mono">
-                        {idbSummary.length === 0 ? (
-                          <div className="py-6 text-center text-slate-500 font-sans">No cached candle series in browser IndexedDB.</div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead className="bg-slate-100/80 dark:bg-[#151b26] text-slate-500 dark:text-slate-400 border-b border-[var(--dc-border)]">
+                        <tr>
+                          <th className="py-2 px-4 font-medium">Market</th>
+                          <th className="py-2 px-4 font-medium">Source / API</th>
+                          <th className="py-2 px-4 font-medium">Dataset</th>
+                          <th className="py-2 px-4 font-medium text-right">Cached</th>
+                          <th className="py-2 px-4 font-medium text-right">Free Available</th>
+                          <th className="py-2 px-4 font-medium text-right">Latest Date</th>
+                          <th className="py-2 px-4 font-medium text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/70 dark:divide-[#1e2636] font-mono tabular-nums">
+                        {!extFreshness && extFreshnessLoading ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-500 font-sans">
+                              Checking external archive freshness...
+                            </td>
+                          </tr>
+                        ) : !extFreshness || extFreshness.sources.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-500 font-sans">
+                              Click Check Freshness to query live API and archive dates.
+                            </td>
+                          </tr>
                         ) : (
-                          idbSummary.map((row) => (
-                            <div key={row.key} className="px-3.5 py-2 flex items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="text-slate-200 font-semibold truncate">
-                                  {row.symbol} · {row.timeframe}
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  {row.barCount.toLocaleString()} bars · {fmtBytes(row.estBytes)}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await deleteOrderflowSeriesFromIdb(row.key);
-                                  setMemStatusNote(`Deleted ${row.symbol} ${row.timeframe} cache`);
-                                  void refreshMemorySummary();
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/30 text-rose-400 hover:bg-rose-500/10 text-[11px]"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>Delete</span>
-                              </button>
-                            </div>
-                          ))
+                          extFreshness.sources.map((src) => {
+                            const availCount = src.availableDays ?? src.daysCount;
+                            return (
+                              <tr key={src.id} className="hover:bg-slate-500/5">
+                                <td className="py-2 px-4 font-semibold text-slate-900 dark:text-slate-100">
+                                  {src.market}
+                                </td>
+                                <td className="py-2 px-4 font-sans text-slate-700 dark:text-slate-200">
+                                  {src.provider}
+                                </td>
+                                <td className="py-2 px-4 font-sans text-slate-500 dark:text-slate-400">
+                                  {src.dataset}
+                                </td>
+                                <td className="py-2 px-4 text-right text-slate-600 dark:text-slate-300">
+                                  {src.daysCount > 0 ? `${src.daysCount.toLocaleString()}d` : '0d'}
+                                </td>
+                                <td className="py-2 px-4 text-right text-sky-400 font-semibold">
+                                  {availCount > 0 ? `${availCount.toLocaleString()}d` : '—'}
+                                  {src.upstreamEarliestDate && (
+                                    <span className="ml-1.5 text-[10px] font-normal text-slate-500">
+                                      ({src.upstreamEarliestDate.slice(0, 4)}+)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-4 text-right text-slate-700 dark:text-slate-200">
+                                  {src.latestDate || '—'}
+                                </td>
+                                <td className="py-2 px-4 text-right">
+                                  {src.status === 'fresh' ? (
+                                    <span className="text-emerald-400 font-semibold">
+                                      {src.daysBehind === 0 ? 'Current' : `${src.daysBehind}d lag`}
+                                    </span>
+                                  ) : src.status === 'lagging' ? (
+                                    <span className="text-amber-400 font-semibold">
+                                      {src.daysBehind}d lag
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">Syncing</span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
-                      </div>
-                    </div>
-
-                    {/* localStorage Saved State */}
-                    <div className="border border-[var(--dc-border)] rounded-lg overflow-hidden">
-                      <div className="px-3.5 py-2.5 bg-slate-100/70 dark:bg-[#131823] border-b border-[var(--dc-border)] flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs font-semibold text-slate-200">
-                          Local App Data ({lsSummary.length} stores · {fmtBytes(lsSummary.reduce((s, r) => s + r.estBytes, 0))})
-                        </div>
-                        {lsSummary.length > 0 && (
-                          confirmPurgeTarget === 'ls' ? (
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  clearAllDeepGexLocalStorage();
-                                  setPriceAlerts([]);
-                                  setConfirmPurgeTarget(null);
-                                  setMemStatusNote('Purged saved localStorage sessions & drawings');
-                                  void refreshMemorySummary();
-                                }}
-                                className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium"
-                              >
-                                Confirm Purge
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmPurgeTarget(null)}
-                                className="px-2 py-1 rounded border border-[var(--dc-border)] text-[11px] text-slate-300"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmPurgeTarget('ls')}
-                              className="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 text-[11px] font-medium"
-                            >
-                              Purge Local App Data
-                            </button>
-                          )
-                        )}
-                      </div>
-
-                      <div className="max-h-60 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-800/70 text-xs font-mono">
-                        {lsSummary.length === 0 ? (
-                          <div className="py-6 text-center text-slate-500 font-sans">No saved localStorage entries found.</div>
-                        ) : (
-                          lsSummary.map((item) => (
-                            <div key={item.key} className="px-3.5 py-2 flex items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="text-slate-200 font-medium truncate font-sans">{item.label}</div>
-                                <div className="text-[10px] text-slate-400">
-                                  {item.category} · {fmtBytes(item.estBytes)}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  deleteLocalStorageCacheKey(item.key);
-                                  if (item.key === PRICE_ALERTS_STORAGE_KEY) setPriceAlerts([]);
-                                  setMemStatusNote(`Removed ${item.label}`);
-                                  void refreshMemorySummary();
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/30 text-rose-400 hover:bg-rose-500/10 text-[11px]"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>Delete</span>
-                              </button>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
+                      </tbody>
+                    </table>
                   </div>
                 </section>
               </div>

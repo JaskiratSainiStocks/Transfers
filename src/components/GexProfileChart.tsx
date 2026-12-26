@@ -123,33 +123,33 @@ function ExposureButterflyPanel({
   return (
     <div className="relative rounded-lg border border-[#1f2937] bg-[#131823] text-slate-100 overflow-hidden">
       {/* Minimal clean header (no numbers or clutter on bars) */}
-      <div className="px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
-        <span className="text-[12px] font-semibold tracking-tight text-slate-100">
+      <div className="px-2.5 pt-2 pb-1 flex flex-wrap items-center justify-between gap-1.5 border-b border-[#1c2534]">
+        <span className="text-[11px] font-semibold tracking-tight text-slate-100 truncate">
           {meta.label} — {symbolLabel}
         </span>
-        <div className="flex items-center gap-3 text-[10px] text-slate-300">
+        <div className="flex items-center gap-2 text-[9px] text-slate-300 whitespace-nowrap">
           {hasSplitLegs && (
             <>
               <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full inline-block" style={{ backgroundColor: PUT_COLOR }} />
+                <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ backgroundColor: PUT_COLOR }} />
                 {putLabel}
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full inline-block" style={{ backgroundColor: CALL_COLOR }} />
+                <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ backgroundColor: CALL_COLOR }} />
                 {callLabel}
               </span>
             </>
           )}
           <span className="inline-flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full inline-block" style={{ backgroundColor: NET_COLOR }} />
+            <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ backgroundColor: NET_COLOR }} />
             {netLabel}
           </span>
         </div>
       </div>
 
-      {/* Pure zero-text butterfly cloud plot (thinner, longer bars matching reference) */}
+      {/* Pure zero-text butterfly cloud plot */}
       <div
-        className="px-2.5 pb-3 pt-1"
+        className="px-1.5 pb-2 pt-1"
         onMouseLeave={() => setHovered(null)}
       >
         <div className="relative max-h-[540px] overflow-y-auto">
@@ -431,6 +431,71 @@ function buildButterflyItems(
   });
 }
 
+function buildVolumeDeltaButterflyItems(
+  feed: FeedProfileData,
+  maxRows: number,
+  nqSpot: number,
+  chain: OptionRow[],
+): ButterflyRowItem[] {
+  const rows = feed.rows || [];
+  if (!rows.length) return [];
+
+  const byDistance =
+    nqSpot > 0
+      ? [...rows].sort((a, b) => Math.abs(a.nq_strike - nqSpot) - Math.abs(b.nq_strike - nqSpot))
+      : [...rows];
+  const ordered = byDistance.slice(0, maxRows).sort((a, b) => b.nq_strike - a.nq_strike);
+
+  const volByStrike = new Map<number, { callVol: number; putVol: number }>();
+  let anyOptVol = false;
+  for (const c of chain) {
+    const key = Math.round(c.strike * 100);
+    const cur = volByStrike.get(key) || { callVol: 0, putVol: 0 };
+    const v = Number.isFinite(c.volume) ? Math.max(0, c.volume) : 0;
+    if (v > 0) anyOptVol = true;
+    if (c.right === 'C') cur.callVol += v;
+    else cur.putVol += v;
+    volByStrike.set(key, cur);
+  }
+
+  let spotRowKey = '';
+  if (nqSpot > 0 && ordered.length) {
+    let best = ordered[0];
+    let bestDist = Math.abs(best.nq_strike - nqSpot);
+    for (const r of ordered) {
+      const d = Math.abs(r.nq_strike - nqSpot);
+      if (d < bestDist) {
+        bestDist = d;
+        best = r;
+      }
+    }
+    spotRowKey = `${best.strike}-${best.nq_strike}`;
+  }
+
+  return ordered.map((row) => {
+    const key = `${row.strike}-${row.nq_strike}`;
+    const vEntry = volByStrike.get(Math.round(row.strike * 100));
+    const callMag = anyOptVol ? (vEntry?.callVol ?? 0) : Math.max(0, row.call_oi || 0);
+    const putMag = anyOptVol ? (vEntry?.putVol ?? 0) : Math.max(0, row.put_oi || 0);
+    return {
+      key,
+      strike: row.strike,
+      nqStrike: row.nq_strike,
+      putVal: -putMag,
+      callVal: callMag,
+      netVal: callMag - putMag,
+      callOi: row.call_oi,
+      putOi: row.put_oi,
+      accPct: row.overall_confidence_pct ?? 90,
+      accReason: anyOptVol ? 'Options volume skew (Call vs Put)' : 'Open Interest skew (Call vs Put)',
+      isSpot: key === spotRowKey,
+      isCw: false,
+      isPw: false,
+      isFlip: false,
+    };
+  });
+}
+
 export function GexProfileChart({
   rows,
   surface = [],
@@ -475,31 +540,31 @@ export function GexProfileChart({
     [staticData, fallbackFeed, dteHorizon, nqSpot],
   );
 
+  const buildSlotItems = (slotId: ButterflyCloudId): ButterflyRowItem[] => {
+    const meta = getButterflyCloudMeta(slotId);
+    const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
+    if (slotId === 'volume_delta' || meta.metric === 'vp_delta') {
+      return buildVolumeDeltaButterflyItems(feed, maxRows, nqSpot, chain);
+    }
+    return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
+  };
+
   const panel0Items = useMemo(() => {
     const id = activePair?.[0];
-    if (!id || id === 'none' || id === 'volume_delta') return [];
-    const meta = getButterflyCloudMeta(id);
-    if (meta.metric === 'vp_delta') return [];
-    const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
-    return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
+    if (!id || id === 'none') return [];
+    return buildSlotItems(id);
   }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
 
   const panel1Items = useMemo(() => {
     const id = activePair?.[1];
-    if (!id || id === 'none' || id === 'volume_delta') return [];
-    const meta = getButterflyCloudMeta(id);
-    if (meta.metric === 'vp_delta') return [];
-    const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
-    return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
+    if (!id || id === 'none') return [];
+    return buildSlotItems(id);
   }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
 
   const panel2Items = useMemo(() => {
     const id = activePair?.[2];
-    if (!id || id === 'none' || id === 'volume_delta') return [];
-    const meta = getButterflyCloudMeta(id);
-    if (meta.metric === 'vp_delta') return [];
-    const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
-    return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
+    if (!id || id === 'none') return [];
+    return buildSlotItems(id);
   }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
 
   const hasAnyRows = resolvedDelayed.rows.length > 0 || resolvedStatic.rows.length > 0;
@@ -511,9 +576,9 @@ export function GexProfileChart({
     );
   }
 
-  const slot0 = activePair && activePair[0] !== 'none' && activePair[0] !== 'volume_delta' ? activePair[0] : null;
-  const slot1 = activePair && activePair[1] !== 'none' && activePair[1] !== 'volume_delta' ? activePair[1] : null;
-  const slot2 = activePair && activePair[2] !== 'none' && activePair[2] !== 'volume_delta' ? activePair[2] : null;
+  const slot0 = activePair && activePair[0] !== 'none' ? activePair[0] : null;
+  const slot1 = activePair && activePair[1] !== 'none' ? activePair[1] : null;
+  const slot2 = activePair && activePair[2] !== 'none' ? activePair[2] : null;
   const activePanels = [
     slot0 ? { slot: slot0, meta: getButterflyCloudMeta(slot0), items: panel0Items } : null,
     slot1 ? { slot: slot1, meta: getButterflyCloudMeta(slot1), items: panel1Items } : null,
@@ -523,16 +588,16 @@ export function GexProfileChart({
 
   return (
     <div className="dc-panel overflow-hidden">
-      {/* Top Toolbar: always displays user-selected butterfly clouds */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[var(--dc-border)] bg-slate-50/70 dark:bg-[#10141c]">
-        <div className="flex flex-wrap items-center gap-3">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+      {/* Top Toolbar: always displays all 3 user-selected butterfly clouds */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--dc-border)] bg-slate-50/70 dark:bg-[#10141c]">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
             {title} — {symbolLabel}
           </h3>
           <ButterflyCloudSelectorInline compact value={activePair} onChange={handlePairChange} />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
           {hasSurface && (
             <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-md">
               {(
@@ -548,7 +613,7 @@ export function GexProfileChart({
                   key={opt.id}
                   type="button"
                   onClick={() => setDteHorizon(opt.id)}
-                  className={`px-2 py-1 rounded font-mono transition-colors ${
+                  className={`px-1.5 py-0.5 rounded font-mono transition-colors ${
                     dteHorizon === opt.id
                       ? 'bg-sky-600 text-white font-semibold'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -566,7 +631,7 @@ export function GexProfileChart({
                 key={n}
                 type="button"
                 onClick={() => setMaxRows(n)}
-                className={`px-2 py-1 rounded font-mono transition-colors ${
+                className={`px-1.5 py-0.5 rounded font-mono transition-colors ${
                   maxRows === n
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-semibold'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -579,37 +644,40 @@ export function GexProfileChart({
         </div>
       </div>
 
-      {/* Butterfly Clouds (GEX/DEX panels — Volume/Delta lives on the footprint chart) */}
-      <div className="p-3 bg-[#0c1018]">
+      {/* Butterfly Clouds: all 3 selected clouds tightly grouped side-by-side */}
+      <div className="p-2 bg-[#0c1018]">
         {!activePair ? (
           <div className="py-6">
             <ButterflyCloudInlineSetup onConfirm={handlePairChange} />
           </div>
         ) : activePanels.length === 0 ? (
           <div className="py-10 text-center text-xs font-mono text-slate-400">
-            No GEX/DEX butterfly cloud selected. Pick a Greek cloud above to display it here.
+            No butterfly cloud selected. Pick up to 3 clouds above to display them here.
           </div>
         ) : (
           <div
-            className={`grid grid-cols-1 gap-3 ${
+            className={`grid grid-cols-1 gap-1.5 ${
               activePanels.length >= 3
-                ? 'xl:grid-cols-3'
+                ? 'lg:grid-cols-3'
                 : activePanels.length === 2
-                  ? 'xl:grid-cols-2'
+                  ? 'lg:grid-cols-2'
                   : ''
             }`}
           >
-            {activePanels.map(({ slot, meta, items }, idx) => (
-              <ExposureButterflyPanel
-                key={`${slot}-${idx}`}
-                cloudId={slot}
-                symbolLabel={symbolLabel}
-                putLabel={meta.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
-                callLabel={meta.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
-                netLabel={meta.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
-                items={items}
-              />
-            ))}
+            {activePanels.map(({ slot, meta, items }, idx) => {
+              const isVp = slot === 'volume_delta' || meta.metric === 'vp_delta';
+              return (
+                <ExposureButterflyPanel
+                  key={`${slot}-${idx}`}
+                  cloudId={slot}
+                  symbolLabel={symbolLabel}
+                  putLabel={isVp ? 'Put Vol/OI' : meta.metric === 'gex' ? 'Put γ' : '- Δ'}
+                  callLabel={isVp ? 'Call Vol/OI' : meta.metric === 'gex' ? 'Call γ' : '+ Δ'}
+                  netLabel={isVp ? 'Net' : meta.metric === 'gex' ? 'Net γ' : 'Net Δ'}
+                  items={items}
+                />
+              );
+            })}
           </div>
         )}
       </div>

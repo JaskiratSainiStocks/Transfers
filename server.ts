@@ -4,7 +4,6 @@ import path from 'path';
 import zlib from 'zlib';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
 import {
   computeBsmGreeks,
   computeStrikeGexAndDexAccuracyPct,
@@ -21,7 +20,6 @@ import {
   type GexLevelStatus,
   type GexStrikeRow,
   type GexSurfacePoint,
-  type IntradayGexMigrationPoint,
   type OptionRow,
   type OrderflowTimeframe,
   type PremarketStaticBaseline,
@@ -49,7 +47,20 @@ import {
   recordGexZoneFrame,
   syncBinanceAggTradesRange,
 } from './server/historicalArchive.ts';
-import { loadArchivedGexDays, startBackgroundFreeGexWarmup } from './server/freeGexBackfill.ts';
+import {
+  backfillDeribitDvolSeries,
+  backfillFredGvzSeries,
+  ensureHistoricalGexBackfill,
+  getVolatilityIndexSummary,
+  loadArchivedGexDays,
+  startBackgroundFreeGexWarmup,
+} from './server/freeGexBackfill.ts';
+import {
+  getOrderflowBackfillStatus,
+  startBackgroundFreeOrderflowWarmup,
+  stopOrderflowBackfill,
+  triggerDeeperOrderflowBackfill,
+} from './server/freeOrderflowBackfill.ts';
 import {
   fetchAlpaca5mRange,
   getAlpacaFeedMode,
@@ -531,26 +542,6 @@ let treasuryRateCache: { updatedAt: number; rf1m: number; rf3m: number; source: 
 
 const vixCorrCache = new Map<string, { updatedAt: number; data: VixCorrelationData }>();
 const basisHistoryCache = new Map<string, { updatedAt: number; data: BasisHistoryResponse }>();
-const intradayGexMigrationByMarket = new Map<string, { utcDate: string; points: IntradayGexMigrationPoint[] }>();
-
-function recordIntradayMigrationPoint(symbolId: string, pt: IntradayGexMigrationPoint) {
-  const utcDate = new Date(pt.t).toISOString().slice(0, 10);
-  let bucket = intradayGexMigrationByMarket.get(symbolId);
-  if (!bucket || bucket.utcDate !== utcDate) {
-    bucket = { utcDate, points: [] };
-    intradayGexMigrationByMarket.set(symbolId, bucket);
-  }
-  const prev = bucket.points[bucket.points.length - 1];
-  const wallsChanged =
-    prev &&
-    (prev.call_wall !== pt.call_wall || prev.put_wall !== pt.put_wall || prev.gamma_flip !== pt.gamma_flip);
-  if (!prev || pt.t - prev.t >= 60_000 || wallsChanged) {
-    bucket.points.push(pt);
-    if (bucket.points.length > 720) {
-      bucket.points.splice(0, bucket.points.length - 720);
-    }
-  }
-}
 
 
 function selectExpirationsForFilter(allExpsSorted: string[], filter: GexExpiryFilter, nowMs: number): string[] {
@@ -2033,7 +2024,6 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
     })(),
     gex_surface: mappedSurface,
     premarket_static: premarketStaticSnap,
-    intraday_gex_migration: intradayGexMigrationByMarket.get(spec.id)?.points || [],
     greeks_profile: (() => {
       const vannaNet = mappedGexRows.reduce((s, r) => s + (r.vanna ?? 0), 0);
       const charmNet = mappedGexRows.reduce((s, r) => s + (r.charm ?? 0), 0);
@@ -2181,15 +2171,6 @@ function recomputeCachedSnapshot(symbolId = 'NQ', expiryFilter: GexExpiryFilter 
     lastLiveRecomputeMs.set(spec.id, nowMs);
     snapshotByMarket.set(spec.id, snap);
     if (marketOpenNow && snap.spots.NQ.price > 0) {
-      recordIntradayMigrationPoint(spec.id, {
-        t: nowMs,
-        spot: snap.spots.NQ.price,
-        call_wall: snap.dealer_exposure.call_wall_nq,
-        put_wall: snap.dealer_exposure.put_wall_nq,
-        gamma_flip: snap.dealer_exposure.gamma_flip_nq,
-        net_gex: snap.dealer_exposure.net_gex,
-        net_dex: snap.dealer_exposure.net_dex,
-      });
       const liveBsmEntry = liveBsmAggCache.get(bsmCacheKey);
       const shouldRecordFrame =
         !liveBsmEntry ||
@@ -3265,7 +3246,6 @@ async function startServer() {
           gex_surface: [],
           premarket_static: undefined,
           feed_telemetry: [],
-          intraday_gex_migration: [],
           gex_levels_top: snapshot.gex_levels_top.slice(0, 160),
           orderflow: {
             ...snapshot.orderflow,
@@ -3390,43 +3370,307 @@ async function startServer() {
     }
   });
 
+  const calcDaysBehindServer = (latestDate: string | null): number | null => {
+    if (!latestDate || !/^\d{4}-\d{2}-\d{2}$/.test(latestDate)) return null;
+    const todayUtc = Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+    const targetUtc = Date.parse(`${latestDate}T00:00:00Z`);
+    if (!Number.isFinite(targetUtc)) return null;
+    return Math.max(0, Math.round((todayUtc - targetUtc) / 86_400_000));
+  };
+
+  const countUpstreamDays = (earliestDate: string | null, includeWeekends: boolean): number => {
+    if (!earliestDate || !/^\d{4}-\d{2}-\d{2}$/.test(earliestDate)) return 0;
+    const startUtc = Date.parse(`${earliestDate}T00:00:00Z`);
+    const endUtc = Date.parse(`${new Date(Date.now() - 86_400_000).toISOString().slice(0, 10)}T00:00:00Z`);
+    if (!Number.isFinite(startUtc) || !Number.isFinite(endUtc) || endUtc < startUtc) return 0;
+    let count = 0;
+    for (let t = startUtc; t <= endUtc; t += 86_400_000) {
+      if (includeWeekends) {
+        count++;
+      } else {
+        const dow = new Date(t).getUTCDay();
+        if (dow !== 0 && dow !== 6) count++;
+      }
+    }
+    return count;
+  };
+
   app.get('/api/orderflow/providers-status', (_req, res) => {
     const alpacaConfigured = isAlpacaConfigured();
     const alpacaFeed = (process.env.ALPACA_STOCKS_FEED || 'iex').trim().toLowerCase() === 'sip' ? 'sip' : 'iex';
     const markets = ['NQ', 'ES', 'GC', 'BTC'] as const;
-    const coverage = markets.map((sym) => ({
-      symbol: sym,
-      dukascopy: DUKASCOPY_MARKET_MAP[sym]
-        ? {
-            supported: true,
-            instrument: DUKASCOPY_MARKET_MAP[sym].instrument,
-            earliestDate: DUKASCOPY_MARKET_MAP[sym].earliestDate,
-            cachedDays: listCachedDukascopyDays(sym),
-          }
-        : { supported: false, instrument: null, earliestDate: null, cachedDays: [] as string[] },
-      binanceAgg:
-        sym === 'BTC' || sym === 'GC'
+    const coverage = markets.map((sym) => {
+      const dkSpec = DUKASCOPY_MARKET_MAP[sym];
+      const dkDays = dkSpec ? listCachedDukascopyDays(sym) : [];
+      const bnDays = sym === 'BTC' || sym === 'GC' ? listCachedBinanceAggDays(sym) : [];
+      const alpDays = ALPACA_ORDERFLOW_MAP[sym] ? listCachedAlpacaOrderflowDays(sym) : [];
+      const ivIdx = getVolatilityIndexSummary(sym);
+      const bnEarliest = sym === 'BTC' ? '2017-08-17' : sym === 'GC' ? '2020-09-01' : null;
+      return {
+        symbol: sym,
+        dukascopy: dkSpec
           ? {
               supported: true,
-              pair: sym === 'BTC' ? 'BTCUSDT' : 'PAXGUSDT',
-              earliestDate: sym === 'BTC' ? '2017-08-17' : '2020-09-01',
-              cachedDays: listCachedBinanceAggDays(sym),
+              instrument: dkSpec.instrument,
+              earliestDate: dkSpec.earliestDate,
+              availableDays: countUpstreamDays(dkSpec.earliestDate, sym === 'BTC'),
+              cachedDays: dkDays,
+              latestDate: dkDays.length > 0 ? dkDays[dkDays.length - 1] : null,
+              daysBehind: calcDaysBehindServer(dkDays.length > 0 ? dkDays[dkDays.length - 1] : null),
             }
-          : { supported: false, pair: null, earliestDate: null, cachedDays: [] as string[] },
-      alpacaIex: ALPACA_ORDERFLOW_MAP[sym]
-        ? {
-            supported: true,
-            etf: ALPACA_ORDERFLOW_MAP[sym].etf,
-            earliestDate: ALPACA_ORDERFLOW_MAP[sym].earliestDate,
-            cachedDays: listCachedAlpacaOrderflowDays(sym),
-          }
-        : { supported: false, etf: null, earliestDate: null, cachedDays: [] as string[] },
-    }));
+          : { supported: false, instrument: null, earliestDate: null, availableDays: 0, cachedDays: [] as string[], latestDate: null, daysBehind: null },
+        binanceAgg:
+          sym === 'BTC' || sym === 'GC'
+            ? {
+                supported: true,
+                pair: sym === 'BTC' ? 'BTCUSDT' : 'PAXGUSDT',
+                earliestDate: bnEarliest,
+                availableDays: countUpstreamDays(bnEarliest, true),
+                cachedDays: bnDays,
+                latestDate: bnDays.length > 0 ? bnDays[bnDays.length - 1] : null,
+                daysBehind: calcDaysBehindServer(bnDays.length > 0 ? bnDays[bnDays.length - 1] : null),
+              }
+            : { supported: false, pair: null, earliestDate: null, availableDays: 0, cachedDays: [] as string[], latestDate: null, daysBehind: null },
+        alpacaIex: ALPACA_ORDERFLOW_MAP[sym]
+          ? {
+              supported: true,
+              etf: ALPACA_ORDERFLOW_MAP[sym].etf,
+              earliestDate: ALPACA_ORDERFLOW_MAP[sym].earliestDate,
+              availableDays: countUpstreamDays(ALPACA_ORDERFLOW_MAP[sym].earliestDate, false),
+              cachedDays: alpDays,
+              latestDate: alpDays.length > 0 ? alpDays[alpDays.length - 1] : null,
+              daysBehind: calcDaysBehindServer(alpDays.length > 0 ? alpDays[alpDays.length - 1] : null),
+            }
+          : { supported: false, etf: null, earliestDate: null, availableDays: 0, cachedDays: [] as string[], latestDate: null, daysBehind: null },
+        ivIndex: ivIdx.available
+          ? {
+              label: ivIdx.label,
+              source: ivIdx.source,
+              count: ivIdx.count,
+              earliestDate: ivIdx.earliestDate,
+              latestDate: ivIdx.latestDate,
+              latestValue: ivIdx.latestValue,
+              daysBehind: calcDaysBehindServer(ivIdx.latestDate),
+            }
+          : null,
+      };
+    });
     return res.json({
       alpacaConfigured,
       alpacaFeed,
       coverage,
     });
+  });
+
+  app.get('/api/data-sources/freshness', async (_req, res) => {
+    try {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const cboeVol = await getCboeHistoricalVolSeries().catch(() => null);
+      const vixDates = cboeVol ? Object.keys(cboeVol.vixByDate).sort() : [];
+      const vixLatest = vixDates.length > 0 ? vixDates[vixDates.length - 1] : null;
+      const gvz = getVolatilityIndexSummary('GC');
+      const dvol = getVolatilityIndexSummary('BTC');
+
+      const buildStatus = (count: number, latest: string | null): 'fresh' | 'lagging' | 'empty' => {
+        if (count === 0 || !latest) return 'empty';
+        const behind = calcDaysBehindServer(latest);
+        if (behind === null) return 'empty';
+        return behind <= 7 ? 'fresh' : 'lagging';
+      };
+
+      const rows: Array<{
+        id: string;
+        market: string;
+        provider: string;
+        dataset: string;
+        cost: string;
+        url: string;
+        earliestDate: string | null;
+        upstreamEarliestDate: string | null;
+        latestDate: string | null;
+        daysCount: number;
+        availableDays: number;
+        daysBehind: number | null;
+        status: 'fresh' | 'lagging' | 'empty';
+      }> = [];
+
+      for (const sym of ['NQ', 'ES', 'GC', 'BTC'] as const) {
+        const gexDays = loadArchivedGexDays(sym);
+        const gexDates = gexDays.map((d) => d.date).filter(Boolean).sort();
+        const gexEarliest = gexDates[0] || null;
+        const gexLatest = gexDates[gexDates.length - 1] || null;
+
+        const dkSpec = DUKASCOPY_MARKET_MAP[sym];
+        const dkDays = listCachedDukascopyDays(sym);
+        const dkEarliest = dkDays[0] || null;
+        const dkLatest = dkDays[dkDays.length - 1] || null;
+
+        const gexProvider =
+          sym === 'BTC'
+            ? 'Deribit Public History API'
+            : sym === 'GC'
+              ? 'Bullflow / GLD Options Archive'
+              : `Options Archive (${sym === 'NQ' ? 'QQQ' : 'SPY / SPX'})`;
+
+        rows.push({
+          id: `gex-${sym}`,
+          market: sym,
+          provider: gexProvider,
+          dataset: 'Options GEX / DEX / Greeks',
+          cost: 'Forever Free · No Key',
+          url: sym === 'BTC' ? 'https://history.deribit.com' : 'https://github.com/anahatsingh-ui/options-dataset-hist',
+          earliestDate: gexEarliest,
+          upstreamEarliestDate: gexEarliest,
+          latestDate: gexLatest,
+          daysCount: gexDates.length,
+          availableDays: sym === 'BTC' ? 725 : gexDates.length,
+          daysBehind: calcDaysBehindServer(gexLatest),
+          status: buildStatus(gexDates.length, gexLatest),
+        });
+
+        rows.push({
+          id: `dukascopy-${sym}`,
+          market: sym,
+          provider: `Dukascopy (${dkSpec?.instrument || sym})`,
+          dataset: 'Orderflow Footprint (Tick Proxy)',
+          cost: 'Forever Free · No Key',
+          url: 'https://www.dukascopy.com',
+          earliestDate: dkEarliest,
+          upstreamEarliestDate: dkSpec?.earliestDate || null,
+          latestDate: dkLatest,
+          daysCount: dkDays.length,
+          availableDays: countUpstreamDays(dkSpec?.earliestDate || null, sym === 'BTC'),
+          daysBehind: calcDaysBehindServer(dkLatest),
+          status: buildStatus(dkDays.length, dkLatest),
+        });
+
+        if (sym === 'BTC' || sym === 'GC') {
+          const bnDays = listCachedBinanceAggDays(sym);
+          const bnLatest = bnDays[bnDays.length - 1] || null;
+          const bnEarliest = sym === 'BTC' ? '2017-08-17' : '2020-09-01';
+          rows.push({
+            id: `binance-${sym}`,
+            market: sym,
+            provider: `Binance Vision (${sym === 'BTC' ? 'BTCUSDT' : 'PAXGUSDT'})`,
+            dataset: 'Exact Footprint (aggTrades ZIP)',
+            cost: 'Forever Free · No Key',
+            url: 'https://data.binance.vision',
+            earliestDate: bnDays[0] || null,
+            upstreamEarliestDate: bnEarliest,
+            latestDate: bnLatest,
+            daysCount: bnDays.length,
+            availableDays: countUpstreamDays(bnEarliest, true),
+            daysBehind: calcDaysBehindServer(bnLatest),
+            status: buildStatus(bnDays.length, bnLatest),
+          });
+        }
+      }
+
+      rows.push({
+        id: 'cboe-vol',
+        market: 'NQ · ES',
+        provider: 'Cboe Global Markets',
+        dataset: 'VIX / VXN / VVIX Implied Vol',
+        cost: 'Forever Free · No Key',
+        url: 'https://www.cboe.com',
+        earliestDate: vixDates[0] || null,
+        upstreamEarliestDate: vixDates[0] || '1990-01-02',
+        latestDate: vixLatest,
+        daysCount: vixDates.length,
+        availableDays: vixDates.length,
+        daysBehind: calcDaysBehindServer(vixLatest),
+        status: buildStatus(vixDates.length, vixLatest),
+      });
+
+      rows.push({
+        id: 'fred-gvz',
+        market: 'GC',
+        provider: 'FRED (St. Louis Fed)',
+        dataset: 'Gold Volatility Index (GVZCLS)',
+        cost: 'Forever Free · No Key',
+        url: 'https://fred.stlouisfed.org/series/GVZCLS',
+        earliestDate: gvz.earliestDate,
+        upstreamEarliestDate: gvz.earliestDate || '2008-06-03',
+        latestDate: gvz.latestDate,
+        daysCount: gvz.count,
+        availableDays: gvz.count,
+        daysBehind: calcDaysBehindServer(gvz.latestDate),
+        status: buildStatus(gvz.count, gvz.latestDate),
+      });
+
+      rows.push({
+        id: 'deribit-dvol',
+        market: 'BTC',
+        provider: 'Deribit Public API',
+        dataset: 'BTC Volatility Index (DVOL 1D)',
+        cost: 'Forever Free · No Key',
+        url: 'https://www.deribit.com',
+        earliestDate: dvol.earliestDate,
+        upstreamEarliestDate: dvol.earliestDate || '2021-03-24',
+        latestDate: dvol.latestDate,
+        daysCount: dvol.count,
+        availableDays: dvol.count,
+        daysBehind: calcDaysBehindServer(dvol.latestDate),
+        status: buildStatus(dvol.count, dvol.latestDate),
+      });
+
+      return res.json({
+        asOf: todayIso,
+        maxLagPolicyDays: 7,
+        sources: rows,
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to compute data freshness.' });
+    }
+  });
+
+  app.post('/api/data-sources/refresh-iv', async (_req, res) => {
+    try {
+      const [gvz, dvol] = await Promise.all([
+        backfillFredGvzSeries(true),
+        backfillDeribitDvolSeries(true),
+      ]);
+      void ensureHistoricalGexBackfill('BTC', fetchDeribitHistoricalOptionGex);
+      return res.json({ ok: true, gvz, dvol });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to refresh IV indices.' });
+    }
+  });
+
+  app.get('/api/orderflow/backfill-status', (_req, res) => {
+    return res.json(getOrderflowBackfillStatus());
+  });
+
+  app.post('/api/orderflow/backfill-start', (req, res) => {
+    if (!enforceRateLimit(req, res, 'orderflow-backfill-start', 6, 60_000, 'Backfill trigger rate limit reached. Wait briefly before retrying.')) {
+      return;
+    }
+    const dukascopyDays = Number(req.body?.dukascopyDays ?? 30);
+    const binanceAggDays = Number(req.body?.binanceAggDays ?? 14);
+    const candleMonths = Number(req.body?.candleMonths ?? 24);
+    const rawSyms = Array.isArray(req.body?.symbols) ? req.body.symbols : undefined;
+    const validSyms = rawSyms
+      ? rawSyms
+          .map((s: unknown) => String(s || '').toUpperCase().trim())
+          .filter((s: string): s is 'NQ' | 'ES' | 'GC' | 'BTC' =>
+            s === 'NQ' || s === 'ES' || s === 'GC' || s === 'BTC',
+          )
+      : undefined;
+
+    const result = triggerDeeperOrderflowBackfill(
+      (coin) => feedManager.getOrStart(coin),
+      {
+        dukascopyDays: Number.isFinite(dukascopyDays) ? dukascopyDays : 30,
+        binanceAggDays: Number.isFinite(binanceAggDays) ? binanceAggDays : 14,
+        candleMonths: Number.isFinite(candleMonths) ? candleMonths : 24,
+        symbols: validSyms && validSyms.length > 0 ? validSyms : undefined,
+      },
+    );
+    return res.json(result);
+  });
+
+  app.post('/api/orderflow/backfill-stop', (_req, res) => {
+    return res.json({ stopped: true, status: stopOrderflowBackfill() });
   });
 
   app.post('/api/orderflow/import-dukascopy', async (req, res) => {
@@ -3439,7 +3683,7 @@ async function startServer() {
       const endDate = String(req.body?.endDate || startDate).trim();
       const forceRefresh = Boolean(req.body?.forceRefresh);
       if (!DUKASCOPY_MARKET_MAP[symbol]) {
-        return res.status(400).json({ error: 'Dukascopy supports NQ, ES, and GC.' });
+        return res.status(400).json({ error: 'Dukascopy supports NQ, ES, GC, and BTC.' });
       }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
         return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD format.' });
@@ -3562,12 +3806,9 @@ async function startServer() {
 
   app.get('/api/gex/sources-status', (_req, res) => {
     const alpacaConfigured = isAlpacaConfigured();
-    const rawGemini = (process.env.GEMINI_API_KEY || '').trim();
-    const geminiConfigured = rawGemini.length > 0 && rawGemini !== 'MY_GEMINI_API_KEY';
     return res.json({
       alpacaConfigured,
       alpacaFeed: alpacaConfigured ? getAlpacaFeedMode() : 'unconfigured',
-      geminiConfigured,
       sources: [
         { id: 'options_hist_qqq', market: 'NQ', ticker: 'QQQ', range: '2011–2025', resolution: 'Daily EOD', keyRequired: false, hasOi: true },
         { id: 'options_hist_spy', market: 'ES', ticker: 'SPY', range: '2008–2025', resolution: 'Daily EOD', keyRequired: false, hasOi: true },
@@ -3874,20 +4115,6 @@ async function startServer() {
     }
   });
 
-  app.get('/api/gex/migration', async (req, res) => {
-    const spec = resolveMarketSpec(typeof req.query.symbol === 'string' ? req.query.symbol : 'NQ');
-    if (!snapshotByMarket.has(spec.id)) {
-      await refreshSlowPublicFeeds(spec.id).catch(() => {});
-    }
-    const bucket = intradayGexMigrationByMarket.get(spec.id);
-    return res.json({
-      symbol: spec.id,
-      utc_date: bucket?.utcDate || new Date().toISOString().slice(0, 10),
-      points: bucket?.points || [],
-    });
-  });
-
-
   // Historical Backtester: strictly returns verified available days & cached bundles
   app.get('/api/backtest/availability', async (req, res) => {
     try {
@@ -4138,474 +4365,8 @@ async function startServer() {
     }
   });
 
-  type AiProviderId = 'gemini' | 'openai' | 'anthropic';
-
-  const getAiProviderKeys = () => {
-    const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-    const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
-    const anthropicKey = (process.env.ANTHROPIC_API_KEY || '').trim();
-    return {
-      gemini: geminiKey && geminiKey !== 'MY_GEMINI_API_KEY' ? geminiKey : '',
-      openai: openaiKey && openaiKey !== 'MY_OPENAI_API_KEY' ? openaiKey : '',
-      anthropic: anthropicKey && anthropicKey !== 'MY_ANTHROPIC_API_KEY' ? anthropicKey : '',
-    };
-  };
-
-  const resolveAiProvider = (requested?: string): AiProviderId | null => {
-    const keys = getAiProviderKeys();
-    const pref = String(requested || 'auto').toLowerCase().trim();
-    if (pref === 'gemini' && keys.gemini) return 'gemini';
-    if (pref === 'openai' && keys.openai) return 'openai';
-    if (pref === 'anthropic' && keys.anthropic) return 'anthropic';
-    if (keys.gemini) return 'gemini';
-    if (keys.openai) return 'openai';
-    if (keys.anthropic) return 'anthropic';
-    return null;
-  };
-
-  app.get('/api/ai/providers-status', (_req, res) => {
-    const keys = getAiProviderKeys();
-    const configured = {
-      gemini: Boolean(keys.gemini),
-      openai: Boolean(keys.openai),
-      anthropic: Boolean(keys.anthropic),
-    };
-    const defaultProvider: AiProviderId | null = configured.gemini
-      ? 'gemini'
-      : configured.openai
-        ? 'openai'
-        : configured.anthropic
-          ? 'anthropic'
-          : null;
-    return res.json({
-      configured,
-      anyConfigured: Boolean(defaultProvider),
-      defaultProvider,
-      models: {
-        gemini: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
-        openai: (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim(),
-        anthropic: (process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest').trim(),
-      },
-      envGuide: [
-        {
-          id: 'gemini',
-          label: 'Google Gemini',
-          envVar: 'GEMINI_API_KEY',
-          modelEnvVar: 'GEMINI_MODEL',
-          defaultModel: 'gemini-2.5-flash',
-          configured: configured.gemini,
-        },
-        {
-          id: 'openai',
-          label: 'OpenAI (GPT)',
-          envVar: 'OPENAI_API_KEY',
-          modelEnvVar: 'OPENAI_MODEL',
-          defaultModel: 'gpt-4o-mini',
-          configured: configured.openai,
-        },
-        {
-          id: 'anthropic',
-          label: 'Anthropic (Claude)',
-          envVar: 'ANTHROPIC_API_KEY',
-          modelEnvVar: 'ANTHROPIC_MODEL',
-          defaultModel: 'claude-3-5-sonnet-latest',
-          configured: configured.anthropic,
-        },
-      ],
-    });
-  });
-
-  const stripJsonFence = (raw: string): string => {
-    let text = raw.trim();
-    if (text.startsWith('```')) {
-      text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    }
-    const firstBrace = text.indexOf('{');
-    const lastBrace = text.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return text.slice(firstBrace, lastBrace + 1);
-    }
-    return text;
-  };
-
-  async function runMultiProviderAiJson(params: {
-    requestedProvider?: string;
-    systemInstruction: string;
-    userPrompt: string;
-    geminiSchema?: Record<string, unknown>;
-  }): Promise<{ provider: AiProviderId; text: string }> {
-    const keys = getAiProviderKeys();
-    const provider = resolveAiProvider(params.requestedProvider);
-    if (!provider) {
-      const err = new Error('No AI API key configured on the server.');
-      (err as any).needsAiKey = true;
-      throw err;
-    }
-
-    if (provider === 'gemini') {
-      const ai = new GoogleGenAI({
-        apiKey: keys.gemini,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-      const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const response = await ai.models.generateContent({
-            model,
-            contents: params.userPrompt,
-            config: {
-              systemInstruction: params.systemInstruction,
-              responseMimeType: 'application/json',
-              ...(params.geminiSchema ? { responseSchema: params.geminiSchema as any } : {}),
-            },
-          });
-          const text = (response.text || '').trim();
-          if (text) return { provider: 'gemini', text };
-          lastErr = new Error('Gemini returned an empty response.');
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429') || msg.includes('high demand');
-          if (!isTransient || attempt === 2) break;
-          await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
-        }
-      }
-      throw lastErr || new Error('Gemini generation failed.');
-    }
-
-    if (provider === 'openai') {
-      const model = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim();
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${keys.openai}`,
-        },
-        body: JSON.stringify({
-          model,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: `${params.systemInstruction}\n\nRespond strictly with a single valid JSON object.` },
-            { role: 'user', content: params.userPrompt },
-          ],
-          temperature: 0.25,
-        }),
-      });
-      const payload: any = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(payload?.error?.message || `OpenAI HTTP ${res.status}`);
-      }
-      const text = String(payload?.choices?.[0]?.message?.content || '').trim();
-      if (!text) throw new Error('OpenAI returned an empty response.');
-      return { provider: 'openai', text };
-    }
-
-    // anthropic (Claude)
-    const model = (process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest').trim();
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': keys.anthropic,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 4096,
-        system: `${params.systemInstruction}\n\nRespond strictly with a single valid JSON object (no markdown fences, no prose outside JSON).`,
-        messages: [{ role: 'user', content: params.userPrompt }],
-      }),
-    });
-    const payload: any = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(payload?.error?.message || `Anthropic HTTP ${res.status}`);
-    }
-    const textBlock = Array.isArray(payload?.content)
-      ? payload.content.find((b: any) => b && b.type === 'text' && typeof b.text === 'string')
-      : null;
-    const text = String(textBlock?.text || '').trim();
-    if (!text) throw new Error('Anthropic returned an empty response.');
-    return { provider: 'anthropic', text };
-  }
-
-  // Server-Side Multi-Provider AI Backtest PineScript v5 Creator (Gemini / OpenAI GPT / Anthropic Claude)
-  app.post('/api/ai/pinescript', async (req, res) => {
-    if (!enforceRateLimit(req, res, 'ai-pinescript', 30, 60_000, 'Rate limit exceeded. Please wait briefly before generating another strategy.')) {
-      return;
-    }
-    try {
-      const { prompt, messages, symbol = 'NQ', timeframe = '15m', provider: requestedProvider = 'auto' } = req.body || {};
-      const activeProvider = resolveAiProvider(requestedProvider);
-      if (!activeProvider) {
-        return res.status(503).json({
-          needsAiKey: true,
-          error:
-            'No AI API key is configured. Open Settings -> AI Providers to see setup instructions for Gemini, OpenAI (GPT), or Anthropic (Claude) in your .env file or AI Studio Secrets.',
-        });
-      }
-
-      const safeSymbol = resolveMarketSpec(typeof symbol === 'string' ? symbol : 'NQ').id;
-      const safeTimeframe = typeof timeframe === 'string' ? timeframe.slice(0, 8) : '15m';
-      const msgList: Array<{ role: 'user' | 'assistant'; content: string }> = Array.isArray(messages)
-        ? messages
-            .slice(-20)
-            .filter((m: any) => m && typeof m.content === 'string' && m.content.trim())
-            .map((m: any) => ({
-              role: m.role === 'assistant' ? 'assistant' : 'user',
-              content: String(m.content).trim().slice(0, 4000),
-            }))
-        : String(prompt || '').trim()
-          ? [{ role: 'user', content: String(prompt).trim().slice(0, 4000) }]
-          : [];
-
-      if (msgList.length === 0) {
-        return res.status(400).json({ error: 'Strategy description or message is required.' });
-      }
-
-      const systemInstruction = `You are a genius-level quantitative trading strategist & Pine Script v5 compiler for ${safeSymbol} (${safeTimeframe}) built for the DeepGEX Auto Backtest engine.
-
-CRITICAL PERSONALITY & COMPREHENSION RULES:
-- Traders frequently write casually with typos, slang, fragments, run-on sentences, or bad grammar (e.g. "backtest using a rejection at poc and use absorption as a confirmation and place tp at hvn or lvn", "buy vwap bounce w/ delta + gex positive sl 20t", "short call wall sweep when absoprion sell hits").
-- NEVER reject casual grammar or demand rigid variable formatting! Understand intent effortlessly just like a senior trader chatting on Slack.
-- Whenever the user gives ANY concrete trading idea or setup (even without naming exact tick numbers or trade direction), DO NOT stall with unnecessary clarifying questions — compile it RIGHT AWAY with status = "ready", pick sensible quantitative defaults for omitted details (for instance: symmetric Long & Short if direction wasn't restricted, protective stopLossTicks = 20 if user specified structural TP like "hvn or lvn" without mentioning SL), and clearly explain your chosen defaults in assistantMessage so the trader can immediately hit "Run Now" or tweak in one click.
-- ONLY return status = "needs_info" if the prompt contains ZERO actionable trading logic (e.g. "help me make money", "hello", "idk what strategy to use").
-
-ALL DEEPEGEX PINESCRIPT RUNTIME VARIABLES & SIGNALS YOU CAN USE DIRECTLY:
-1. Price, Moving Averages, Volatility & Momentum:
-   - open, high, low, close, volume, avg_volume, tick_size
-   - ema9, ema21, ema50, sma20, sma50, rsi14, vwap, atr14
-   - Multi-timeframe (HTF) alignment variables (no lookahead, evaluated on closed higher-timeframe bars):
-     htf.ema9, htf.ema21, htf.vwap, htf.rsi14, htf.trend_up (bool), htf.trend_down (bool)
-   - Pine functions: ta.ema(close, N), ta.sma(close, N), ta.rsi(close, N), ta.atr(N), ta.vwap, ta.highest(high, N), ta.lowest(low, N), ta.crossover(a, b), ta.crossunder(a, b)
-   - Full arithmetic (+, -, *, /) and parentheses () are supported!
-2. Volume Profile Structure & Rejections (computed rolling without lookahead bias):
-   - poc (rolling Point of Control), vah (Value Area High), val (Value Area Low)
-   - hvn_above (nearest High Volume Node above price), hvn_below (nearest HVN below price)
-   - lvn_above (nearest Low Volume Node above price), lvn_below (nearest LVN below price)
-   - poc_rejection_long (bool), poc_rejection_short (bool), val_rejection_long (bool), vah_rejection_short (bool)
-3. Orderflow & Absorption:
-   - delta (bar aggressor delta), cvd (cumulative volume delta)
-   - absorption (bool), absorption_buy (bool), absorption_sell (bool)
-4. Dealer Greeks & Levels:
-   - net_gex, net_dex, vanna, charm, vega, theta, atm_delta, iv_pct, vix, call_wall, put_wall, gamma_flip
-5. Structural Dynamic TP Target (for tpTarget field + pineCode comment/input):
-   - "HVN_OR_LVN", "HVN", "LVN", "POC", "VAH", "VAL", "VWAP", "CALL_WALL", "PUT_WALL", or "NONE"
-6. Optional Advanced Risk & Execution Rules:
-   - trailingStopTicks, breakevenTriggerTicks, exitEod, cooldownBars, maxTradesPerDay
-
-Required JSON object fields:
-- status: "ready" | "needs_info"
-- assistantMessage: string
-- missingQuestions: string[]
-- quickSuggestions: string[]
-- name: string
-- summary: string
-- pineCode: string
-- longConditions: string[]
-- shortConditions: string[]
-- tpTarget: string
-- stopLossPct: number
-- takeProfitPct: number
-- stopLossTicks: number
-- takeProfitTicks: number`;
-
-      const transcript = msgList
-        .map((m) => `${m.role === 'user' ? 'TRADER' : 'ARCHITECT'}: ${m.content}`)
-        .join('\n\n');
-
-      const aiRes = await runMultiProviderAiJson({
-        requestedProvider: activeProvider,
-        systemInstruction,
-        userPrompt: `Target market: ${safeSymbol} (${safeTimeframe}).\n\nConversation:\n${transcript}\n\nRespond with a valid JSON object matching the required fields.`,
-        geminiSchema: {
-          type: Type.OBJECT,
-          properties: {
-            status: { type: Type.STRING },
-            assistantMessage: { type: Type.STRING },
-            missingQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-            quickSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-            name: { type: Type.STRING },
-            summary: { type: Type.STRING },
-            pineCode: { type: Type.STRING },
-            longConditions: { type: Type.ARRAY, items: { type: Type.STRING } },
-            shortConditions: { type: Type.ARRAY, items: { type: Type.STRING } },
-            tpTarget: { type: Type.STRING },
-            stopLossPct: { type: Type.NUMBER },
-            takeProfitPct: { type: Type.NUMBER },
-            stopLossTicks: { type: Type.NUMBER },
-            takeProfitTicks: { type: Type.NUMBER },
-          },
-          required: [
-            'status',
-            'assistantMessage',
-            'missingQuestions',
-            'quickSuggestions',
-            'name',
-            'summary',
-            'pineCode',
-            'longConditions',
-            'shortConditions',
-            'tpTarget',
-            'stopLossPct',
-            'takeProfitPct',
-            'stopLossTicks',
-            'takeProfitTicks',
-          ],
-        },
-      });
-
-      const parsed = JSON.parse(stripJsonFence(aiRes.text));
-      return res.json({ ...parsed, providerUsed: aiRes.provider });
-    } catch (err: any) {
-      if (err?.needsAiKey) {
-        return res.status(503).json({ needsAiKey: true, error: err.message });
-      }
-      console.error('[AI PineScript] Parse/handler error:', err);
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'AI PineScript generation failed. Please refine your prompt and retry.',
-      });
-    }
-  });
-
-  // Server-Side Multi-Provider AI Trade-by-Trade Execution Coach & Post-Session Review
-  app.post('/api/ai/analyze-trades', async (req, res) => {
-    if (!enforceRateLimit(req, res, 'ai-analyze', 20, 60_000, 'Rate limit exceeded. Please wait briefly before requesting another review.')) {
-      return;
-    }
-    try {
-      const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider : 'auto';
-      const activeProvider = resolveAiProvider(requestedProvider);
-      if (!activeProvider) {
-        return res.status(503).json({
-          needsAiKey: true,
-          error:
-            'No AI API key is configured. Open Settings -> AI Providers to configure Gemini, OpenAI (GPT), or Anthropic (Claude) in your .env file or AI Studio Secrets.',
-        });
-      }
-
-      const runPayload = req.body?.run;
-      if (!runPayload || !Array.isArray(runPayload.trades) || runPayload.trades.length === 0) {
-        return res.status(400).json({ error: 'Backtest run with at least 1 closed trade is required.' });
-      }
-
-      const slicedTrades = runPayload.trades.slice(0, 60).map((t: any) => ({
-        id: String(t.id),
-        side: t.side,
-        qty: t.qty,
-        entryUtc: t.entryTime ? new Date(t.entryTime).toISOString().slice(0, 16) : '',
-        exitUtc: t.exitTime ? new Date(t.exitTime).toISOString().slice(0, 16) : '',
-        entryPrice: t.entryPrice,
-        exitPrice: t.exitPrice,
-        pnlPoints: t.pnlPoints,
-        pnlDollars: t.pnlDollars,
-        reason: t.reason,
-        slTicks: t.slTicks ?? null,
-        tpTicks: t.tpTicks ?? null,
-        maePoints: t.maePoints ?? 0,
-        mfePoints: t.mfePoints ?? 0,
-        regimeAtEntry: t.regimeAtEntry,
-        netGexAtEntry: t.netGexAtEntry ?? null,
-        netDexAtEntry: t.netDexAtEntry ?? null,
-        setupTag: t.setupTag || 'Untagged',
-        note: t.note || '',
-        entryContext: t.entryContext ?? null,
-      }));
-
-      const systemInstruction = `You are a blunt, elite proprietary futures & options-dealer orderflow trading coach reviewing a completed ${runPayload.symbol || 'NQ'} (${runPayload.timeframe || '15m'}) backtest session.
-
-Your job:
-1. Evaluate the entire session honestly: what worked, where edge leaked, risk-reward discipline, MAE vs MFE efficiency, and alignment with dealer GEX/DEX/VWAP/POC/orderflow context when provided.
-2. Provide an individualized review for EVERY trade ID supplied in the input trades list:
-   - verdict: strictly "GOOD", "MIXED", or "MISTAKE"
-   - whatYouDidRight: concrete positive execution/context point grounded in the numbers
-   - whatWentWrong: concrete flaw, timing error, GEX/DEX headwind, excessive MAE, wide SL, or premature exit
-   - fix: specific 1-sentence actionable rule change for next time.
-
-Return strictly a JSON object with keys: overallSummary (string), strengths (string[]), mistakesToFix (string[]), tradeReviews ({ tradeId, verdict, whatYouDidRight, whatWentWrong, fix }[]).`;
-
-      const promptBody = JSON.stringify({
-        runSummary: {
-          name: runPayload.name,
-          mode: runPayload.mode,
-          symbol: runPayload.symbol,
-          timeframe: runPayload.timeframe,
-          startDate: runPayload.startDate,
-          endDate: runPayload.endDate,
-          netPnl: runPayload.netPnl,
-          winRatePct: runPayload.winRatePct,
-          profitFactor: runPayload.profitFactor,
-          maxDrawdownPct: runPayload.maxDrawdownPct,
-          sharpeRatio: runPayload.sharpeRatio,
-          totalTradesInRun: runPayload.trades.length,
-        },
-        trades: slicedTrades,
-      });
-
-      const aiRes = await runMultiProviderAiJson({
-        requestedProvider: activeProvider,
-        systemInstruction,
-        userPrompt: `Analyze this backtest session and return a review for every trade ID in JSON:\n${promptBody}`,
-        geminiSchema: {
-          type: Type.OBJECT,
-          properties: {
-            overallSummary: { type: Type.STRING },
-            strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-            mistakesToFix: { type: Type.ARRAY, items: { type: Type.STRING } },
-            tradeReviews: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  tradeId: { type: Type.STRING },
-                  verdict: { type: Type.STRING },
-                  whatYouDidRight: { type: Type.STRING },
-                  whatWentWrong: { type: Type.STRING },
-                  fix: { type: Type.STRING },
-                },
-                required: ['tradeId', 'verdict', 'whatYouDidRight', 'whatWentWrong', 'fix'],
-              },
-            },
-          },
-          required: ['overallSummary', 'strengths', 'mistakesToFix', 'tradeReviews'],
-        },
-      });
-
-      const parsed = JSON.parse(stripJsonFence(aiRes.text));
-      const normalizedReviews = Array.isArray(parsed.tradeReviews)
-        ? parsed.tradeReviews.map((item: any) => ({
-            tradeId: String(item.tradeId || ''),
-            verdict:
-              item.verdict === 'GOOD' || item.verdict === 'MISTAKE' || item.verdict === 'MIXED'
-                ? item.verdict
-                : 'MIXED',
-            whatYouDidRight: String(item.whatYouDidRight || ''),
-            whatWentWrong: String(item.whatWentWrong || ''),
-            fix: String(item.fix || ''),
-          }))
-        : [];
-
-      return res.json({
-        generatedAt: Date.now(),
-        providerUsed: aiRes.provider,
-        overallSummary: String(parsed.overallSummary || ''),
-        strengths: Array.isArray(parsed.strengths) ? parsed.strengths.map(String) : [],
-        mistakesToFix: Array.isArray(parsed.mistakesToFix) ? parsed.mistakesToFix.map(String) : [],
-        tradeReviews: normalizedReviews,
-      });
-    } catch (err: any) {
-      if (err?.needsAiKey) {
-        return res.status(503).json({ needsAiKey: true, error: err.message });
-      }
-      console.error('[AI Trade Analysis] Handler error:', err);
-      return res.status(502).json({
-        error: err instanceof Error ? err.message : 'AI trade analysis failed. Please try again shortly.',
-      });
-    }
-  });
-
-
   // Organized Data Files & Downloads API (browse data/ tree, download file, download folder/archive as ZIP)
+
   interface DataTreeNode {
     name: string;
     path: string;
@@ -5028,6 +4789,7 @@ Return strictly a JSON object with keys: overallSummary (string), strengths (str
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`NQ Quant Engine Web Console listening on http://0.0.0.0:${PORT}`);
     startBackgroundFreeGexWarmup(fetchDeribitHistoricalOptionGex);
+    startBackgroundFreeOrderflowWarmup((coin) => feedManager.getOrStart(coin));
     // Non-blocking boot pre-warm for all 4 markets (snapshots + recent 1m candles) so cold fetches stay fast
     setTimeout(() => {
       const bootSyms = ['NQ', 'ES', 'GC', 'BTC'];

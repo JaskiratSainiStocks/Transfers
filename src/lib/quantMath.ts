@@ -20,7 +20,7 @@ export interface OptionRow {
 
 export type GexLevelStatus = 'ACTIVE' | 'TESTING' | 'ABSORBED';
 export type GexExpiryFilter = 'all' | '0dte' | 'weekly';
-export type ChartTimezone = 'ET' | 'UTC' | 'LOC';
+export type ChartTimezone = 'ET' | 'UTC';
 export type DrawdownMode = 'static' | 'trailing_hwm' | 'trailing_unrealized' | 'trailing_eod';
 export type FillAssumption = 'conservative' | 'polarity' | 'optimistic';
 export type CmeFeedAdapterId = 'auto' | 'hyperliquid' | 'ninjatrader';
@@ -64,16 +64,6 @@ export interface DepthHistoryFrame {
   t: number;
   bids: Array<[number, number]>;
   asks: Array<[number, number]>;
-}
-
-export interface IntradayGexMigrationPoint {
-  t: number;
-  spot: number;
-  call_wall: number | null;
-  put_wall: number | null;
-  gamma_flip: number | null;
-  net_gex: number;
-  net_dex: number;
 }
 
 export interface GexStrikeRow {
@@ -499,6 +489,16 @@ export interface BacktestAvailabilityResponse {
   orderflow_earliest_date?: string | null;
   matched_count?: number;
   free_data_note?: string;
+  iv_index_label?: string | null;
+  iv_index_days?: number;
+  iv_index_earliest?: string | null;
+  iv_index_latest?: string | null;
+  iv_index_value?: number | null;
+  footprint_cached_days?: number;
+  footprint_available_days?: number;
+  footprint_earliest_date?: string | null;
+  footprint_latest_date?: string | null;
+  footprint_sources?: string | null;
 }
 
 export interface BacktestDataSummary {
@@ -560,22 +560,6 @@ export interface TradeSnapshotContext {
   putWall?: number | null;
   gammaFlip?: number | null;
   firedRules?: string[];
-}
-
-export interface AiTradeReviewItem {
-  tradeId: string;
-  verdict: 'GOOD' | 'MIXED' | 'MISTAKE';
-  whatYouDidRight: string;
-  whatWentWrong: string;
-  fix: string;
-}
-
-export interface AiRunReview {
-  generatedAt: number;
-  overallSummary: string;
-  strengths: string[];
-  mistakesToFix: string[];
-  tradeReviews: AiTradeReviewItem[];
 }
 
 export interface BacktestTrade {
@@ -647,7 +631,6 @@ export interface BacktestRunResult {
   trades: BacktestTrade[];
   equityCurve: Array<{ time: number; equity: number; drawdownPct: number }>;
   indicatorSeries?: ChartOverlaySeries[];
-  aiReview?: AiRunReview;
 }
 
 export interface BacktestChartMarker {
@@ -765,7 +748,6 @@ export interface PublicSnapshot {
       time: number;
     }[];
   };
-  intraday_gex_migration?: IntradayGexMigrationPoint[];
   greeks_profile?: {
     vanna_net: number;
     charm_net: number;

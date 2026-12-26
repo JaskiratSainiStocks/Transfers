@@ -190,7 +190,46 @@ export function deriveCandleSummary(c: OrderflowCandle) {
   return { ask, bid, delta, maxDelta: maxDelta ?? 0, minDelta: minDelta ?? 0, vol, hasRealDelta, hasVolumeData };
 }
 
-export function computeRsiSeries(candles: OrderflowCandle[], period: number): number[] {
+export function getCandleSourceValue(
+  c: OrderflowCandle,
+  source: 'close' | 'open' | 'high' | 'low' | 'hl2' | 'hlc3' | 'ohlc4' = 'close',
+): number {
+  switch (source) {
+    case 'open': return c.o;
+    case 'high': return c.h;
+    case 'low': return c.l;
+    case 'hl2': return (c.h + c.l) * 0.5;
+    case 'hlc3': return (c.h + c.l + c.c) / 3;
+    case 'ohlc4': return (c.o + c.h + c.l + c.c) * 0.25;
+    default: return c.c;
+  }
+}
+
+export function computeEmaSeries(
+  candles: OrderflowCandle[],
+  period: number,
+  source: 'close' | 'open' | 'high' | 'low' | 'hl2' | 'hlc3' | 'ohlc4' = 'close',
+): number[] {
+  const n = candles.length;
+  if (!n) return [];
+  const p = Math.max(1, Math.round(period));
+  const k = 2 / (p + 1);
+  const out = new Array<number>(n).fill(NaN);
+  let ema = getCandleSourceValue(candles[0], source);
+  out[0] = ema;
+  for (let i = 1; i < n; i++) {
+    const val = getCandleSourceValue(candles[i], source);
+    ema = val * k + ema * (1 - k);
+    out[i] = ema;
+  }
+  return out;
+}
+
+export function computeRsiSeries(
+  candles: OrderflowCandle[],
+  period: number,
+  source: 'close' | 'open' | 'high' | 'low' | 'hl2' | 'hlc3' | 'ohlc4' = 'close',
+): number[] {
   const n = candles.length;
   if (!n) return [];
   const p = Math.max(2, Math.round(period));
@@ -198,7 +237,7 @@ export function computeRsiSeries(candles: OrderflowCandle[], period: number): nu
   let avgGain = 0;
   let avgLoss = 0;
   for (let i = 1; i < n; i++) {
-    const ch = candles[i].c - candles[i - 1].c;
+    const ch = getCandleSourceValue(candles[i], source) - getCandleSourceValue(candles[i - 1], source);
     const gain = ch > 0 ? ch : 0;
     const loss = ch < 0 ? -ch : 0;
     if (i <= p) {

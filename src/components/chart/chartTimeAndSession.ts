@@ -23,17 +23,6 @@ const ET_DT_FORMATTER = new Intl.DateTimeFormat('en-US', {
   hour12: false,
 });
 
-const LOC_DT_FORMATTER = new Intl.DateTimeFormat('en-US', {
-  year: 'numeric',
-  month: 'numeric',
-  day: 'numeric',
-  weekday: 'short',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-});
-
 export interface ZoneDateParts {
   year: number;
   monthIdx: number; // 0-11
@@ -88,8 +77,7 @@ export function getZoneParts(ts: number, tz: ChartTimezone = 'ET'): ZoneDatePart
   if (cached) {
     return { ...cached, second, ss };
   }
-  const fmt = tz === 'LOC' ? LOC_DT_FORMATTER : ET_DT_FORMATTER;
-  const parts = fmt.formatToParts(new Date(safeTs));
+  const parts = ET_DT_FORMATTER.formatToParts(new Date(safeTs));
   const map: Record<string, string> = {};
   for (const p of parts) map[p.type] = p.value;
   const year = Number(map.year || new Date(safeTs).getUTCFullYear());
@@ -116,9 +104,7 @@ export function getZoneParts(ts: number, tz: ChartTimezone = 'ET'): ZoneDatePart
 }
 
 export function getTimezoneSuffix(tz: ChartTimezone): string {
-  if (tz === 'UTC') return 'UTC';
-  if (tz === 'LOC') return 'LOC';
-  return 'ET';
+  return tz === 'UTC' ? 'UTC' : 'ET';
 }
 
 export function formatChartCandleTime(

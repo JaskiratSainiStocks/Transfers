@@ -95,11 +95,14 @@ import {
   type ChartTheme,
   type ColorwaySpec,
   type CompositeVpCfg,
+  type CvdIndicatorCfg,
   type DeltaFlipCfg,
   type DepthHistoryFrame,
   type DomDepthCfg,
   type DrawingTemplate,
   type DrawingTool,
+  type EmaIndicatorCfg,
+  type EmaLineCfg,
   type FixedVpRange,
   type FixedVpSnapshot,
   type FootprintDisplayMode,
@@ -109,8 +112,10 @@ import {
   type IndicatorPanelView,
   type OrbCfg,
   type PoorHighLowCfg,
+  type PriceSource,
   type ReplaySimPosition,
   type ReplaySimTrade,
+  type RsiIndicatorCfg,
   type SelectedChartObject,
   type SessionLevelsCfg,
   type SimpleTpoCfg,
@@ -136,6 +141,7 @@ import {
   computeCompositeMultiDayVp,
   computeDeltaFlipSignals,
   computeDevelopingVaCurves,
+  computeEmaSeries,
   computeHvnZones,
   computeOrbBoxes,
   computePoorHighLowZones,
@@ -292,7 +298,6 @@ export interface OrderflowFootprintChartProps {
   syncHoverPrice?: number | null;
   onHoverCandleTsChange?: (ts: number | null) => void;
   pinnedGammaStrikes?: number[];
-  intradayGexMigration?: PublicSnapshot['intraday_gex_migration'];
   jumpToBarActive?: boolean;
   onBarClick?: (bar: OrderflowCandle, idx: number, price: number) => void;
   onMarkerClick?: (marker: BacktestChartMarker, idx: number) => void;
@@ -440,7 +445,6 @@ const EMPTY_TRADE_MARKERS: BacktestChartMarker[] = [];
 const EMPTY_PRICE_LINES: ChartPriceLine[] = [];
 const EMPTY_POSITION_ZONES: ChartPositionZone[] = [];
 const EMPTY_PINNED_STRIKES: number[] = [];
-const EMPTY_GEX_MIGRATION: PublicSnapshot['intraday_gex_migration'] = [];
 
 export function OrderflowFootprintChart({
   symbol,
@@ -492,7 +496,6 @@ export function OrderflowFootprintChart({
   syncHoverPrice = null,
   onHoverCandleTsChange,
   pinnedGammaStrikes = EMPTY_PINNED_STRIKES,
-  intradayGexMigration = EMPTY_GEX_MIGRATION,
   jumpToBarActive = false,
   onBarClick,
   onMarkerClick,
@@ -595,10 +598,10 @@ export function OrderflowFootprintChart({
 
   const [internalTimezone, setInternalTimezone] = useState<ChartTimezone>(() => {
     const pTz = savedPrefs.timezone;
-    if (pTz === 'ET' || pTz === 'UTC' || pTz === 'LOC') return pTz;
+    if (pTz === 'ET' || pTz === 'UTC') return pTz;
     try {
       const stored = localStorage.getItem('deepgex_timezone_v1');
-      if (stored === 'ET' || stored === 'UTC' || stored === 'LOC') return stored;
+      if (stored === 'ET' || stored === 'UTC') return stored;
     } catch {
       // ignore storage errors
     }
@@ -670,6 +673,11 @@ export function OrderflowFootprintChart({
       minSizeFilter: typeof raw?.minSizeFilter === 'number' ? Math.max(0, raw.minSizeFilter) : 0,
       showPullStack: raw?.showPullStack ?? true,
       showSpoofAlerts: false,
+      bidColor: raw?.bidColor ?? '#22c55e',
+      askColor: raw?.askColor ?? '#ef4444',
+      opacity: typeof raw?.opacity === 'number' ? Math.max(0.2, Math.min(1, raw.opacity)) : 0.9,
+      showSpreadLines: raw?.showSpreadLines ?? true,
+      barHeightPx: typeof raw?.barHeightPx === 'number' ? Math.max(1, Math.min(8, raw.barHeightPx)) : 2.6,
     };
   });
   const [showTpoCol, setShowTpoCol] = useState<boolean>(() => Boolean(savedPrefs.showTpoCol));
@@ -680,6 +688,33 @@ export function OrderflowFootprintChart({
     typeof savedPrefs.showCvdPane === 'boolean' ? savedPrefs.showCvdPane : showCvdPaneDefault,
   );
   const [cvdVisible, setCvdVisible] = useState<boolean>(true);
+  const [cvdCfg, setCvdCfg] = useState<CvdIndicatorCfg>(() => {
+    const raw = savedPrefs.cvdCfg as Partial<CvdIndicatorCfg> | undefined;
+    return {
+      lineColor: raw?.lineColor ?? '#38bdf8',
+      lineWidth: typeof raw?.lineWidth === 'number' ? Math.max(1, Math.min(4, raw.lineWidth)) : 1.6,
+      posBarColor: raw?.posBarColor ?? '#2dd4bf',
+      negBarColor: raw?.negBarColor ?? '#f43f5e',
+      showHistogram: raw?.showHistogram ?? true,
+      showDivergence: raw?.showDivergence ?? true,
+      showZeroLine: raw?.showZeroLine ?? true,
+      paneHeight: typeof raw?.paneHeight === 'number' ? Math.max(56, Math.min(180, raw.paneHeight)) : 82,
+    };
+  });
+  const [emaCfg, setEmaCfg] = useState<EmaIndicatorCfg>(() => {
+    const raw = savedPrefs.emaCfg as Partial<EmaIndicatorCfg> | undefined;
+    const defaultLines: EmaLineCfg[] = [
+      { id: 'ema1', enabled: true, period: 9, source: 'close', color: '#38bdf8', lineWidth: 1.5, lineStyle: 'solid' },
+      { id: 'ema2', enabled: true, period: 21, source: 'close', color: '#f59e0b', lineWidth: 1.5, lineStyle: 'solid' },
+      { id: 'ema3', enabled: false, period: 50, source: 'close', color: '#a78bfa', lineWidth: 1.75, lineStyle: 'dashed' },
+    ];
+    return {
+      enabled: raw?.enabled ?? false,
+      visible: raw?.visible ?? true,
+      showLabels: raw?.showLabels ?? true,
+      lines: Array.isArray(raw?.lines) && raw.lines.length > 0 ? raw.lines.slice(0, 4) : defaultLines,
+    };
+  });
   const [bubblesCfg, setBubblesCfg] = useState<BubblesIndicatorCfg>(() => {
     const raw = savedPrefs.bubblesCfg as Partial<BubblesIndicatorCfg> | undefined;
     return {
@@ -778,11 +813,6 @@ export function OrderflowFootprintChart({
   useEffect(() => {
     void loadGexStabilityConfig();
   }, [loadGexStabilityConfig]);
-  useEffect(() => {
-    if (indicatorsTab === 'gex') {
-      void loadGexStabilityConfig();
-    }
-  }, [indicatorsTab, loadGexStabilityConfig]);
   const [indicatorSearch, setIndicatorSearch] = useState<string>('');
   const [styleCfg, setStyleCfg] = useState<ChartStyleCfg>(() => {
     const raw = savedPrefs.styleCfg as Partial<ChartStyleCfg> | undefined;
@@ -796,14 +826,22 @@ export function OrderflowFootprintChart({
     };
   });
 
-  const [rsiCfg, setRsiCfg] = useState<{ enabled: boolean; visible: boolean; period: number; ob: number; os: number }>(() => {
-    const raw = savedPrefs.rsiCfg as Partial<{ enabled: boolean; visible: boolean; period: number; ob: number; os: number }> | undefined;
+  const [rsiCfg, setRsiCfg] = useState<RsiIndicatorCfg>(() => {
+    const raw = savedPrefs.rsiCfg as Partial<RsiIndicatorCfg> | undefined;
     return {
       enabled: raw?.enabled ?? false,
       visible: raw?.visible ?? true,
-      period: typeof raw?.period === 'number' ? raw.period : 14,
+      period: typeof raw?.period === 'number' ? Math.max(2, Math.min(100, raw.period)) : 14,
+      source: (raw?.source as PriceSource) ?? 'close',
       ob: typeof raw?.ob === 'number' ? raw.ob : 70,
       os: typeof raw?.os === 'number' ? raw.os : 30,
+      lineColor: raw?.lineColor ?? '#a78bfa',
+      lineWidth: typeof raw?.lineWidth === 'number' ? Math.max(1, Math.min(4, raw.lineWidth)) : 1.65,
+      obColor: raw?.obColor ?? '#f43f5e',
+      osColor: raw?.osColor ?? '#10b981',
+      showBandFill: raw?.showBandFill ?? true,
+      showMidline: raw?.showMidline ?? true,
+      paneHeight: typeof raw?.paneHeight === 'number' ? Math.max(52, Math.min(180, raw.paneHeight)) : 72,
     };
   });
 
@@ -815,6 +853,8 @@ export function OrderflowFootprintChart({
       anchor: raw?.anchor ?? 'daily',
       source: raw?.source ?? 'hlc3',
       lineColor: raw?.lineColor ?? '#38bdf8',
+      lineWidth: typeof raw?.lineWidth === 'number' ? Math.max(1, Math.min(4, raw.lineWidth)) : 1.75,
+      lineStyle: raw?.lineStyle === 'dashed' ? 'dashed' : 'solid',
       band1Enabled: raw?.band1Enabled ?? true,
       band1Mult: typeof raw?.band1Mult === 'number' ? raw.band1Mult : 1.0,
       band1Color: raw?.band1Color ?? '#22c55e',
@@ -1879,6 +1919,8 @@ export function OrderflowFootprintChart({
       showTpoCol,
       showLeftVp,
       showCvdPane,
+      cvdCfg,
+      emaCfg,
       rsiCfg,
       vwapCfg,
       hvnCfg,
@@ -1935,6 +1977,8 @@ export function OrderflowFootprintChart({
     showTpoCol,
     showLeftVp,
     showCvdPane,
+    cvdCfg,
+    emaCfg,
     rsiCfg,
     vwapCfg,
     hvnCfg,
@@ -3409,14 +3453,24 @@ export function OrderflowFootprintChart({
     if (!indicatorSlice.length) {
       return {
         rsi: [] as number[],
+        emas: [] as Array<{ cfg: EmaLineCfg; values: number[] }>,
         offset: indicatorBounds.offset,
       };
     }
+    const emas = emaCfg.enabled
+      ? emaCfg.lines
+          .filter((l) => l.enabled)
+          .map((l) => ({
+            cfg: l,
+            values: computeEmaSeries(indicatorSlice, l.period, l.source),
+          }))
+      : [];
     return {
-      rsi: rsiCfg.enabled ? computeRsiSeries(indicatorSlice, rsiCfg.period) : [],
+      rsi: rsiCfg.enabled ? computeRsiSeries(indicatorSlice, rsiCfg.period, rsiCfg.source) : [],
+      emas,
       offset: indicatorBounds.offset,
     };
-  }, [indicatorSlice, indicatorBounds.offset, rsiCfg]);
+  }, [indicatorSlice, indicatorBounds.offset, rsiCfg, emaCfg]);
 
   // Evaluate enabled custom PineScript v5 indicators and merge directly into chart overlaySeries
   const pineOverlaySeries = useMemo(() => {
@@ -4667,8 +4721,8 @@ export function OrderflowFootprintChart({
       const padTop = PAD_TOP;
       const summaryRowsCount = 4;
       const summaryRowH = 19;
-      const cvdPaneH = showCvdPane && cvdVisible ? 82 : 0;
-      const rsiPaneH = rsiCfg.enabled && rsiCfg.visible ? 72 : 0;
+      const cvdPaneH = showCvdPane && cvdVisible ? cvdCfg.paneHeight : 0;
+      const rsiPaneH = rsiCfg.enabled && rsiCfg.visible ? rsiCfg.paneHeight : 0;
       const overlaySubPaneH = overlaySeries.some((s) => s.pane === 'sub' && s.points.length > 0) ? 66 : 0;
       const footerH = summaryRowsCount * summaryRowH + TIME_STRIP_H;
       const plotW = Math.max(totalW - padLeft - priceAxisW, 280);
@@ -7018,37 +7072,6 @@ export function OrderflowFootprintChart({
 
       if (renderLines) flushWallRays();
 
-      // #37 Intraday 15m Wall Migration Trail (CW / PW / Gamma Flip trajectory over time, removable & customizable in GEX settings)
-      if (gexTrailCfg.show15mTrail && effectiveGex15m && intradayGexMigration && intradayGexMigration.length >= 2 && vis.length > 0) {
-        const minVisT = vis[0].t - barStepMs;
-        const maxVisT = (vis[vis.length - 1].T || vis[vis.length - 1].t) + barStepMs;
-        const trailPts = intradayGexMigration.filter((pt) => pt.t >= minVisT && pt.t <= maxVisT);
-        if (trailPts.length >= 2) {
-          const drawTrail = (getter: (pt: (typeof trailPts)[number]) => number | null, color: string) => {
-            ctx.save();
-            ctx.strokeStyle = color;
-            ctx.lineWidth = gexTrailCfg.lineWidth;
-            if (gexTrailCfg.lineStyle === 'dashed') ctx.setLineDash([5, 4]);
-            ctx.globalAlpha = 0.82;
-            ctx.beginPath();
-            let started = false;
-            for (const pt of trailPts) {
-              const val = getter(pt);
-              if (val === null || !Number.isFinite(val)) continue;
-              const tx = tsToX(pt.t);
-              const ty = priceToY(val);
-              if (!started) { ctx.moveTo(tx, ty); started = true; }
-              else ctx.lineTo(tx, ty);
-            }
-            if (started) ctx.stroke();
-            ctx.restore();
-          };
-          drawTrail((p) => p.call_wall, gexTrailCfg.cwColor);
-          drawTrail((p) => p.put_wall, gexTrailCfg.pwColor);
-          drawTrail((p) => p.gamma_flip, gexTrailCfg.flipColor);
-        }
-      }
-
       // #40 Pinned Gamma Strikes from Greeks Workspace
       if (pinnedGammaStrikes.length > 0) {
         for (const strike of pinnedGammaStrikes) {
@@ -8047,7 +8070,8 @@ export function OrderflowFootprintChart({
         // Main VWAP curve
         ctx.save();
         ctx.strokeStyle = vwapCfg.lineColor;
-        ctx.lineWidth = 1.75;
+        ctx.lineWidth = vwapCfg.lineWidth ?? 1.75;
+        if (vwapCfg.lineStyle === 'dashed') ctx.setLineDash([6, 4]);
         ctx.beginPath();
         let started = false;
         for (const p of vPts) {
@@ -8067,6 +8091,51 @@ export function OrderflowFootprintChart({
           ctx.fillText('VWAP', Math.min(lastV.x + 5, rayRightX - 36), lastV.y);
         }
         ctx.restore();
+      }
+
+      // 3.85 Multi-EMA Lines
+      if (emaCfg.enabled && emaCfg.visible && fullIndicators.emas.length > 0 && vis.length > 0) {
+        const startPtIdx = visibleWindow.startIdx;
+        const eOff = fullIndicators.offset;
+        for (const emaItem of fullIndicators.emas) {
+          const { cfg, values } = emaItem;
+          ctx.save();
+          ctx.strokeStyle = cfg.color;
+          ctx.lineWidth = cfg.lineWidth;
+          if (cfg.lineStyle === 'dashed') ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          let started = false;
+          let lastX = 0;
+          let lastY = 0;
+          for (let i = 0; i < vis.length; i++) {
+            const relIdx = startPtIdx + i - eOff;
+            if (relIdx < 0 || relIdx >= values.length) continue;
+            const v = values[relIdx];
+            if (!Number.isFinite(v)) continue;
+            const x = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW;
+            const y = priceToY(v);
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+            lastX = x;
+            lastY = y;
+          }
+          if (started) {
+            ctx.stroke();
+            if (emaCfg.showLabels) {
+              ctx.setLineDash([]);
+              ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
+              ctx.fillStyle = cfg.color;
+              ctx.textAlign = 'left';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(`EMA${cfg.period}`, Math.min(lastX + 5, rayRightX - 42), lastY);
+            }
+          }
+          ctx.restore();
+        }
       }
 
       // #52 Auto Swing High / Swing Low Anchored VWAPs
@@ -9166,8 +9235,13 @@ export function OrderflowFootprintChart({
       ctx.lineTo(domRight - 0.5, padTop + plotH);
       ctx.stroke();
 
-      // Adaptive thin bar thickness matching dense DOM histogram
-      const barH = Math.max(1.6, Math.min(3.4, plotH / Math.max(domItems.length * 1.45, 42)));
+      // Adaptive bar thickness matching customizable DOM histogram
+      const baseBarH = domCfg.barHeightPx ?? 2.6;
+      const barH = Math.max(1.2, Math.min(baseBarH + 1.2, plotH / Math.max(domItems.length * 1.45, 42)));
+      const domBidHex = domCfg.bidColor ?? '#22c55e';
+      const domAskHex = domCfg.askColor ?? '#ef4444';
+      const domHiAlpha = domCfg.opacity ?? 0.9;
+      const domLoAlpha = Math.max(0.18, domHiAlpha * 0.65);
 
       // Draw all bars in price order strictly proportional to actual size
       for (const entry of domItems) {
@@ -9176,49 +9250,37 @@ export function OrderflowFootprintChart({
         const bx = domRight - bw;
         const by = Math.round(entry.dy - barH * 0.5);
 
-        ctx.fillStyle = entry.isBid
-          ? isLarge
-            ? isLight
-              ? 'rgba(22, 163, 74, 0.92)'
-              : 'rgba(34, 197, 94, 0.90)'
-            : isLight
-              ? 'rgba(22, 163, 74, 0.62)'
-              : 'rgba(34, 197, 94, 0.60)'
-          : isLarge
-            ? isLight
-              ? 'rgba(220, 38, 38, 0.92)'
-              : 'rgba(239, 68, 68, 0.90)'
-            : isLight
-              ? 'rgba(220, 38, 38, 0.62)'
-              : 'rgba(239, 68, 68, 0.60)';
+        ctx.fillStyle = hexToRgba(entry.isBid ? domBidHex : domAskHex, isLarge ? domHiAlpha : domLoAlpha);
         ctx.fillRect(bx, by, bw, barH);
 
         if (isLarge) {
-          ctx.fillStyle = entry.isBid ? '#4ade80' : '#f87171';
+          ctx.fillStyle = entry.isBid ? domBidHex : domAskHex;
           ctx.fillRect(bx, by, Math.min(2, bw), barH);
         }
       }
 
       // Highlight Best Bid & Best Ask spread boundaries cleanly inside DOM lane
-      const topBidP = liveBidList[0]?.price;
-      const topAskP = liveAskList[0]?.price;
-      if (topBidP && topBidP >= chartStats.minP && topBidP <= chartStats.maxP) {
-        const yB = Math.round(priceToY(topBidP)) + 0.5;
-        ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(domLeft, yB);
-        ctx.lineTo(domRight, yB);
-        ctx.stroke();
-      }
-      if (topAskP && topAskP >= chartStats.minP && topAskP <= chartStats.maxP) {
-        const yA = Math.round(priceToY(topAskP)) + 0.5;
-        ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(domLeft, yA);
-        ctx.lineTo(domRight, yA);
-        ctx.stroke();
+      if (domCfg.showSpreadLines !== false) {
+        const topBidP = liveBidList[0]?.price;
+        const topAskP = liveAskList[0]?.price;
+        if (topBidP && topBidP >= chartStats.minP && topBidP <= chartStats.maxP) {
+          const yB = Math.round(priceToY(topBidP)) + 0.5;
+          ctx.strokeStyle = hexToRgba(domBidHex, 0.6);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(domLeft, yB);
+          ctx.lineTo(domRight, yB);
+          ctx.stroke();
+        }
+        if (topAskP && topAskP >= chartStats.minP && topAskP <= chartStats.maxP) {
+          const yA = Math.round(priceToY(topAskP)) + 0.5;
+          ctx.strokeStyle = hexToRgba(domAskHex, 0.6);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(domLeft, yA);
+          ctx.lineTo(domRight, yA);
+          ctx.stroke();
+        }
       }
 
       // Place non-colliding exact numeric size labels + #21 Pull/Stack net delta at bar tips
@@ -9308,14 +9370,16 @@ export function OrderflowFootprintChart({
       const zeroHistY = cvdY0 + cPadT + cInnerH * 0.5;
 
       // Subtle zero baseline for CVD
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = isLight ? 'rgba(100,116,139,0.4)' : 'rgba(148,163,184,0.28)';
-      ctx.beginPath();
-      ctx.moveTo(candleLeft, Math.round(zeroCvdY) + 0.5);
-      ctx.lineTo(priceAxisX, Math.round(zeroCvdY) + 0.5);
-      ctx.stroke();
-      ctx.restore();
+      if (cvdCfg.showZeroLine) {
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = isLight ? 'rgba(100,116,139,0.4)' : 'rgba(148,163,184,0.28)';
+        ctx.beginPath();
+        ctx.moveTo(candleLeft, Math.round(zeroCvdY) + 0.5);
+        ctx.lineTo(priceAxisX, Math.round(zeroCvdY) + 0.5);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       ctx.save();
       ctx.beginPath();
@@ -9323,30 +9387,25 @@ export function OrderflowFootprintChart({
       ctx.clip();
 
       // Per-bar Delta histogram bars
-      const histHalfH = cInnerH * 0.42;
-      const barW = Math.max(1.5, Math.min(colW * 0.56, 20));
-      for (let i = 0; i < nCandles; i++) {
-        const s = sumSlice[i];
-        if (!s) continue;
-        const bx = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW - barW * 0.5;
-        const bh = Math.max(1, (Math.abs(s.delta) / maxBarAbsD) * histHalfH);
-        ctx.fillStyle =
-          s.delta >= 0
-            ? isLight
-              ? 'rgba(16, 185, 129, 0.36)'
-              : 'rgba(45, 212, 191, 0.34)'
-            : isLight
-              ? 'rgba(239, 68, 68, 0.36)'
-              : 'rgba(244, 63, 94, 0.34)';
-        if (s.delta >= 0) ctx.fillRect(bx, zeroHistY - bh, barW, bh);
-        else ctx.fillRect(bx, zeroHistY, barW, bh);
+      if (cvdCfg.showHistogram) {
+        const histHalfH = cInnerH * 0.42;
+        const barW = Math.max(1.5, Math.min(colW * 0.56, 20));
+        for (let i = 0; i < nCandles; i++) {
+          const s = sumSlice[i];
+          if (!s) continue;
+          const bx = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW - barW * 0.5;
+          const bh = Math.max(1, (Math.abs(s.delta) / maxBarAbsD) * histHalfH);
+          ctx.fillStyle = hexToRgba(s.delta >= 0 ? cvdCfg.posBarColor : cvdCfg.negBarColor, 0.36);
+          if (s.delta >= 0) ctx.fillRect(bx, zeroHistY - bh, barW, bh);
+          else ctx.fillRect(bx, zeroHistY, barW, bh);
+        }
       }
 
       // Cumulative CVD polyline
       if (sumSlice.length > 1) {
         ctx.save();
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = cvdCfg.lineColor;
+        ctx.lineWidth = cvdCfg.lineWidth;
         ctx.beginPath();
         for (let i = 0; i < sumSlice.length; i++) {
           const px = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW;
@@ -9358,34 +9417,36 @@ export function OrderflowFootprintChart({
         ctx.restore();
 
         // Automatic 5-bar Pivot Bullish/Bearish CVD Divergence Detection
-        let prevLowIdx = -1;
-        let prevHighIdx = -1;
-        for (let i = 2; i < nCandles - 2; i++) {
-          const isLowPivot =
-            vis[i].l <= vis[i - 1].l && vis[i].l <= vis[i - 2].l && vis[i].l <= vis[i + 1].l && vis[i].l <= vis[i + 2].l;
-          const isHighPivot =
-            vis[i].h >= vis[i - 1].h && vis[i].h >= vis[i - 2].h && vis[i].h >= vis[i + 1].h && vis[i].h >= vis[i + 2].h;
-          if (isLowPivot) {
-            if (prevLowIdx >= 0 && i - prevLowIdx >= 3 && vis[i].l < vis[prevLowIdx].l && sumSlice[i].cumDelta > sumSlice[prevLowIdx].cumDelta) {
-              const px = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW;
-              const py = cvdToY(sumSlice[i].cumDelta);
-              ctx.fillStyle = '#10b981';
-              ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-              ctx.textAlign = 'center';
-              ctx.fillText('DIV↑', px, Math.min(cvdY0 + cvdPaneH - 4, py + 9));
+        if (cvdCfg.showDivergence) {
+          let prevLowIdx = -1;
+          let prevHighIdx = -1;
+          for (let i = 2; i < nCandles - 2; i++) {
+            const isLowPivot =
+              vis[i].l <= vis[i - 1].l && vis[i].l <= vis[i - 2].l && vis[i].l <= vis[i + 1].l && vis[i].l <= vis[i + 2].l;
+            const isHighPivot =
+              vis[i].h >= vis[i - 1].h && vis[i].h >= vis[i - 2].h && vis[i].h >= vis[i + 1].h && vis[i].h >= vis[i + 2].h;
+            if (isLowPivot) {
+              if (prevLowIdx >= 0 && i - prevLowIdx >= 3 && vis[i].l < vis[prevLowIdx].l && sumSlice[i].cumDelta > sumSlice[prevLowIdx].cumDelta) {
+                const px = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW;
+                const py = cvdToY(sumSlice[i].cumDelta);
+                ctx.fillStyle = cvdCfg.posBarColor;
+                ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText('DIV↑', px, Math.min(cvdY0 + cvdPaneH - 4, py + 9));
+              }
+              prevLowIdx = i;
             }
-            prevLowIdx = i;
-          }
-          if (isHighPivot) {
-            if (prevHighIdx >= 0 && i - prevHighIdx >= 3 && vis[i].h > vis[prevHighIdx].h && sumSlice[i].cumDelta < sumSlice[prevHighIdx].cumDelta) {
-              const px = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW;
-              const py = cvdToY(sumSlice[i].cumDelta);
-              ctx.fillStyle = '#f43f5e';
-              ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-              ctx.textAlign = 'center';
-              ctx.fillText('DIV↓', px, Math.max(cvdY0 + 11, py - 5));
+            if (isHighPivot) {
+              if (prevHighIdx >= 0 && i - prevHighIdx >= 3 && vis[i].h > vis[prevHighIdx].h && sumSlice[i].cumDelta < sumSlice[prevHighIdx].cumDelta) {
+                const px = candleLeft + (i + visibleWindow.firstBarSlot + 0.5) * colW;
+                const py = cvdToY(sumSlice[i].cumDelta);
+                ctx.fillStyle = cvdCfg.negBarColor;
+                ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText('DIV↓', px, Math.max(cvdY0 + 11, py - 5));
+              }
+              prevHighIdx = i;
             }
-            prevHighIdx = i;
           }
         }
       }
@@ -9401,9 +9462,9 @@ export function OrderflowFootprintChart({
 
       ctx.fillStyle = isLight ? '#0f172a' : 'rgba(15, 23, 42, 0.85)';
       ctx.fillRect(candleLeft + 4, cvdY0 + 2, 134, 12);
-      ctx.fillStyle = lastCvdVal >= 0 ? '#2dd4bf' : '#fb7185';
+      ctx.fillStyle = lastCvdVal >= 0 ? cvdCfg.posBarColor : cvdCfg.negBarColor;
       ctx.textAlign = 'left';
-      ctx.fillText(`CVD ${fmtSummarySigned(lastCvdVal, true)} (Bar Δ Hist)`, candleLeft + 7, cvdY0 + 8.5);
+      ctx.fillText(`CVD ${fmtSummarySigned(lastCvdVal, true)}${cvdCfg.showHistogram ? ' (Bar Δ Hist)' : ''}`, candleLeft + 7, cvdY0 + 8.5);
 
       ctx.fillStyle = textMuted;
       ctx.fillText(fmtSummarySigned(maxCvdV, true), priceAxisX + 5, cvdY0 + cPadT);
@@ -9432,34 +9493,38 @@ export function OrderflowFootprintChart({
       const yMid = rsiToY(50);
 
       // OB/OS shaded band
-      ctx.fillStyle = isLight ? 'rgba(139, 92, 246, 0.08)' : 'rgba(139, 92, 246, 0.11)';
-      ctx.fillRect(candleLeft, yOb, Math.max(priceAxisX - candleLeft, 1), Math.max(1, yOs - yOb));
+      if (rsiCfg.showBandFill) {
+        ctx.fillStyle = hexToRgba(rsiCfg.lineColor, isLight ? 0.08 : 0.11);
+        ctx.fillRect(candleLeft, yOb, Math.max(priceAxisX - candleLeft, 1), Math.max(1, yOs - yOb));
+      }
 
       ctx.save();
       ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
+      ctx.strokeStyle = hexToRgba(rsiCfg.obColor, 0.52);
       ctx.beginPath();
       ctx.moveTo(candleLeft, Math.round(yOb) + 0.5);
       ctx.lineTo(priceAxisX, Math.round(yOb) + 0.5);
       ctx.stroke();
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+      ctx.strokeStyle = hexToRgba(rsiCfg.osColor, 0.52);
       ctx.beginPath();
       ctx.moveTo(candleLeft, Math.round(yOs) + 0.5);
       ctx.lineTo(priceAxisX, Math.round(yOs) + 0.5);
       ctx.stroke();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-      ctx.beginPath();
-      ctx.moveTo(candleLeft, Math.round(yMid) + 0.5);
-      ctx.lineTo(priceAxisX, Math.round(yMid) + 0.5);
-      ctx.stroke();
+      if (rsiCfg.showMidline) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+        ctx.beginPath();
+        ctx.moveTo(candleLeft, Math.round(yMid) + 0.5);
+        ctx.lineTo(priceAxisX, Math.round(yMid) + 0.5);
+        ctx.stroke();
+      }
       ctx.restore();
 
       ctx.save();
       ctx.beginPath();
       ctx.rect(candleLeft, rsiY0, Math.max(priceAxisX - candleLeft, 1), rsiPaneH);
       ctx.clip();
-      ctx.strokeStyle = '#a78bfa';
-      ctx.lineWidth = 1.65;
+      ctx.strokeStyle = rsiCfg.lineColor;
+      ctx.lineWidth = rsiCfg.lineWidth;
       ctx.beginPath();
       const rsiSlice = visibleWindow.rsiSlice;
       for (let i = 0; i < rsiSlice.length; i++) {
@@ -9479,10 +9544,10 @@ export function OrderflowFootprintChart({
       ctx.fillText(`RSI(${rsiCfg.period})`, padLeft * 0.5, rsiY0 + rsiPaneH * 0.5);
 
       ctx.fillStyle = isLight ? '#0f172a' : 'rgba(15, 23, 42, 0.85)';
-      ctx.fillRect(candleLeft + 4, rsiY0 + 2, 118, 12);
-      ctx.fillStyle = lastRsi >= rsiCfg.ob ? '#fb7185' : lastRsi <= rsiCfg.os ? '#34d399' : '#c4b5fd';
+      ctx.fillRect(candleLeft + 4, rsiY0 + 2, 134, 12);
+      ctx.fillStyle = lastRsi >= rsiCfg.ob ? rsiCfg.obColor : lastRsi <= rsiCfg.os ? rsiCfg.osColor : rsiCfg.lineColor;
       ctx.textAlign = 'left';
-      ctx.fillText(`RSI ${lastRsi.toFixed(1)} (${rsiCfg.os}/${rsiCfg.ob})`, candleLeft + 7, rsiY0 + 8.5);
+      ctx.fillText(`RSI(${rsiCfg.source}) ${lastRsi.toFixed(1)} (${rsiCfg.os}/${rsiCfg.ob})`, candleLeft + 7, rsiY0 + 8.5);
 
       ctx.fillStyle = textMuted;
       ctx.fillText(String(rsiCfg.ob), priceAxisX + 5, yOb);
@@ -10083,8 +10148,9 @@ export function OrderflowFootprintChart({
     computedSimpleTpo,
     vpSnapshots,
     pinnedGammaStrikes,
-    intradayGexMigration,
     cvdVisible,
+    cvdCfg,
+    emaCfg,
     rsiCfg,
     gexKeyLevels,
     priceLines,
@@ -11473,22 +11539,15 @@ export function OrderflowFootprintChart({
             {(() => {
               const activeIndCount =
                 (vwapCfg.enabled && vwapCfg.visible ? 1 : 0) +
-                (hvnCfg.enabled && hvnCfg.visible ? 1 : 0) +
-                (simpleTpoCfg.enabled && simpleTpoCfg.visible ? 1 : 0) +
-                (deltaFlipCfg.enabled && deltaFlipCfg.visible ? 1 : 0) +
-                (poorHlCfg.enabled && poorHlCfg.visible ? 1 : 0) +
-                (orbCfg.enabled && orbCfg.visible ? 1 : 0) +
-                (sessionLevelsCfg.enabled && sessionLevelsCfg.visible ? 1 : 0) +
-                (gexVisible ? 1 : 0) +
-                (bubblesCfg.enabled && bubblesCfg.visible ? 1 : 0) +
-                (effectiveDomActive ? 1 : 0) +
+                (emaCfg.enabled && emaCfg.visible ? 1 : 0) +
+                (rsiCfg.enabled && rsiCfg.visible ? 1 : 0) +
                 (showCvdPane && cvdVisible ? 1 : 0) +
-                (rsiCfg.enabled && rsiCfg.visible ? 1 : 0);
+                (effectiveDomActive ? 1 : 0);
               return (
                 <button
                   type="button"
                   onClick={() => setSettingsOpen((v) => !v)}
-                  title="Indicators, GEX/DEX, Volume Profiles & Chart Settings"
+                  title="Indicators: VWAP, RSI, CVD, EMA, DOM & Chart Style"
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border transition-colors whitespace-nowrap shrink-0 ${
                     settingsOpen
                       ? 'border-sky-500 bg-sky-600 text-white font-semibold'
@@ -11517,7 +11576,7 @@ export function OrderflowFootprintChart({
                   {indicatorsTab === 'all' ? (
                     <div className="flex items-center gap-2 font-mono text-[11px] font-semibold text-slate-100">
                       <Activity className="w-3.5 h-3.5 text-sky-400" />
-                      <span>Indicators &amp; Exposure</span>
+                      <span>Indicators</span>
                     </div>
                   ) : (
                     <button
@@ -11530,17 +11589,6 @@ export function OrderflowFootprintChart({
                     </button>
                   )}
                   <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setIndicatorsTab(indicatorsTab === 'pine' ? 'all' : 'pine')}
-                      className={`px-2 py-0.5 rounded font-mono text-[10px] border transition-colors ${
-                        indicatorsTab === 'pine'
-                          ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
-                          : 'border-[#1e2736] bg-[#151b26] text-emerald-300/90 hover:text-emerald-200'
-                      }`}
-                    >
-                      Pine v5 ({savedPineScripts.filter((s) => s.enabled).length})
-                    </button>
                     <button
                       type="button"
                       onClick={() => setIndicatorsTab(indicatorsTab === 'style' ? 'all' : 'style')}
@@ -11563,7 +11611,7 @@ export function OrderflowFootprintChart({
                   </div>
                 </div>
 
-                {/* All Indicators Directory */}
+                {/* All Indicators Directory (Strictly VWAP, RSI, CVD, EMA, DOM) */}
                 {indicatorsTab === 'all' && (
                   <div className="space-y-2.5">
                     <div className="relative">
@@ -11572,7 +11620,7 @@ export function OrderflowFootprintChart({
                         type="text"
                         value={indicatorSearch}
                         onChange={(e) => setIndicatorSearch(e.target.value)}
-                        placeholder="Search VWAP, TPO, Delta Flip, ORB, VP, GEX, DOM..."
+                        placeholder="Search VWAP, RSI, CVD, EMA, DOM..."
                         className="w-full pl-8 pr-2.5 py-1.5 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200 placeholder:text-slate-500 text-xs focus:outline-none focus:border-sky-500"
                       />
                     </div>
@@ -11582,7 +11630,7 @@ export function OrderflowFootprintChart({
                         [
                           {
                             id: 'vwap' as const,
-                            title: 'VWAP + Stdev & Auto Swing AVWAP',
+                            title: 'VWAP + Stdev Bands',
                             subtitle: `${vwapCfg.anchor.toUpperCase()} · ${vwapCfg.source.toUpperCase()} · ${[vwapCfg.band1Enabled && `${vwapCfg.band1Mult}σ`, vwapCfg.band2Enabled && `${vwapCfg.band2Mult}σ`, vwapCfg.band3Enabled && `${vwapCfg.band3Mult}σ`].filter(Boolean).join('/') || 'No Bands'}`,
                             enabled: vwapCfg.enabled,
                             visible: vwapCfg.visible,
@@ -11591,78 +11639,38 @@ export function OrderflowFootprintChart({
                             onVis: () => setVwapCfg((p) => ({ ...p, visible: !p.visible })),
                           },
                           {
-                            id: 'hvn' as const,
-                            title: 'HVN Levels',
-                            subtitle: `Imb ≥ ${hvnCfg.minImbalancePct}% · ${computedHvnZones.length}/${hvnCfg.maxZones} levels`,
-                            enabled: hvnCfg.enabled,
-                            visible: hvnCfg.visible,
-                            accent: 'text-emerald-300',
-                            onToggle: (v: boolean) => setHvnCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setHvnCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'tpo' as const,
-                            title: 'Simple TPO Profile',
-                            subtitle: `${simpleTpoCfg.anchor.toUpperCase()} · ${simpleTpoCfg.blockMinutes}m blocks · POC/VA`,
-                            enabled: simpleTpoCfg.enabled,
-                            visible: simpleTpoCfg.visible,
+                            id: 'rsi' as const,
+                            title: 'RSI Oscillator',
+                            subtitle: `Len ${rsiCfg.period} · ${rsiCfg.source.toUpperCase()} · OB ${rsiCfg.ob} / OS ${rsiCfg.os}`,
+                            enabled: rsiCfg.enabled,
+                            visible: rsiCfg.visible,
                             accent: 'text-violet-300',
-                            onToggle: (v: boolean) => setSimpleTpoCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setSimpleTpoCfg((p) => ({ ...p, visible: !p.visible })),
+                            onToggle: (v: boolean) => setRsiCfg((p) => ({ ...p, enabled: v })),
+                            onVis: () => setRsiCfg((p) => ({ ...p, visible: !p.visible })),
                           },
                           {
-                            id: 'delta_flip' as const,
-                            title: 'Delta Flip / Zero-Cross',
-                            subtitle: `Min |Δ| ≥ ${deltaFlipCfg.minDeltaMag} · ${computedDeltaFlips.length} signals`,
-                            enabled: deltaFlipCfg.enabled,
-                            visible: deltaFlipCfg.visible,
-                            accent: 'text-emerald-300',
-                            onToggle: (v: boolean) => setDeltaFlipCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setDeltaFlipCfg((p) => ({ ...p, visible: !p.visible })),
+                            id: 'cvd' as const,
+                            title: 'CVD & Delta Histogram',
+                            subtitle: `${cvdCfg.showHistogram ? 'Histogram + ' : ''}Line${cvdCfg.showDivergence ? ' + DIV' : ''} · ${cvdCfg.paneHeight}px`,
+                            enabled: showCvdPane,
+                            visible: cvdVisible,
+                            accent: 'text-teal-300',
+                            onToggle: (v: boolean) => setShowCvdPane(v),
+                            onVis: () => setCvdVisible((v) => !v),
                           },
                           {
-                            id: 'poor_hl' as const,
-                            title: 'Poor High / Poor Low',
-                            subtitle: `Tol ${poorHlCfg.toleranceTicks} ticks · ${computedPoorHl.length} levels`,
-                            enabled: poorHlCfg.enabled,
-                            visible: poorHlCfg.visible,
+                            id: 'ema' as const,
+                            title: 'EMA (Multi-Line)',
+                            subtitle: emaCfg.lines.filter((l) => l.enabled).map((l) => `${l.period}`).join(' / ') || 'None enabled',
+                            enabled: emaCfg.enabled,
+                            visible: emaCfg.visible,
                             accent: 'text-amber-300',
-                            onToggle: (v: boolean) => setPoorHlCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setPoorHlCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'orb' as const,
-                            title: 'Opening Range Breakout (ORB)',
-                            subtitle: `${orbCfg.durationMins}m RTH Box · ${computedOrbBoxes.length} boxes`,
-                            enabled: orbCfg.enabled,
-                            visible: orbCfg.visible,
-                            accent: 'text-sky-300',
-                            onToggle: (v: boolean) => setOrbCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setOrbCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'levels' as const,
-                            title: 'Session Key Levels (nPOC / IB / ON / PD)',
-                            subtitle: computedSessionLevels.summaryText,
-                            enabled: sessionLevelsCfg.enabled,
-                            visible: sessionLevelsCfg.visible,
-                            accent: 'text-yellow-300',
-                            onToggle: (v: boolean) => setSessionLevelsCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setSessionLevelsCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'gex' as const,
-                            title: 'GEX & DEX Exposure',
-                            subtitle: activeGexLegendMeta.subtitle,
-                            enabled: gexVisible,
-                            visible: gexVisible,
-                            accent: 'text-emerald-400',
-                            onToggle: (v: boolean) => setGexVisible(v),
-                            onVis: () => setGexVisible((v) => !v),
+                            onToggle: (v: boolean) => setEmaCfg((p) => ({ ...p, enabled: v })),
+                            onVis: () => setEmaCfg((p) => ({ ...p, visible: !p.visible })),
                           },
                           {
                             id: 'dom' as const,
-                            title: 'Right-Edge Resting DOM Orders',
+                            title: 'DOM Resting Orders',
                             subtitle: `${domCfg.maxLevels}L/side · Min ${domCfg.minSizeFilter} · Labels ≥ ${domCfg.labelMinSize}`,
                             enabled: showDomCol && domCfg.enabled,
                             visible: domCfg.visible,
@@ -11672,36 +11680,6 @@ export function OrderflowFootprintChart({
                               setDomCfg((p) => ({ ...p, enabled: v }));
                             },
                             onVis: () => setDomCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'cvd' as const,
-                            title: 'CVD & Delta Histogram Sub-Pane',
-                            subtitle: 'Cumulative Delta + Auto DIV',
-                            enabled: showCvdPane,
-                            visible: cvdVisible,
-                            accent: 'text-teal-300',
-                            onToggle: (v: boolean) => setShowCvdPane(v),
-                            onVis: () => setCvdVisible((v) => !v),
-                          },
-                          {
-                            id: 'rsi' as const,
-                            title: 'RSI Sub-Pane Oscillator',
-                            subtitle: `Len ${rsiCfg.period} · OB ${rsiCfg.ob} / OS ${rsiCfg.os}`,
-                            enabled: rsiCfg.enabled,
-                            visible: rsiCfg.visible,
-                            accent: 'text-violet-300',
-                            onToggle: (v: boolean) => setRsiCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setRsiCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'bubbles' as const,
-                            title: 'Absorption & Exhaustion Bubbles',
-                            subtitle: `≥ ${bubblesCfg.minLots} lots · ${bubblesCfg.showAbsorption ? 'Abs' : ''}${bubblesCfg.showAbsorption && bubblesCfg.showExhaustion ? '+' : ''}${bubblesCfg.showExhaustion ? 'Exh' : ''} · ${bubblesCfg.sizeScale.toFixed(1)}x`,
-                            enabled: bubblesCfg.enabled,
-                            visible: bubblesCfg.visible,
-                            accent: 'text-emerald-300',
-                            onToggle: (v: boolean) => setBubblesCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setBubblesCfg((p) => ({ ...p, visible: !p.visible })),
                           },
                         ]
                       )
@@ -11755,191 +11733,6 @@ export function OrderflowFootprintChart({
                   </div>
                 )}
 
-                {/* Custom PineScript v5 Indicators Editor & Library */}
-                {indicatorsTab === 'pine' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="font-semibold text-emerald-300">My Scripts (PineScript v5)</div>
-                        <div className="text-[9.5px] text-slate-400">
-                          Write custom indicators plotted directly on this chart &amp; shared with the Auto Backtester.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPineEditorId(null);
-                          setPineEditorName('');
-                          setPineEditorCode(PINE_V5_TEMPLATES[0].code);
-                          setPineEditorNotice(null);
-                        }}
-                        className="px-2 py-1 rounded border border-[#1e2736] bg-[#151b26] text-slate-200 hover:border-emerald-500/60 text-[10px]"
-                      >
-                        + New
-                      </button>
-                    </div>
-
-                    {/* Starter Templates */}
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="text-[9.5px] text-slate-500 mr-1">Templates:</span>
-                      {PINE_V5_TEMPLATES.map((tpl) => (
-                        <button
-                          key={tpl.id}
-                          type="button"
-                          onClick={() => {
-                            setPineEditorId(null);
-                            setPineEditorName(tpl.name);
-                            setPineEditorCode(tpl.code);
-                            setPineEditorNotice(`Loaded template "${tpl.name}". Click Save & Add to Chart.`);
-                          }}
-                          className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#0b0e14] text-[9.5px] text-sky-300 hover:border-sky-500/60"
-                        >
-                          {tpl.name}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Editor */}
-                    <div className="space-y-1.5">
-                      <input
-                        type="text"
-                        value={pineEditorName}
-                        onChange={(e) => setPineEditorName(e.target.value)}
-                        placeholder="Script name (optional — reads indicator/strategy title)"
-                        className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200 placeholder:text-slate-500 text-[10.5px] focus:outline-none focus:border-emerald-500"
-                      />
-                      <textarea
-                        value={pineEditorCode}
-                        onChange={(e) => setPineEditorCode(e.target.value)}
-                        rows={10}
-                        spellCheck={false}
-                        className="w-full p-2 rounded border border-[#1e2736] bg-[#090d14] text-emerald-200 text-[10.5px] leading-relaxed font-mono focus:outline-none focus:border-emerald-500 resize-y"
-                        placeholder={`//@version=5\nindicator("My EMA", overlay=true)\ne = ta.ema(close, 21)\nplot(e, title="EMA 21", color=color.aqua)`}
-                      />
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[9.5px] text-slate-500">
-                          Supports ta.sma/ema/wma/rsi/atr/highest/lowest/stdev, crossover, vwap, net_gex, net_dex, call_wall, put_wall, gamma_flip, plot(), hline().
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const trimmed = pineEditorCode.trim();
-                            if (!trimmed) {
-                              setPineEditorNotice('Enter PineScript v5 code first.');
-                              return;
-                            }
-                            const header = parsePineHeader(trimmed);
-                            const check = evaluatePineIndicator('preview', trimmed, indicatorSlice.slice(-120), {
-                              netGex: liveGexContext.delayedWalls.netGex ?? 0,
-                              netDex: liveGexContext.delayedWalls.netDex ?? 0,
-                              callWall: liveGexContext.delayedWalls.cw,
-                              putWall: liveGexContext.delayedWalls.pw,
-                              gammaFlip: liveGexContext.delayedWalls.flip,
-                            });
-                            if (check.errors.length > 0) {
-                              setPineEditorNotice(`Error: ${check.errors[0]}`);
-                              return;
-                            }
-                            const id = pineEditorId ?? `pine_${Date.now()}`;
-                            const entry: SavedPineIndicator = {
-                              id,
-                              name: pineEditorName.trim() || header.title,
-                              code: trimmed,
-                              enabled: true,
-                              overlay: header.overlay,
-                              updatedAt: Date.now(),
-                            };
-                            const next = pineEditorId
-                              ? savedPineScripts.map((s) => (s.id === pineEditorId ? entry : s))
-                              : [entry, ...savedPineScripts];
-                            setSavedPineScripts(next);
-                            savePineIndicators(next);
-                            setPineEditorId(id);
-                            setPineEditorNotice(
-                              `Saved "${entry.name}" (${check.series.length} plot${check.series.length === 1 ? '' : 's'}${check.warnings.length ? `, ${check.warnings.length} note(s)` : ''}).`,
-                            );
-                          }}
-                          className="shrink-0 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold"
-                        >
-                          {pineEditorId ? 'Update & Plot' : 'Save & Add to Chart'}
-                        </button>
-                      </div>
-                      {pineEditorNotice && (
-                        <div className="px-2 py-1 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-200 text-[10px]">
-                          {pineEditorNotice}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Saved Scripts Library */}
-                    <div className="space-y-1 pt-2 border-t border-[#1e2736]">
-                      <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                        Saved Scripts ({savedPineScripts.length})
-                      </div>
-                      {savedPineScripts.length === 0 ? (
-                        <div className="text-[10px] text-slate-500 py-2">No custom scripts saved yet.</div>
-                      ) : (
-                        <div className="space-y-1 max-h-40 overflow-y-auto">
-                          {savedPineScripts.map((sc) => (
-                            <div
-                              key={sc.id}
-                              className="flex items-center justify-between gap-2 px-2 py-1.5 rounded border border-[#1e2736] bg-[#0b0e14]"
-                            >
-                              <label className="flex items-center gap-2 cursor-pointer min-w-0">
-                                <input
-                                  type="checkbox"
-                                  checked={sc.enabled}
-                                  onChange={() => {
-                                    const next = savedPineScripts.map((x) =>
-                                      x.id === sc.id ? { ...x, enabled: !x.enabled } : x,
-                                    );
-                                    setSavedPineScripts(next);
-                                    savePineIndicators(next);
-                                  }}
-                                  className="accent-emerald-500 shrink-0"
-                                />
-                                <span className="truncate text-slate-200">{sc.name}</span>
-                                <span className="text-[9px] text-slate-500 shrink-0">
-                                  {sc.overlay ? 'overlay' : 'sub-pane'}
-                                </span>
-                              </label>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPineEditorId(sc.id);
-                                    setPineEditorName(sc.name);
-                                    setPineEditorCode(sc.code);
-                                    setPineEditorNotice(null);
-                                  }}
-                                  className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-sky-300 hover:border-sky-500/60"
-                                >
-                                  Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const next = savedPineScripts.filter((x) => x.id !== sc.id);
-                                    setSavedPineScripts(next);
-                                    savePineIndicators(next);
-                                    if (pineEditorId === sc.id) {
-                                      setPineEditorId(null);
-                                      setPineEditorName('');
-                                    }
-                                  }}
-                                  className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-rose-400 hover:border-rose-500/60"
-                                >
-                                  Del
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
                 {/* VWAP + Stdev Bands Settings */}
                 {indicatorsTab === 'vwap' && (
                   <div className="space-y-3 font-mono text-[11px]">
@@ -11983,16 +11776,43 @@ export function OrderflowFootprintChart({
                         </select>
                       </label>
                     </div>
-                    <div className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <div className="flex items-center gap-2">
-                        <span className="text-slate-300">VWAP Line Color</span>
+                    <div className="grid grid-cols-3 gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Color</span>
                         <input
                           type="color"
                           value={vwapCfg.lineColor}
                           onChange={(e) => setVwapCfg((p) => ({ ...p, lineColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
                         />
-                      </div>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Width</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={4}
+                          step={0.25}
+                          value={vwapCfg.lineWidth ?? 1.75}
+                          onChange={(e) =>
+                            setVwapCfg((p) => ({ ...p, lineWidth: Math.max(1, Math.min(4, Number(e.target.value) || 1.75)) }))
+                          }
+                          className="w-full px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100 text-right"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Style</span>
+                        <select
+                          value={vwapCfg.lineStyle ?? 'solid'}
+                          onChange={(e) => setVwapCfg((p) => ({ ...p, lineStyle: e.target.value === 'dashed' ? 'dashed' : 'solid' }))}
+                          className="w-full px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100"
+                        >
+                          <option value="solid">Solid</option>
+                          <option value="dashed">Dashed</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1.5 rounded border border-[#1e2736] bg-[#0c1018]">
                       <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
                         <input
                           type="checkbox"
@@ -12009,7 +11829,16 @@ export function OrderflowFootprintChart({
                           onChange={(e) => setVwapCfg((p) => ({ ...p, showHistoric: e.target.checked }))}
                           className="accent-sky-500"
                         />
-                        <span>Historic Sessions</span>
+                        <span>Historic</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={vwapCfg.showBandLabels}
+                          onChange={(e) => setVwapCfg((p) => ({ ...p, showBandLabels: e.target.checked }))}
+                          className="accent-sky-500"
+                        />
+                        <span>Labels</span>
                       </label>
                     </div>
                     <div className="space-y-1.5">
@@ -12068,10 +11897,10 @@ export function OrderflowFootprintChart({
                       ))}
                     </div>
                     <div className="pt-2 border-t border-[#1e2736] space-y-2">
-                      <div className="text-[10px] text-slate-400 uppercase tracking-wider">Auto Swing AVWAP &amp; Band Labels</div>
+                      <div className="text-[10px] text-slate-400 uppercase tracking-wider">Auto Swing AVWAP</div>
                       <div className="grid grid-cols-2 gap-2">
                         <label className="flex items-center justify-between p-1.5 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                          <span>Auto Swing High</span>
+                          <span>Swing High</span>
                           <input
                             type="checkbox"
                             checked={vwapCfg.autoSwingHigh}
@@ -12080,7 +11909,7 @@ export function OrderflowFootprintChart({
                           />
                         </label>
                         <label className="flex items-center justify-between p-1.5 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                          <span>Auto Swing Low</span>
+                          <span>Swing Low</span>
                           <input
                             type="checkbox"
                             checked={vwapCfg.autoSwingLow}
@@ -12089,1594 +11918,464 @@ export function OrderflowFootprintChart({
                           />
                         </label>
                       </div>
-                      <div className="flex items-center justify-between gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                        <label className="flex items-center gap-1.5 text-slate-300">
-                          <span className="text-[10px]">Swing Pivot</span>
-                          <input
-                            type="number"
-                            min={4}
-                            max={40}
-                            value={vwapCfg.swingLookback}
-                            onChange={(e) =>
-                              setVwapCfg((p) => ({ ...p, swingLookback: Math.max(4, Math.min(40, Number(e.target.value) || 12)) }))
-                            }
-                            className="w-14 px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100 text-right"
-                          />
-                        </label>
-                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={vwapCfg.showBandLabels}
-                            onChange={(e) => setVwapCfg((p) => ({ ...p, showBandLabels: e.target.checked }))}
-                            className="accent-sky-500"
-                          />
-                          <span>Show Band σ Labels</span>
-                        </label>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* HVN Levels Settings */}
-                {indicatorsTab === 'hvn' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-emerald-300">HVN Levels</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={hvnCfg.enabled}
-                          onChange={(e) => setHvnCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <p className="text-[10px] text-slate-400 leading-relaxed font-sans">
-                      Clusters imbalanced high-volume nodes across candles into clean supply and demand reaction zones when price returns to the level.
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Min Node Imbalance %</span>
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] text-slate-300">
+                        <span className="text-[10px]">Swing Pivot Lookback</span>
                         <input
                           type="number"
-                          min={50}
-                          max={95}
-                          value={hvnCfg.minImbalancePct}
-                          onChange={(e) =>
-                            setHvnCfg((p) => ({ ...p, minImbalancePct: Math.max(50, Math.min(95, Number(e.target.value) || 55)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100"
-                        />
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Max HVN Levels</span>
-                        <input
-                          type="number"
-                          min={2}
+                          min={4}
                           max={40}
-                          value={hvnCfg.maxZones}
+                          value={vwapCfg.swingLookback}
                           onChange={(e) =>
-                            setHvnCfg((p) => ({ ...p, maxZones: Math.max(2, Math.min(40, Number(e.target.value) || 14)) }))
+                            setVwapCfg((p) => ({ ...p, swingLookback: Math.max(4, Math.min(40, Number(e.target.value) || 12)) }))
                           }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100"
+                          className="w-16 px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100 text-right"
                         />
                       </label>
                     </div>
-                    <label className="block space-y-1">
-                      <div className="flex items-center justify-between text-[10px] text-slate-400">
-                        <span>Candle Volume Ratio Threshold</span>
-                        <span className="text-slate-200">{hvnCfg.volRatioThreshold.toFixed(2)}x</span>
-                      </div>
+                  </div>
+                )}
+
+                {/* EMA Multi-Line Settings */}
+                {indicatorsTab === 'ema' && (
+                  <div className="space-y-3 font-mono text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-300">EMA (Exponential Moving Average)</span>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={emaCfg.enabled}
+                          onChange={(e) => setEmaCfg((p) => ({ ...p, enabled: e.target.checked }))}
+                          className="accent-amber-500"
+                        />
+                        <span>Enabled</span>
+                      </label>
+                    </div>
+                    <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                      <span>Show End-of-Line Labels</span>
                       <input
-                        type="range"
-                        min={1.0}
-                        max={3.0}
-                        step={0.05}
-                        value={hvnCfg.volRatioThreshold}
-                        onChange={(e) => setHvnCfg((p) => ({ ...p, volRatioThreshold: Number(e.target.value) }))}
-                        className="w-full accent-emerald-500"
+                        type="checkbox"
+                        checked={emaCfg.showLabels}
+                        onChange={(e) => setEmaCfg((p) => ({ ...p, showLabels: e.target.checked }))}
+                        className="accent-amber-500"
                       />
                     </label>
-                    <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Show Historic HVNs (Multi-Session)</span>
-                        <input
-                          type="checkbox"
-                          checked={hvnCfg.showHistoric}
-                          onChange={(e) => setHvnCfg((p) => ({ ...p, showHistoric: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                      </label>
-                      {hvnCfg.showHistoric && (
-                        <label className="block space-y-1 pt-0.5">
-                          <div className="flex items-center justify-between text-[10px] text-slate-400">
-                            <span>Historic Lookback (Bars)</span>
-                            <span className="text-slate-200">{hvnCfg.historicBars} bars</span>
-                          </div>
-                          <input
-                            type="range"
-                            min={40}
-                            max={2500}
-                            step={20}
-                            value={hvnCfg.historicBars}
-                            onChange={(e) => setHvnCfg((p) => ({ ...p, historicBars: Number(e.target.value) }))}
-                            className="w-full accent-emerald-500"
-                          />
-                        </label>
-                      )}
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Hide Mitigated Levels</span>
-                        <input
-                          type="checkbox"
-                          checked={hvnCfg.hideMitigated}
-                          onChange={(e) => setHvnCfg((p) => ({ ...p, hideMitigated: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Show Volume Labels</span>
-                        <input
-                          type="checkbox"
-                          checked={hvnCfg.showBadges}
-                          onChange={(e) => setHvnCfg((p) => ({ ...p, showBadges: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* Session Anchored Volume Profile & Fixed Range VP Settings */}
-                {indicatorsTab === 'svp' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-amber-300">Session Anchored Volume Profile</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={anchoredVpCfg.enabled}
-                          onChange={(e) => setAnchoredVpCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Session Anchor</span>
-                        <select
-                          value={anchoredVpCfg.anchor}
-                          onChange={(e) =>
-                            setAnchoredVpCfg((p) => ({ ...p, anchor: e.target.value as AnchoredVpCfg['anchor'] }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value="hourly">Hourly</option>
-                          <option value="daily">Daily</option>
-                          <option value="weekly">Weekly</option>
-                          <option value="monthly">Monthly</option>
-                        </select>
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Profile Bars (2–500)</span>
-                        <input
-                          type="number"
-                          min={2}
-                          max={500}
-                          value={anchoredVpCfg.bars}
-                          onChange={(e) =>
-                            setAnchoredVpCfg((p) => ({
-                              ...p,
-                              bars: Math.max(2, Math.min(500, Math.round(Number(e.target.value) || 48))),
-                            }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                    </div>
-                    <input
-                      type="range"
-                      min={2}
-                      max={500}
-                      value={anchoredVpCfg.bars}
-                      onChange={(e) =>
-                        setAnchoredVpCfg((p) => ({ ...p, bars: Math.max(2, Math.min(500, Number(e.target.value))) }))
-                      }
-                      className="w-full accent-amber-500"
-                    />
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Value Area %</span>
-                        <input
-                          type="number"
-                          min={50}
-                          max={95}
-                          value={anchoredVpCfg.vaPct}
-                          onChange={(e) =>
-                            setAnchoredVpCfg((p) => ({
-                              ...p,
-                              vaPct: Math.max(50, Math.min(95, Number(e.target.value) || 70)),
-                            }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Width %</span>
-                        <input
-                          type="number"
-                          min={10}
-                          max={65}
-                          value={anchoredVpCfg.widthPct}
-                          onChange={(e) =>
-                            setAnchoredVpCfg((p) => ({
-                              ...p,
-                              widthPct: Math.max(10, Math.min(65, Number(e.target.value) || 28)),
-                            }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>VA</span>
-                        <input
-                          type="color"
-                          value={anchoredVpCfg.vaColor}
-                          onChange={(e) => setAnchoredVpCfg((p) => ({ ...p, vaColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>POC</span>
-                        <input
-                          type="color"
-                          value={anchoredVpCfg.pocColor}
-                          onChange={(e) => setAnchoredVpCfg((p) => ({ ...p, pocColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={anchoredVpCfg.showPoc}
-                          onChange={(e) => setAnchoredVpCfg((p) => ({ ...p, showPoc: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                        <span>POC</span>
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={anchoredVpCfg.showVaLines}
-                          onChange={(e) => setAnchoredVpCfg((p) => ({ ...p, showVaLines: e.target.checked }))}
-                          className="accent-sky-500"
-                        />
-                        <span>VA Lines</span>
-                      </label>
-                    </div>
-
-                    {/* Fixed Range VP + Footprint Grid Controls */}
-                    <div className="pt-2 border-t border-[#1e2736] space-y-2">
-                      <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                        Fixed Range VP &amp; Footprint Profile
-                      </div>
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Fixed Range VP + Delta</span>
-                        <input type="checkbox" checked={showLeftVp} onChange={(e) => setShowLeftVp(e.target.checked)} className="accent-sky-500" />
-                      </label>
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Right TPO Profile</span>
-                        <input type="checkbox" checked={showTpoCol} onChange={(e) => setShowTpoCol(e.target.checked)} className="accent-violet-500" />
-                      </label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <span className="block text-[10px] text-slate-400 mb-1">Price Tick Step</span>
-                          <select
-                            value={bucketStep}
-                            onChange={(e) => onBucketStepChange(Number(e.target.value))}
-                            className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                          >
-                            {STEP_OPTIONS.map((opt) => (
-                              <option key={opt.value} value={opt.value}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] text-slate-400 mb-1">Min Cell Volume</span>
-                          <select
-                            value={[0, 10, 25, 50, 100, 250, 500, 1000, 10000, 50000].includes(minCellVol) ? minCellVol : -1}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              if (v >= 0) setMinCellVol(v);
-                            }}
-                            className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                          >
-                            <option value={0}>All</option>
-                            <option value={10}>10+</option>
-                            <option value={25}>25+</option>
-                            <option value={50}>50+</option>
-                            <option value={100}>100+</option>
-                            <option value={250}>250+</option>
-                            <option value={500}>500+</option>
-                            <option value={1000}>1k+</option>
-                            <option value={10000}>10k+</option>
-                            <option value={50000}>50k+</option>
-                          </select>
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="space-y-1">
-                          <span className="block text-[10px] text-slate-400">Node Coloring Mode</span>
-                          <select
-                            value={anchoredVpCfg.nodeColorMode}
-                            onChange={(e) =>
-                              setAnchoredVpCfg((p) => ({
-                                ...p,
-                                nodeColorMode: e.target.value as AnchoredVpCfg['nodeColorMode'],
-                              }))
-                            }
-                            className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                          >
-                            <option value="total">Total Volume</option>
-                            <option value="bid_ask">Bid / Ask Split</option>
-                            <option value="delta">Net Delta</option>
-                          </select>
-                        </label>
-                        <label className="flex items-center justify-between px-2 py-1 mt-4 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                          <span>Developing VA</span>
-                          <input
-                            type="checkbox"
-                            checked={anchoredVpCfg.showDevelopingVa}
-                            onChange={(e) => setAnchoredVpCfg((p) => ({ ...p, showDevelopingVa: e.target.checked }))}
-                            className="accent-sky-500"
-                          />
-                        </label>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDraftVpRange(null);
-                            setShowLeftVp(true);
-                            setActiveTool('vp_range');
-                            setSettingsOpen(false);
-                          }}
-                          className="flex-1 px-2 py-1 rounded border border-sky-500/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25 font-semibold"
-                        >
-                          {fixedVpRange ? 'Redraw Fixed VP' : 'Draw Fixed Range VP'}
-                        </button>
-                        {fixedVpRange && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setFixedVpRange(null);
-                              setDraftVpRange(null);
-                            }}
-                            className="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
-                          >
-                            Clear
-                          </button>
-                        )}
-                      </div>
-
-                      {fixedVpRange && (
-                        <div className="flex items-center gap-1.5 pt-1">
-                          <input
-                            type="text"
-                            value={snapshotNameDraft}
-                            onChange={(e) => setSnapshotNameDraft(e.target.value)}
-                            placeholder="Snapshot name (e.g. NY AM)..."
-                            className="flex-1 min-w-0 px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200 text-[10px]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const name = snapshotNameDraft.trim() || `VP ${vpSnapshots.length + 1}`;
-                              setVpSnapshots((prev) => [
-                                ...prev,
-                                {
-                                  id: `vps-${Date.now()}`,
-                                  name,
-                                  t1: Math.min(fixedVpRange.t1, fixedVpRange.t2),
-                                  t2: Math.max(fixedVpRange.t1, fixedVpRange.t2),
-                                  visible: true,
-                                  color: anchoredVpCfg.vaColor,
-                                },
-                              ]);
-                              setSnapshotNameDraft('');
-                            }}
-                            className="px-2 py-1 rounded bg-amber-600/80 hover:bg-amber-600 text-white text-[10px] font-semibold"
-                          >
-                            Save VP
-                          </button>
-                        </div>
-                      )}
-
-                      {vpSnapshots.length > 0 && (
-                        <div className="space-y-1 pt-1">
-                          <div className="text-[10px] text-slate-400">Saved VP Snapshots</div>
-                          <div className="max-h-24 overflow-y-auto space-y-1">
-                            {vpSnapshots.map((snap) => (
-                              <div key={snap.id} className="flex items-center justify-between gap-2 px-2 py-1 rounded border border-[#1e2736] bg-[#0c1018] text-[10px]">
-                                <span className="truncate text-slate-200">{snap.name}</span>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setVpSnapshots((prev) =>
-                                        prev.map((s) => (s.id === snap.id ? { ...s, visible: !s.visible } : s)),
-                                      )
-                                    }
-                                    className="p-0.5 text-slate-400 hover:text-white"
-                                  >
-                                    {snap.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setVpSnapshots((prev) => prev.filter((s) => s.id !== snap.id))}
-                                    className="p-0.5 text-slate-400 hover:text-rose-400"
-                                  >
-                                    <Trash2 className="w-3 h-3" />
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Composite Multi-Day VP Settings */}
-                {indicatorsTab === 'composite_vp' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-indigo-300">Composite Multi-Day VP</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={compositeVpCfg.enabled}
-                          onChange={(e) => setCompositeVpCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-indigo-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Lookback Days</span>
-                        <input
-                          type="number"
-                          min={2}
-                          max={30}
-                          value={compositeVpCfg.lookbackDays}
-                          onChange={(e) =>
-                            setCompositeVpCfg((p) => ({ ...p, lookbackDays: Math.max(2, Math.min(30, Number(e.target.value) || 5)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Value Area %</span>
-                        <input
-                          type="number"
-                          min={50}
-                          max={95}
-                          value={compositeVpCfg.vaPct}
-                          onChange={(e) =>
-                            setCompositeVpCfg((p) => ({ ...p, vaPct: Math.max(50, Math.min(95, Number(e.target.value) || 70)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Node Coloring</span>
-                        <select
-                          value={compositeVpCfg.nodeColorMode}
-                          onChange={(e) =>
-                            setCompositeVpCfg((p) => ({
-                              ...p,
-                              nodeColorMode: e.target.value as CompositeVpCfg['nodeColorMode'],
-                            }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value="total">Total Volume</option>
-                          <option value="bid_ask">Bid / Ask Split</option>
-                          <option value="delta">Net Delta</option>
-                        </select>
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Profile Width (px)</span>
-                        <input
-                          type="number"
-                          min={40}
-                          max={180}
-                          value={compositeVpCfg.widthPx}
-                          onChange={(e) =>
-                            setCompositeVpCfg((p) => ({ ...p, widthPx: Math.max(40, Math.min(180, Number(e.target.value) || 92)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                    </div>
-                    <div className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>VA</span>
-                        <input
-                          type="color"
-                          value={compositeVpCfg.vaColor}
-                          onChange={(e) => setCompositeVpCfg((p) => ({ ...p, vaColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>POC</span>
-                        <input
-                          type="color"
-                          value={compositeVpCfg.pocColor}
-                          onChange={(e) => setCompositeVpCfg((p) => ({ ...p, pocColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={compositeVpCfg.showPoc}
-                          onChange={(e) => setCompositeVpCfg((p) => ({ ...p, showPoc: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                        <span>POC</span>
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={compositeVpCfg.showVaLines}
-                          onChange={(e) => setCompositeVpCfg((p) => ({ ...p, showVaLines: e.target.checked }))}
-                          className="accent-indigo-500"
-                        />
-                        <span>VA Lines</span>
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* Simple TPO Profile Settings */}
-                {indicatorsTab === 'tpo' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-violet-300">Simple TPO Profile</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={simpleTpoCfg.enabled}
-                          onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-violet-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Anchor</span>
-                        <select
-                          value={simpleTpoCfg.anchor}
-                          onChange={(e) =>
-                            setSimpleTpoCfg((p) => ({ ...p, anchor: e.target.value as SimpleTpoCfg['anchor'] }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value="daily">Daily</option>
-                          <option value="session">RTH / ETH Session</option>
-                        </select>
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Block Period</span>
-                        <select
-                          value={simpleTpoCfg.blockMinutes}
-                          onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, blockMinutes: Number(e.target.value) || 30 }))}
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value={15}>15m</option>
-                          <option value={30}>30m</option>
-                          <option value={60}>60m</option>
-                        </select>
-                      </label>
-                    </div>
-                    <label className="block space-y-1">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>TPO Opacity</span>
-                        <span className="text-slate-200">{Math.round(simpleTpoCfg.opacity * 100)}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.2}
-                        max={1}
-                        step={0.05}
-                        value={simpleTpoCfg.opacity}
-                        onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, opacity: Number(e.target.value) }))}
-                        className="w-full accent-violet-500"
-                      />
-                    </label>
-                    <div className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Fill</span>
-                        <input
-                          type="color"
-                          value={simpleTpoCfg.color}
-                          onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, color: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>POC</span>
-                        <input
-                          type="color"
-                          value={simpleTpoCfg.pocColor}
-                          onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, pocColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={simpleTpoCfg.showPoc}
-                          onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, showPoc: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                        <span>POC</span>
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={simpleTpoCfg.showVa}
-                          onChange={(e) => setSimpleTpoCfg((p) => ({ ...p, showVa: e.target.checked }))}
-                          className="accent-violet-500"
-                        />
-                        <span>VA</span>
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* Delta Flip / Zero-Cross Indicator Settings */}
-                {indicatorsTab === 'delta_flip' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-emerald-300">Delta Flip / Zero-Cross</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={deltaFlipCfg.enabled}
-                          onChange={(e) => setDeltaFlipCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <label className="block space-y-1">
-                      <span className="block text-[10px] text-slate-400">Min Delta Magnitude Threshold</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={5000}
-                        value={deltaFlipCfg.minDeltaMag}
-                        onChange={(e) =>
-                          setDeltaFlipCfg((p) => ({ ...p, minDeltaMag: Math.max(1, Number(e.target.value) || 25) }))
-                        }
-                        className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                      />
-                    </label>
-                    <div className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Bull Flip</span>
-                        <input
-                          type="color"
-                          value={deltaFlipCfg.bullColor}
-                          onChange={(e) => setDeltaFlipCfg((p) => ({ ...p, bullColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Bear Flip</span>
-                        <input
-                          type="color"
-                          value={deltaFlipCfg.bearColor}
-                          onChange={(e) => setDeltaFlipCfg((p) => ({ ...p, bearColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={deltaFlipCfg.showLabels}
-                          onChange={(e) => setDeltaFlipCfg((p) => ({ ...p, showLabels: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                        <span>Labels</span>
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* Poor High / Poor Low Settings */}
-                {indicatorsTab === 'poor_hl' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-amber-300">Poor High / Poor Low</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={poorHlCfg.enabled}
-                          onChange={(e) => setPoorHlCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Match Tolerance (Ticks)</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={20}
-                          value={poorHlCfg.toleranceTicks}
-                          onChange={(e) =>
-                            setPoorHlCfg((p) => ({ ...p, toleranceTicks: Math.max(0, Math.min(20, Number(e.target.value) || 0)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between px-2 py-1 mt-4 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                        <span>Hide Mitigated</span>
-                        <input
-                          type="checkbox"
-                          checked={poorHlCfg.hideMitigated}
-                          onChange={(e) => setPoorHlCfg((p) => ({ ...p, hideMitigated: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                      </label>
-                    </div>
-                    <div className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Poor High</span>
-                        <input
-                          type="color"
-                          value={poorHlCfg.highColor}
-                          onChange={(e) => setPoorHlCfg((p) => ({ ...p, highColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Poor Low</span>
-                        <input
-                          type="color"
-                          value={poorHlCfg.lowColor}
-                          onChange={(e) => setPoorHlCfg((p) => ({ ...p, lowColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* Opening Range Breakout (ORB) Settings */}
-                {indicatorsTab === 'orb' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-sky-300">Opening Range Breakout (ORB)</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={orbCfg.enabled}
-                          onChange={(e) => setOrbCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-sky-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">RTH Window (from 09:30 ET)</span>
-                        <select
-                          value={orbCfg.durationMins}
-                          onChange={(e) =>
-                            setOrbCfg((p) => ({ ...p, durationMins: Number(e.target.value) as OrbCfg['durationMins'] }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-200"
-                        >
-                          <option value={5}>5 Minutes</option>
-                          <option value={15}>15 Minutes</option>
-                          <option value={30}>30 Minutes</option>
-                          <option value={60}>60 Minutes</option>
-                        </select>
-                      </label>
-                      <label className="flex items-center justify-between px-2 py-1 mt-4 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                        <span>Box Color</span>
-                        <input
-                          type="color"
-                          value={orbCfg.boxColor}
-                          onChange={(e) => setOrbCfg((p) => ({ ...p, boxColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                    </div>
-                    <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Show ORB Midpoint (50%)</span>
-                        <input
-                          type="checkbox"
-                          checked={orbCfg.showMid}
-                          onChange={(e) => setOrbCfg((p) => ({ ...p, showMid: e.target.checked }))}
-                          className="accent-sky-500"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Show 1.5x / 2.0x Expansion Targets</span>
-                        <input
-                          type="checkbox"
-                          checked={orbCfg.showTargets}
-                          onChange={(e) => setOrbCfg((p) => ({ ...p, showTargets: e.target.checked }))}
-                          className="accent-sky-500"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
-                        <span>Show Historic Sessions</span>
-                        <input
-                          type="checkbox"
-                          checked={orbCfg.showHistoric}
-                          onChange={(e) => setOrbCfg((p) => ({ ...p, showHistoric: e.target.checked }))}
-                          className="accent-sky-500"
-                        />
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* #4 Session Levels Settings */}
-                {indicatorsTab === 'levels' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-yellow-300">Institutional Session Levels</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={sessionLevelsCfg.enabled}
-                          onChange={(e) => setSessionLevelsCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-yellow-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
-                      {(
-                        [
-                          { k: 'showNakedPocs', label: 'Unmitigated Naked POCs (nPOC)' },
-                          { k: 'showDevelopingVa', label: 'Developing Value Area (dPOC / dVAH / dVAL)' },
-                          { k: 'showPriorDay', label: 'Prior Day High / Low / Close (PDH / PDL / PDC)' },
-                          { k: 'showOvernight', label: 'Overnight Globex H/L (ONH / ONL · 18:00–09:30 ET)' },
-                          { k: 'showInitialBalance', label: 'Initial Balance H/L (IBH / IBL · 09:30–10:30 ET)' },
-                          { k: 'showHistoric', label: 'Historic Sessions & Mitigated Levels' },
-                        ] as const
-                      ).map((row) => (
-                        <label key={row.k} className="flex items-center justify-between cursor-pointer text-slate-200">
-                          <span>{row.label}</span>
-                          <input
-                            type="checkbox"
-                            checked={sessionLevelsCfg[row.k]}
-                            onChange={(e) => setSessionLevelsCfg((p) => ({ ...p, [row.k]: e.target.checked }))}
-                            className="accent-yellow-500"
-                          />
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* GEX & DEX Indicator Settings (Butterfly Slots, Appearance, Expiry, Levels, Thresholds, Live Readout) */}
-                {indicatorsTab === 'gex' && (() => {
-                  const zoneRows = [
-                    ...(effectiveShowGex ? sideProfiles.gexOnlyZones.map((z) => ({ ...z, zType: 'GEX' as const })) : []),
-                    ...(effectiveShowDex ? sideProfiles.dexOnlyZones.map((z) => ({ ...z, zType: 'DEX' as const })) : []),
-                  ];
-                  const st = hasButterflySync ? liveGexContext.allStaticWalls : liveGexContext.staticWalls;
-                  const dl = hasButterflySync ? liveGexContext.allDelayedWalls : liveGexContext.delayedWalls;
-                  const findPeakDex = (rows: GexStrikeRow[], sign: 1 | -1) => {
-                    let best: GexStrikeRow | null = null;
-                    for (const r of rows) {
-                      if (!Number.isFinite(r.dex)) continue;
-                      if (sign > 0) {
-                        if (r.dex > 0 && (!best || r.dex > best.dex)) best = r;
-                      } else {
-                        if (r.dex < 0 && (!best || r.dex < best.dex)) best = r;
-                      }
-                    }
-                    return best;
-                  };
-                  const stDexPos = effectiveDexDaily ? findPeakDex(liveGexContext.allStaticRows, 1) : null;
-                  const stDexNeg = effectiveDexDaily ? findPeakDex(liveGexContext.allStaticRows, -1) : null;
-                  const dlDexPos = effectiveDex15m ? findPeakDex(liveGexContext.allDelayedRows, 1) : null;
-                  const dlDexNeg = effectiveDex15m ? findPeakDex(liveGexContext.allDelayedRows, -1) : null;
-                  const activeDailyCard = effectiveGexDaily || effectiveDexDaily;
-                  const active15mCard = effectiveGex15m || effectiveDex15m;
-                  const bothEmpty = Boolean(
-                    activeButterflyPair &&
-                      activeButterflyPair[0] === 'none' &&
-                      activeButterflyPair[1] === 'none' &&
-                      activeButterflyPair[2] === 'none',
-                  );
-                  return (
-                    <div className="space-y-3 font-mono text-[11px]">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-emerald-400">GEX &amp; DEX Settings</span>
-                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={gexVisible}
-                            onChange={(e) => setGexVisible(e.target.checked)}
-                            className="accent-emerald-500"
-                          />
-                          <span>Enabled</span>
-                        </label>
-                      </div>
-
-                      {/* Butterfly Cloud Slots (0, 1, or 2 — includes Empty) */}
-                      <div className="space-y-1.5 p-2 rounded border border-[#1e2736] bg-[#0b0e14]">
-                        <span className="block text-[10px] text-slate-400 uppercase tracking-wider">
-                          Butterfly Clouds
-                        </span>
-                        <ButterflyCloudSelectorInline
-                          value={activeButterflyPair}
-                          onChange={(next) => {
-                            setShowGexDeltaCol(true);
-                            handleButterflyPairChange(next);
-                          }}
-                        />
-                        <div className="text-[9.5px] text-slate-500 leading-snug pt-0.5">
-                          {bothEmpty
-                            ? 'Both wings empty — no butterfly clouds or GEX/DEX lines are drawn.'
-                            : 'Chart lines, axis price flags, and live readouts strictly match the active wing(s).'}
-                        </div>
-                      </div>
-
-                      {/* Expiry Filter */}
-                      {onGexExpiryChange && (
-                        <div className="space-y-1">
-                          <span className="block text-[10px] text-slate-400 uppercase tracking-wider">Options Expiry</span>
-                          <div className="grid grid-cols-3 rounded border border-[#1e2736] bg-[#0b0e14] overflow-hidden">
-                            {(
-                              [
-                                { id: 'all', label: 'All Exp' },
-                                { id: '0dte', label: '0DTE' },
-                                { id: 'weekly', label: 'Weekly' },
-                              ] as const
-                            ).map((opt, idx) => (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                onClick={() => onGexExpiryChange(opt.id)}
-                                className={`py-1.5 transition-colors ${idx > 0 ? 'border-l border-[#1e2736]' : ''} ${
-                                  gexExpiry === opt.id
-                                    ? 'bg-sky-600/90 text-white font-semibold'
-                                    : 'text-slate-400 hover:text-slate-200'
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Selective Level Filter */}
-                      <div className="space-y-1.5 p-2 rounded border border-[#1e2736] bg-[#0b0e14]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] text-slate-400 uppercase tracking-wider">Lines to Display</span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setGexLevelFilter({
-                                  showCw: true,
-                                  showPw: true,
-                                  showFlip: true,
-                                  showGexPos: true,
-                                  showGexNeg: true,
-                                  showDexPos: true,
-                                  showDexNeg: true,
-                                  ranks: [1, 2, 3, 4, 5, 6, 7],
-                                  hiddenStrikes: [],
-                                })
-                              }
-                              className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-slate-300 hover:text-white hover:border-emerald-500/60"
-                            >
-                              All
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setGexLevelFilter((p) => ({
-                                  ...p,
-                                  showCw: true,
-                                  showPw: true,
-                                  showFlip: true,
-                                  showGexPos: true,
-                                  showGexNeg: true,
-                                  showDexPos: true,
-                                  showDexNeg: true,
-                                  ranks: [1, 2, 3],
-                                }))
-                              }
-                              className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-slate-300 hover:text-white hover:border-emerald-500/60"
-                            >
-                              Top 3
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setGexLevelFilter((p) => ({
-                                  ...p,
-                                  showCw: true,
-                                  showPw: true,
-                                  showFlip: true,
-                                  showGexPos: false,
-                                  showGexNeg: false,
-                                  showDexPos: false,
-                                  showDexNeg: false,
-                                }))
-                              }
-                              className="px-1.5 py-0.5 rounded border border-[#1e2736] text-[9.5px] text-slate-300 hover:text-white hover:border-amber-500/60"
-                            >
-                              Walls Only
-                            </button>
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-7 gap-1">
-                          {(
-                            [
-                              { key: 'showCw', lbl: 'CW', active: 'border-emerald-500/70 bg-emerald-500/20 text-emerald-200' },
-                              { key: 'showPw', lbl: 'PW', active: 'border-rose-500/70 bg-rose-500/20 text-rose-200' },
-                              { key: 'showFlip', lbl: 'FLIP', active: 'border-amber-500/70 bg-amber-500/20 text-amber-200' },
-                              { key: 'showGexPos', lbl: '+GEX', active: 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300' },
-                              { key: 'showGexNeg', lbl: '-GEX', active: 'border-rose-500/60 bg-rose-500/15 text-rose-300' },
-                              { key: 'showDexPos', lbl: '+DEX', active: 'border-sky-500/60 bg-sky-500/15 text-sky-300' },
-                              { key: 'showDexNeg', lbl: '-DEX', active: 'border-violet-500/60 bg-violet-500/15 text-violet-300' },
-                            ] as const
-                          ).map((item) => {
-                            const on = gexLevelFilter[item.key];
-                            return (
-                              <button
-                                key={item.key}
-                                type="button"
-                                onClick={() => setGexLevelFilter((p) => ({ ...p, [item.key]: !p[item.key] }))}
-                                className={`py-1 rounded border text-[9px] font-semibold transition-colors ${
-                                  on ? item.active : 'border-[#1e2736] text-slate-500 hover:text-slate-300'
-                                }`}
-                              >
-                                {item.lbl}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <span className="text-[9.5px] text-slate-500 pr-0.5 shrink-0">Rank:</span>
-                          {([1, 2, 3, 4, 5, 6, 7] as const).map((rk) => {
-                            const on = gexLevelFilter.ranks.includes(rk);
-                            return (
-                              <button
-                                key={rk}
-                                type="button"
-                                onClick={() =>
-                                  setGexLevelFilter((p) => ({
-                                    ...p,
-                                    ranks: p.ranks.includes(rk) ? p.ranks.filter((x) => x !== rk) : [...p.ranks, rk].sort((a, b) => a - b),
-                                  }))
-                                }
-                                className={`flex-1 py-0.5 rounded border text-[9.5px] transition-colors ${
-                                  on
-                                    ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200 font-semibold'
-                                    : 'border-[#1e2736] text-slate-500 hover:text-slate-300'
-                                }`}
-                              >
-                                {rk === 7 ? '#7+' : `#${rk}`}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        {(() => {
-                          const strikeMap = new Map<number, { strike: number; absTotal: number; tag: string; isPosGex: boolean; isDexOnly: boolean }>();
-                          const addRows = (rows: typeof sideProfiles.allGexDailyRows, metric: 'gex' | 'dex') => {
-                            for (const e of rows) {
-                              const prev = strikeMap.get(e.row.nq_strike);
-                              const mag = Math.abs(metric === 'gex' ? e.row.gex : e.row.dex);
-                              const tag = metric === 'gex' && e.isCw ? 'CW' : metric === 'gex' && e.isPw ? 'PW' : `#${e.rank}`;
-                              if (!prev) {
-                                strikeMap.set(e.row.nq_strike, {
-                                  strike: e.row.nq_strike,
-                                  absTotal: mag,
-                                  tag,
-                                  isPosGex: metric === 'gex' ? e.row.gex >= 0 : e.row.dex >= 0,
-                                  isDexOnly: metric === 'dex',
-                                });
-                              } else {
-                                prev.absTotal += mag;
-                                if (metric === 'gex') {
-                                  prev.isDexOnly = false;
-                                  prev.isPosGex = e.row.gex >= 0;
-                                  if (e.isCw) prev.tag = 'CW';
-                                  else if (e.isPw && prev.tag !== 'CW') prev.tag = 'PW';
-                                }
-                              }
-                            }
-                          };
-                          if (effectiveGexDaily) addRows(sideProfiles.allGexDailyRows, 'gex');
-                          if (effectiveGex15m) addRows(sideProfiles.allGex15mRows, 'gex');
-                          if (effectiveDexDaily) addRows(sideProfiles.allDexDailyRows, 'dex');
-                          if (effectiveDex15m) addRows(sideProfiles.allDex15mRows, 'dex');
-                          const topStrikes = [...strikeMap.values()].sort((a, b) => b.absTotal - a.absTotal).slice(0, 12);
-                          if (!topStrikes.length) return null;
-                          const tol = Math.max(sideProfiles.gexStrikeStep * 0.15, 0.05);
-                          return (
-                            <div className="space-y-1 pt-1 border-t border-[#1e2736]/80">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[9.5px] text-slate-500">Toggle Individual Strikes</span>
-                                {gexLevelFilter.hiddenStrikes.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setGexLevelFilter((p) => ({ ...p, hiddenStrikes: [] }))}
-                                    className="text-[9px] text-emerald-400 hover:underline"
-                                  >
-                                    Show all ({gexLevelFilter.hiddenStrikes.length} hidden)
-                                  </button>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
-                                {topStrikes.map((stItem) => {
-                                  const isHidden = gexLevelFilter.hiddenStrikes.some((hs) => Math.abs(hs - stItem.strike) <= tol);
-                                  return (
-                                    <button
-                                      key={stItem.strike}
-                                      type="button"
-                                      onClick={() =>
-                                        setGexLevelFilter((p) => {
-                                          const exists = p.hiddenStrikes.some((hs) => Math.abs(hs - stItem.strike) <= tol);
-                                          return {
-                                            ...p,
-                                            hiddenStrikes: exists
-                                              ? p.hiddenStrikes.filter((hs) => Math.abs(hs - stItem.strike) > tol)
-                                              : [...p.hiddenStrikes, stItem.strike],
-                                          };
-                                        })
-                                      }
-                                      className={`px-1.5 py-0.5 rounded border text-[9px] font-mono transition-colors ${
-                                        isHidden
-                                          ? 'border-[#1e2736] text-slate-600 line-through'
-                                          : stItem.isDexOnly
-                                            ? stItem.isPosGex
-                                              ? 'border-sky-500/50 bg-sky-500/10 text-sky-200'
-                                              : 'border-violet-500/50 bg-violet-500/10 text-violet-200'
-                                            : stItem.tag === 'CW'
-                                              ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                                              : stItem.tag === 'PW'
-                                                ? 'border-rose-500/60 bg-rose-500/15 text-rose-300'
-                                                : stItem.isPosGex
-                                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                                                  : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-                                      }`}
-                                    >
-                                      {stItem.tag} {stItem.strike >= 1000 ? Math.round(stItem.strike) : stItem.strike.toFixed(1)}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          );
-                        })()}
-                      </div>
-
-                      {/* Lines, Axis Flags & Migration Trail */}
-                      <div className="space-y-1.5 pt-1 border-t border-[#1e2736]">
-                        <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
-                          <span>GEX / DEX Level Lines</span>
-                          <input type="checkbox" checked={showGexLevelLines} onChange={(e) => setShowGexLevelLines(e.target.checked)} className="accent-emerald-500" />
-                        </label>
-                        <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
-                          <span>Labels &amp; Axis Price Flags</span>
-                          <input type="checkbox" checked={showWallLines} onChange={(e) => setShowWallLines(e.target.checked)} className="accent-emerald-500" />
-                        </label>
-                        {effectiveGex15m && (
-                          <div className="space-y-1.5 pt-1 border-t border-[#1e2736]/80">
-                            <label className="flex items-center justify-between py-0.5 cursor-pointer text-slate-200">
-                              <span>15m Wall Migration Trail</span>
+                    <div className="space-y-2">
+                      {emaCfg.lines.map((line, idx) => (
+                        <div key={line.id} className="p-2 rounded border border-[#1e2736] bg-[#0c1018] space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex items-center gap-2 cursor-pointer text-slate-100 font-semibold">
                               <input
                                 type="checkbox"
-                                checked={gexTrailCfg.show15mTrail}
-                                onChange={(e) => setGexTrailCfg((p) => ({ ...p, show15mTrail: e.target.checked }))}
-                                className="accent-emerald-500"
+                                checked={line.enabled}
+                                onChange={(e) =>
+                                  setEmaCfg((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((l, i) => (i === idx ? { ...l, enabled: e.target.checked } : l)),
+                                  }))
+                                }
+                                className="accent-amber-500"
+                              />
+                              <span>EMA #{idx + 1}</span>
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="color"
+                                value={line.color}
+                                onChange={(e) =>
+                                  setEmaCfg((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((l, i) => (i === idx ? { ...l, color: e.target.value } : l)),
+                                  }))
+                                }
+                                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+                              />
+                              {emaCfg.lines.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEmaCfg((p) => ({ ...p, lines: p.lines.filter((_, i) => i !== idx) }))
+                                  }
+                                  className="p-0.5 text-slate-500 hover:text-rose-400"
+                                  title="Remove EMA line"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            <label className="space-y-0.5">
+                              <span className="block text-[9px] text-slate-400">Length</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={500}
+                                value={line.period}
+                                onChange={(e) =>
+                                  setEmaCfg((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((l, i) =>
+                                      i === idx ? { ...l, period: Math.max(1, Math.min(500, Number(e.target.value) || 9)) } : l,
+                                    ),
+                                  }))
+                                }
+                                className="w-full px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100 text-right"
                               />
                             </label>
-                            {gexTrailCfg.show15mTrail && (
-                              <div className="grid grid-cols-5 gap-1.5 items-center p-1.5 rounded border border-[#1e2736] bg-[#0b0e14] text-[10px]">
-                                <label className="flex items-center gap-1 text-slate-300">
-                                  <span>CW</span>
-                                  <input
-                                    type="color"
-                                    value={gexTrailCfg.cwColor}
-                                    onChange={(e) => setGexTrailCfg((p) => ({ ...p, cwColor: e.target.value }))}
-                                    className="w-5 h-4 bg-transparent border-0 cursor-pointer"
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1 text-slate-300">
-                                  <span>PW</span>
-                                  <input
-                                    type="color"
-                                    value={gexTrailCfg.pwColor}
-                                    onChange={(e) => setGexTrailCfg((p) => ({ ...p, pwColor: e.target.value }))}
-                                    className="w-5 h-4 bg-transparent border-0 cursor-pointer"
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1 text-slate-300">
-                                  <span>Flip</span>
-                                  <input
-                                    type="color"
-                                    value={gexTrailCfg.flipColor}
-                                    onChange={(e) => setGexTrailCfg((p) => ({ ...p, flipColor: e.target.value }))}
-                                    className="w-5 h-4 bg-transparent border-0 cursor-pointer"
-                                  />
-                                </label>
-                                <select
-                                  value={gexTrailCfg.lineWidth}
-                                  onChange={(e) => setGexTrailCfg((p) => ({ ...p, lineWidth: Number(e.target.value) || 1.4 }))}
-                                  className="px-1 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-slate-200"
-                                >
-                                  <option value={1}>1px</option>
-                                  <option value={1.4}>1.4px</option>
-                                  <option value={2}>2px</option>
-                                </select>
-                                <select
-                                  value={gexTrailCfg.lineStyle}
-                                  onChange={(e) => setGexTrailCfg((p) => ({ ...p, lineStyle: e.target.value as 'solid' | 'dashed' }))}
-                                  className="px-1 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-slate-200"
-                                >
-                                  <option value="dashed">Dash</option>
-                                  <option value="solid">Solid</option>
-                                </select>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                        <div className="flex items-center justify-between py-0.5 text-slate-200">
-                          <span>Touch-Lock Anti-Runaway (15m)</span>
-                          <select
-                            value={gexTrailCfg.touchLockRadiusMult ?? 1.0}
-                            onChange={(e) => setGexTrailCfg((p) => ({ ...p, touchLockRadiusMult: Number(e.target.value) }))}
-                            className="px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-slate-200 text-[10px]"
-                          >
-                            <option value={0}>Off</option>
-                            <option value={1}>Normal (1x)</option>
-                            <option value={1.6}>Strong (1.6x)</option>
-                          </select>
-                        </div>
-
-                        {/* GEX Movement & Update Thresholds */}
-                        <div className="p-2 rounded border border-[#1e2736] bg-[#0b0e14] space-y-2 mt-1">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                              Movement Thresholds
-                            </span>
-                            <div className="flex flex-wrap items-center gap-1">
-                              {[
-                                {
-                                  label: 'Live',
-                                  cfg: { spotPct: 0, wallPct: 0, netGexPct: 0, softRefreshSec: 1, softSpotPct: 0, softWallPct: 0, softNetGexPct: 0, checkIntervalSec: 1 },
-                                },
-                                {
-                                  label: 'Responsive',
-                                  cfg: { spotPct: 0.04, wallPct: 0.03, netGexPct: 2, softRefreshSec: 15, softSpotPct: 0.02, softWallPct: 0.02, softNetGexPct: 1, checkIntervalSec: 1.5 },
-                                },
-                                {
-                                  label: 'Balanced',
-                                  cfg: { spotPct: 0.12, wallPct: 0.10, netGexPct: 6, softRefreshSec: 45, softSpotPct: 0.05, softWallPct: 0.04, softNetGexPct: 2.5, checkIntervalSec: 3 },
-                                },
-                                {
-                                  label: 'Stable',
-                                  cfg: { spotPct: 0.25, wallPct: 0.20, netGexPct: 12, softRefreshSec: 90, softSpotPct: 0.12, softWallPct: 0.10, softNetGexPct: 6, checkIntervalSec: 4 },
-                                },
-                                {
-                                  label: 'Locked',
-                                  cfg: { spotPct: 0.50, wallPct: 0.35, netGexPct: 20, softRefreshSec: 180, softSpotPct: 0.30, softWallPct: 0.25, softNetGexPct: 15, checkIntervalSec: 5 },
-                                },
-                              ].map((preset) => {
-                                const isActive =
-                                  Math.abs(gexStabCfg.spotPct - preset.cfg.spotPct) < 0.001 &&
-                                  Math.abs(gexStabCfg.wallPct - preset.cfg.wallPct) < 0.001 &&
-                                  Math.abs(gexStabCfg.netGexPct - preset.cfg.netGexPct) < 0.05 &&
-                                  gexStabCfg.softRefreshSec === preset.cfg.softRefreshSec;
-                                return (
-                                  <button
-                                    key={preset.label}
-                                    type="button"
-                                    onClick={() => {
-                                      setGexStabCfg(preset.cfg);
-                                      void saveGexStability(preset.cfg);
-                                    }}
-                                    className={`px-1.5 py-0.5 rounded border text-[9.5px] transition-colors ${
-                                      isActive
-                                        ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200 font-semibold'
-                                        : 'border-[#1e2736] bg-[#111621] text-slate-300 hover:text-white hover:border-emerald-500/60'
-                                    }`}
-                                  >
-                                    {preset.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400 px-1 py-0.5 rounded bg-[#111621] border border-[#1e2736]">
-                            <span>Wall updates in view</span>
-                            <span className="text-emerald-300 font-semibold">
-                              {gexStepStats.steps} step{gexStepStats.steps === 1 ? '' : 's'} / {gexStepStats.total} bars
-                            </span>
-                          </div>
-
-                          {(() => {
-                            const refSpot = liveSpot > 0 ? liveSpot : activeCandles[activeCandles.length - 1]?.c || 0;
-                            const fmtPts = (pct: number) =>
-                              pct === 0
-                                ? 'Live (no gate)'
-                                : refSpot > 0
-                                  ? `~${((refSpot * pct) / 100).toFixed(refSpot < 100 ? 2 : 1)} pts`
-                                  : `${pct}%`;
-                            return (
-                              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Spot Move (%) · <span className="text-sky-400">{fmtPts(gexStabCfg.spotPct)}</span></span>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    max={5}
-                                    step={0.01}
-                                    value={gexStabCfg.spotPct}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, spotPct: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Wall / Flip (%) · <span className="text-sky-400">{fmtPts(gexStabCfg.wallPct)}</span></span>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    max={5}
-                                    step={0.01}
-                                    value={gexStabCfg.wallPct}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, wallPct: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Net GEX Shift (%)</span>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    max={100}
-                                    step={0.5}
-                                    value={gexStabCfg.netGexPct}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, netGexPct: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Check Cadence (s)</span>
-                                  <input
-                                    type="number"
-                                    min={0.5}
-                                    max={30}
-                                    step={0.5}
-                                    value={gexStabCfg.checkIntervalSec}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, checkIntervalSec: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Drift Catch-Up (s)</span>
-                                  <input
-                                    type="number"
-                                    min={5}
-                                    max={900}
-                                    step={5}
-                                    value={gexStabCfg.softRefreshSec}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softRefreshSec: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Drift Spot (%) · <span className="text-emerald-400">{fmtPts(gexStabCfg.softSpotPct)}</span></span>
-                                  <input
-                                    type="number"
-                                    min={0.005}
-                                    max={5}
-                                    step={0.005}
-                                    value={gexStabCfg.softSpotPct}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softSpotPct: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Drift Wall (%) · <span className="text-emerald-400">{fmtPts(gexStabCfg.softWallPct)}</span></span>
-                                  <input
-                                    type="number"
-                                    min={0.005}
-                                    max={5}
-                                    step={0.005}
-                                    value={gexStabCfg.softWallPct}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softWallPct: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                                <label className="space-y-0.5">
-                                  <span className="text-slate-400">Drift Net GEX (%)</span>
-                                  <input
-                                    type="number"
-                                    min={0.1}
-                                    max={50}
-                                    step={0.25}
-                                    value={gexStabCfg.softNetGexPct}
-                                    onChange={(e) => setGexStabCfg((p) => ({ ...p, softNetGexPct: Number(e.target.value) }))}
-                                    className="w-full px-1.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-slate-200 font-mono"
-                                  />
-                                </label>
-                              </div>
-                            );
-                          })()}
-
-                          <div className="flex items-center justify-between gap-2 pt-0.5">
-                            <span className="text-[9.5px] font-mono text-emerald-400 truncate">
-                              {gexStabNote || 'Persists on server'}
-                            </span>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={gexStabBusy}
-                                onClick={() => void saveGexStability({ reset: true })}
-                                className="px-2 py-0.5 rounded border border-[#1e2736] bg-[#111621] text-[10px] text-slate-300 hover:text-white disabled:opacity-50"
+                            <label className="space-y-0.5">
+                              <span className="block text-[9px] text-slate-400">Source</span>
+                              <select
+                                value={line.source}
+                                onChange={(e) =>
+                                  setEmaCfg((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((l, i) =>
+                                      i === idx ? { ...l, source: e.target.value as PriceSource } : l,
+                                    ),
+                                  }))
+                                }
+                                className="w-full px-1 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100"
                               >
-                                Reset
-                              </button>
-                              <button
-                                type="button"
-                                disabled={gexStabBusy}
-                                onClick={() => void saveGexStability(gexStabCfg)}
-                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold disabled:opacity-50"
+                                <option value="close">Close</option>
+                                <option value="open">Open</option>
+                                <option value="high">High</option>
+                                <option value="low">Low</option>
+                                <option value="hl2">HL2</option>
+                                <option value="hlc3">HLC3</option>
+                                <option value="ohlc4">OHLC4</option>
+                              </select>
+                            </label>
+                            <label className="space-y-0.5">
+                              <span className="block text-[9px] text-slate-400">Width</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={4}
+                                step={0.25}
+                                value={line.lineWidth}
+                                onChange={(e) =>
+                                  setEmaCfg((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((l, i) =>
+                                      i === idx ? { ...l, lineWidth: Math.max(1, Math.min(4, Number(e.target.value) || 1.5)) } : l,
+                                    ),
+                                  }))
+                                }
+                                className="w-full px-1.5 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100 text-right"
+                              />
+                            </label>
+                            <label className="space-y-0.5">
+                              <span className="block text-[9px] text-slate-400">Style</span>
+                              <select
+                                value={line.lineStyle}
+                                onChange={(e) =>
+                                  setEmaCfg((p) => ({
+                                    ...p,
+                                    lines: p.lines.map((l, i) =>
+                                      i === idx ? { ...l, lineStyle: e.target.value === 'dashed' ? 'dashed' : 'solid' } : l,
+                                    ),
+                                  }))
+                                }
+                                className="w-full px-1 py-0.5 rounded border border-[#1e2736] bg-[#151b26] text-slate-100"
                               >
-                                {gexStabBusy ? 'Saving...' : 'Save'}
-                              </button>
-                            </div>
+                                <option value="solid">Solid</option>
+                                <option value="dashed">Dash</option>
+                              </select>
+                            </label>
                           </div>
                         </div>
-                      </div>
-
-                      {/* Live Levels Readout (strictly mirrors active butterfly wing(s)) */}
-                      {activeDailyCard || active15mCard ? (
-                        <div className={`grid gap-2 ${activeDailyCard && active15mCard ? 'grid-cols-2' : 'grid-cols-1'}`}>
-                          {activeDailyCard && (
-                            <div className="p-2 rounded border border-[#1e2736] bg-[#0c1018] space-y-1 text-[10px]">
-                              <div className="text-amber-300 font-semibold">DAILY OI</div>
-                              {effectiveGexDaily && (
-                                <>
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-400">CW/PW</span>
-                                    <span className="text-slate-100">{st.cw ? fmtAxisPrice(st.cw) : '—'} / {st.pw ? fmtAxisPrice(st.pw) : '—'}</span>
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-400">Flip</span>
-                                    <span className="text-amber-300">{st.flip ? fmtAxisPrice(st.flip) : '—'}</span>
-                                  </div>
-                                </>
-                              )}
-                              {effectiveDexDaily && (
-                                <div className="flex justify-between">
-                                  <span className="text-slate-400">+D / -D</span>
-                                  <span className="text-sky-300">
-                                    {stDexPos ? fmtAxisPrice(stDexPos.nq_strike) : '—'} / {stDexNeg ? fmtAxisPrice(stDexNeg.nq_strike) : '—'}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                          {active15mCard && (
-                            <div className="p-2 rounded border border-[#1e2736] bg-[#0c1018] space-y-1 text-[10px]">
-                              <div className="text-emerald-300 font-semibold">15M DELAYED</div>
-                              {effectiveGex15m && (
-                                <>
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-400">CW/PW</span>
-                                    <span className="text-slate-100">{dl.cw ? fmtAxisPrice(dl.cw) : '—'} / {dl.pw ? fmtAxisPrice(dl.pw) : '—'}</span>
-                                  </div>
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-400">Flip</span>
-                                    <span className="text-emerald-300">{dl.flip ? fmtAxisPrice(dl.flip) : '—'}</span>
-                                  </div>
-                                </>
-                              )}
-                              {effectiveDex15m && (
-                                <div className="flex justify-between">
-                                  <span className="text-slate-400">+D / -D</span>
-                                  <span className="text-sky-300">
-                                    {dlDexPos ? fmtAxisPrice(dlDexPos.nq_strike) : '—'} / {dlDexNeg ? fmtAxisPrice(dlDexNeg.nq_strike) : '—'}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="p-2 rounded border border-[#1e2736] bg-[#0c1018] text-[10px] text-slate-400 text-center">
-                          No active butterfly cloud selected. Pick a wing above to show live levels.
-                        </div>
-                      )}
-
-                      {zoneRows.length > 0 && (
-                        <div className="max-h-32 overflow-y-auto border border-[#1e2736] rounded bg-[#0b0e14] divide-y divide-[#1a2232]">
-                          {zoneRows.map((z) => (
-                            <div key={`${z.zType}-${z.strike}-${z.tag}`} className="px-2 py-1 flex items-center justify-between gap-2 text-[10px]">
-                              <div className="min-w-0 flex items-center gap-1.5">
-                                <span className={z.zType === 'GEX' ? (z.gex >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold') : 'text-sky-400 font-semibold'}>
-                                  {z.zType}
-                                </span>
-                                <span className="text-slate-100 font-semibold">{fmtAxisPrice(z.strike)}</span>
-                              </div>
-                              <span className="text-slate-200">{fmtCompactMoney(z.zType === 'DEX' ? z.dex : z.gex)}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="pt-1 border-t border-[#1e2736] flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setGexVisible(true);
-                            setShowGexDeltaCol(true);
-                            setShowGexLevelLines(true);
-                            setShowWallLines(true);
-                            setGexLevelFilter({
-                              showCw: true,
-                              showPw: true,
-                              showFlip: true,
-                              showGexPos: true,
-                              showGexNeg: true,
-                              showDexPos: true,
-                              showDexNeg: true,
-                              ranks: [1, 2, 3, 4, 5, 6, 7],
-                              hiddenStrikes: [],
-                            });
-                            handleButterflyPairChange(['15m_gex', '15m_dex', 'volume_delta']);
-                          }}
-                          className="px-2.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-[10px] text-slate-300 hover:text-white hover:border-slate-500 transition-colors"
-                        >
-                          Reset GEX/DEX Defaults
-                        </button>
-                      </div>
+                      ))}
                     </div>
-                  );
-                })()}
+                    {emaCfg.lines.length < 4 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEmaCfg((p) => ({
+                            ...p,
+                            lines: [
+                              ...p.lines,
+                              {
+                                id: `ema_${Date.now()}`,
+                                enabled: true,
+                                period: 200,
+                                source: 'close',
+                                color: '#22c55e',
+                                lineWidth: 1.75,
+                                lineStyle: 'solid',
+                              },
+                            ],
+                          }))
+                        }
+                        className="w-full py-1.5 rounded border border-dashed border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 font-semibold"
+                      >
+                        + Add EMA Line (max 4)
+                      </button>
+                    )}
+                  </div>
+                )}
 
-                {/* Right-Edge Resting DOM Depth Settings */}
+                {/* RSI Settings (Full Customization) */}
+                {indicatorsTab === 'rsi' && (
+                  <div className="space-y-3 font-mono text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-violet-300">RSI Oscillator Sub-Pane</span>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={rsiCfg.enabled}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, enabled: e.target.checked }))}
+                          className="accent-violet-500"
+                        />
+                        <span>Enabled</span>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Length</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={100}
+                          value={rsiCfg.period}
+                          onChange={(e) =>
+                            setRsiCfg((p) => ({ ...p, period: Math.max(2, Math.min(100, Number(e.target.value) || 14)) }))
+                          }
+                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Source</span>
+                        <select
+                          value={rsiCfg.source}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, source: e.target.value as PriceSource }))}
+                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100"
+                        >
+                          <option value="close">Close</option>
+                          <option value="open">Open</option>
+                          <option value="high">High</option>
+                          <option value="low">Low</option>
+                          <option value="hl2">HL2</option>
+                          <option value="hlc3">HLC3</option>
+                          <option value="ohlc4">OHLC4</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Overbought</span>
+                        <input
+                          type="number"
+                          min={55}
+                          max={95}
+                          value={rsiCfg.ob}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, ob: Math.max(55, Math.min(95, Number(e.target.value) || 70)) }))}
+                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Oversold</span>
+                        <input
+                          type="number"
+                          min={5}
+                          max={45}
+                          value={rsiCfg.os}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, os: Math.max(5, Math.min(45, Number(e.target.value) || 30)) }))}
+                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">RSI Color</span>
+                        <input
+                          type="color"
+                          value={rsiCfg.lineColor}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, lineColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">OB Color</span>
+                        <input
+                          type="color"
+                          value={rsiCfg.obColor}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, obColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">OS Color</span>
+                        <input
+                          type="color"
+                          value={rsiCfg.osColor}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, osColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Line Width ({rsiCfg.lineWidth.toFixed(2)})</span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={4}
+                          step={0.25}
+                          value={rsiCfg.lineWidth}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, lineWidth: Number(e.target.value) }))}
+                          className="w-full accent-violet-500"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Pane Height ({rsiCfg.paneHeight}px)</span>
+                        <input
+                          type="range"
+                          min={52}
+                          max={180}
+                          step={4}
+                          value={rsiCfg.paneHeight}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, paneHeight: Number(e.target.value) }))}
+                          className="w-full accent-violet-500"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                        <span>Shaded Band</span>
+                        <input
+                          type="checkbox"
+                          checked={rsiCfg.showBandFill}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, showBandFill: e.target.checked }))}
+                          className="accent-violet-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                        <span>50 Midline</span>
+                        <input
+                          type="checkbox"
+                          checked={rsiCfg.showMidline}
+                          onChange={(e) => setRsiCfg((p) => ({ ...p, showMidline: e.target.checked }))}
+                          className="accent-violet-500"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {/* CVD Sub-Pane Settings (Full Customization) */}
+                {indicatorsTab === 'cvd' && (
+                  <div className="space-y-3 font-mono text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-teal-300">CVD &amp; Delta Histogram</span>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={showCvdPane}
+                          onChange={(e) => setShowCvdPane(e.target.checked)}
+                          className="accent-teal-500"
+                        />
+                        <span>Enabled</span>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">CVD Line</span>
+                        <input
+                          type="color"
+                          value={cvdCfg.lineColor}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, lineColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">+ Bar Δ</span>
+                        <input
+                          type="color"
+                          value={cvdCfg.posBarColor}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, posBarColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">- Bar Δ</span>
+                        <input
+                          type="color"
+                          value={cvdCfg.negBarColor}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, negBarColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Line Width ({cvdCfg.lineWidth.toFixed(2)})</span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={4}
+                          step={0.25}
+                          value={cvdCfg.lineWidth}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, lineWidth: Number(e.target.value) }))}
+                          className="w-full accent-teal-500"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Pane Height ({cvdCfg.paneHeight}px)</span>
+                        <input
+                          type="range"
+                          min={56}
+                          max={180}
+                          step={4}
+                          value={cvdCfg.paneHeight}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, paneHeight: Number(e.target.value) }))}
+                          className="w-full accent-teal-500"
+                        />
+                      </label>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                        <span>Visible on Chart</span>
+                        <input
+                          type="checkbox"
+                          checked={cvdVisible}
+                          onChange={(e) => setCvdVisible(e.target.checked)}
+                          className="accent-teal-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                        <span>Per-Bar Delta Histogram</span>
+                        <input
+                          type="checkbox"
+                          checked={cvdCfg.showHistogram}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, showHistogram: e.target.checked }))}
+                          className="accent-teal-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                        <span>Auto Divergence Markers (DIV↑/↓)</span>
+                        <input
+                          type="checkbox"
+                          checked={cvdCfg.showDivergence}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, showDivergence: e.target.checked }))}
+                          className="accent-teal-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
+                        <span>Zero Baseline</span>
+                        <input
+                          type="checkbox"
+                          checked={cvdCfg.showZeroLine}
+                          onChange={(e) => setCvdCfg((p) => ({ ...p, showZeroLine: e.target.checked }))}
+                          className="accent-teal-500"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {/* Right-Edge Resting DOM Depth Settings (Full Customization) */}
                 {indicatorsTab === 'dom' && (
                   <div className="space-y-3 font-mono text-[11px]">
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-cyan-300">Right-Edge Resting DOM Orders</span>
+                      <span className="font-semibold text-cyan-300">DOM Resting Orders</span>
                       <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
                         <input
                           type="checkbox"
@@ -13691,9 +12390,6 @@ export function OrderflowFootprintChart({
                         <span>Enabled</span>
                       </label>
                     </div>
-                    <p className="text-[10px] text-slate-400 leading-relaxed font-sans">
-                      Green resting buyers and red resting sellers render flush left of the price axis, sized proportionally to their exact resting order sizes and swept smoothly as price trades through levels. Orders at or above threshold highlight with numeric size labels at the bar tip.
-                    </p>
                     <div className="grid grid-cols-2 gap-2">
                       <label className="space-y-1">
                         <span className="block text-[10px] text-slate-400">Levels Per Side (10–200)</span>
@@ -13751,6 +12447,53 @@ export function OrderflowFootprintChart({
                         />
                       </label>
                     </div>
+                    <div className="grid grid-cols-3 gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Bid Color</span>
+                        <input
+                          type="color"
+                          value={domCfg.bidColor ?? '#22c55e'}
+                          onChange={(e) => setDomCfg((p) => ({ ...p, bidColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Ask Color</span>
+                        <input
+                          type="color"
+                          value={domCfg.askColor ?? '#ef4444'}
+                          onChange={(e) => setDomCfg((p) => ({ ...p, askColor: e.target.value }))}
+                          className="w-full h-6 bg-transparent border-0 cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] text-slate-400">Bar H ({(domCfg.barHeightPx ?? 2.6).toFixed(1)})</span>
+                        <input
+                          type="range"
+                          min={1.2}
+                          max={6}
+                          step={0.2}
+                          value={domCfg.barHeightPx ?? 2.6}
+                          onChange={(e) => setDomCfg((p) => ({ ...p, barHeightPx: Number(e.target.value) }))}
+                          className="w-full accent-cyan-500 mt-1"
+                        />
+                      </label>
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="flex justify-between text-[10px] text-slate-400">
+                        <span>Opacity</span>
+                        <span>{Math.round((domCfg.opacity ?? 0.9) * 100)}%</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.25}
+                        max={1}
+                        step={0.05}
+                        value={domCfg.opacity ?? 0.9}
+                        onChange={(e) => setDomCfg((p) => ({ ...p, opacity: Number(e.target.value) }))}
+                        className="w-full accent-cyan-500"
+                      />
+                    </label>
                     <div className="flex flex-wrap items-center gap-1 pt-1">
                       {[30, 60, 120, 200].map((lv) => (
                         <button
@@ -13791,206 +12534,16 @@ export function OrderflowFootprintChart({
                           className="accent-cyan-500"
                         />
                       </label>
-                    </div>
-                  </div>
-                )}
-
-                {/* CVD Sub-Pane Settings */}
-                {indicatorsTab === 'cvd' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-teal-300">CVD &amp; Delta Histogram Sub-Pane</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
+                      <label className="flex items-center justify-between cursor-pointer text-slate-200">
+                        <span>Best Bid / Ask Spread Lines</span>
                         <input
                           type="checkbox"
-                          checked={showCvdPane}
-                          onChange={(e) => setShowCvdPane(e.target.checked)}
-                          className="accent-teal-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                      <span>Visible on Chart</span>
-                      <input
-                        type="checkbox"
-                        checked={cvdVisible}
-                        onChange={(e) => setCvdVisible(e.target.checked)}
-                        className="accent-teal-500"
-                      />
-                    </label>
-                  </div>
-                )}
-
-                {/* RSI Settings */}
-                {indicatorsTab === 'rsi' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-violet-300">RSI Oscillator HUD</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={rsiCfg.enabled}
-                          onChange={(e) => setRsiCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-violet-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Length</span>
-                        <input
-                          type="number"
-                          min={2}
-                          max={100}
-                          value={rsiCfg.period}
-                          onChange={(e) =>
-                            setRsiCfg((p) => ({ ...p, period: Math.max(2, Math.min(100, Number(e.target.value) || 14)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Overbought</span>
-                        <input
-                          type="number"
-                          min={55}
-                          max={95}
-                          value={rsiCfg.ob}
-                          onChange={(e) => setRsiCfg((p) => ({ ...p, ob: Number(e.target.value) || 70 }))}
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Oversold</span>
-                        <input
-                          type="number"
-                          min={5}
-                          max={45}
-                          value={rsiCfg.os}
-                          onChange={(e) => setRsiCfg((p) => ({ ...p, os: Number(e.target.value) || 30 }))}
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
+                          checked={domCfg.showSpreadLines !== false}
+                          onChange={(e) => setDomCfg((p) => ({ ...p, showSpreadLines: e.target.checked }))}
+                          className="accent-cyan-500"
                         />
                       </label>
                     </div>
-                  </div>
-                )}
-
-                {/* Bubbles Indicator Settings */}
-                {indicatorsTab === 'bubbles' && (
-                  <div className="space-y-3 font-mono text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-emerald-300">Absorption &amp; Exhaustion Bubbles</span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={bubblesCfg.enabled}
-                          onChange={(e) => setBubblesCfg((p) => ({ ...p, enabled: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                        <span>Enabled</span>
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                        <span>Absorption</span>
-                        <input
-                          type="checkbox"
-                          checked={bubblesCfg.showAbsorption}
-                          onChange={(e) => setBubblesCfg((p) => ({ ...p, showAbsorption: e.target.checked }))}
-                          className="accent-emerald-500"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between p-2 rounded border border-[#1e2736] bg-[#0c1018] cursor-pointer text-slate-200">
-                        <span>Exhaustion</span>
-                        <input
-                          type="checkbox"
-                          checked={bubblesCfg.showExhaustion}
-                          onChange={(e) => setBubblesCfg((p) => ({ ...p, showExhaustion: e.target.checked }))}
-                          className="accent-amber-500"
-                        />
-                      </label>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 p-2 rounded border border-[#1e2736] bg-[#0c1018]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Bull Color</span>
-                        <input
-                          type="color"
-                          value={bubblesCfg.bullColor}
-                          onChange={(e) => setBubblesCfg((p) => ({ ...p, bullColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
-                        <span>Bear Color</span>
-                        <input
-                          type="color"
-                          value={bubblesCfg.bearColor}
-                          onChange={(e) => setBubblesCfg((p) => ({ ...p, bearColor: e.target.value }))}
-                          className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                        />
-                      </label>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Min Lots Threshold</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={1000}
-                          value={bubblesCfg.minLots}
-                          onChange={(e) =>
-                            setBubblesCfg((p) => ({ ...p, minLots: Math.max(1, Math.min(1000, Number(e.target.value) || 15)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                      <label className="space-y-1">
-                        <span className="block text-[10px] text-slate-400">Exhaustion Ratio</span>
-                        <input
-                          type="number"
-                          min={1.1}
-                          max={5}
-                          step={0.1}
-                          value={bubblesCfg.volRatio}
-                          onChange={(e) =>
-                            setBubblesCfg((p) => ({ ...p, volRatio: Math.max(1.1, Math.min(5, Number(e.target.value) || 1.5)) }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-[#1e2736] bg-[#0b0e14] text-slate-100 text-right"
-                        />
-                      </label>
-                    </div>
-                    <label className="block space-y-1">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>Bubble Size Scale</span>
-                        <span className="text-slate-200">{bubblesCfg.sizeScale.toFixed(1)}x</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.5}
-                        max={2.2}
-                        step={0.1}
-                        value={bubblesCfg.sizeScale}
-                        onChange={(e) => setBubblesCfg((p) => ({ ...p, sizeScale: Number(e.target.value) }))}
-                        className="w-full accent-emerald-500"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>Opacity</span>
-                        <span className="text-slate-200">{Math.round(bubblesCfg.opacity * 100)}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.2}
-                        max={1}
-                        step={0.05}
-                        value={bubblesCfg.opacity}
-                        onChange={(e) => setBubblesCfg((p) => ({ ...p, opacity: Number(e.target.value) }))}
-                        className="w-full accent-emerald-500"
-                      />
-                    </label>
                   </div>
                 )}
 
@@ -14462,9 +13015,9 @@ export function OrderflowFootprintChart({
             </button>
           </div>
 
-          {/* ET / UTC / LOC Timezone Toggle */}
+          {/* ET / UTC Timezone Toggle */}
           <div className="inline-flex items-center rounded border border-[#1e2736] bg-[#151b26] overflow-hidden" title="Switch Chart Timezone (Primary: New York ET)">
-            {(['ET', 'UTC', 'LOC'] as const).map((tz, i) => (
+            {(['ET', 'UTC'] as const).map((tz, i) => (
               <button
                 key={tz}
                 type="button"
@@ -14811,111 +13364,21 @@ export function OrderflowFootprintChart({
                       onRemove: () => setVwapCfg((p) => ({ ...p, enabled: false })),
                     }
                   : null,
-                hvnCfg.enabled
+                emaCfg.enabled
                   ? {
-                      id: 'hvn' as const,
-                      label: `HVN(${hvnCfg.minImbalancePct}%)`,
-                      value: computedHvnZones.length > 0 ? `${computedHvnZones.length} zones` : '0 zones',
-                      visible: hvnCfg.visible,
-                      colorClass: 'text-emerald-300',
-                      onEye: () => setHvnCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setHvnCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                simpleTpoCfg.enabled
-                  ? {
-                      id: 'tpo' as const,
-                      label: `TPO(${simpleTpoCfg.blockMinutes}m)`,
-                      value:
-                        computedSimpleTpo.length > 0
-                          ? `POC ${fmtAxisPrice(computedSimpleTpo[computedSimpleTpo.length - 1].pocPrice)}`
-                          : '—',
-                      visible: simpleTpoCfg.visible,
-                      colorClass: 'text-violet-300',
-                      onEye: () => setSimpleTpoCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setSimpleTpoCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                deltaFlipCfg.enabled
-                  ? {
-                      id: 'delta_flip' as const,
-                      label: `Δ Flip(≥${deltaFlipCfg.minDeltaMag})`,
-                      value: `${computedDeltaFlips.length} sig`,
-                      visible: deltaFlipCfg.visible,
-                      colorClass: 'text-emerald-300',
-                      onEye: () => setDeltaFlipCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setDeltaFlipCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                poorHlCfg.enabled
-                  ? {
-                      id: 'poor_hl' as const,
-                      label: 'Poor H/L',
-                      value: `${computedPoorHl.length} lvl`,
-                      visible: poorHlCfg.visible,
+                      id: 'ema' as const,
+                      label: `EMA(${emaCfg.lines.filter((l) => l.enabled).map((l) => l.period).join('/') || '—'})`,
+                      value: (() => {
+                        const first = fullIndicators.emas[0];
+                        if (!first || !first.values.length) return '—';
+                        const idx = relHoveredIdx >= 0 && relHoveredIdx < first.values.length ? relHoveredIdx : first.values.length - 1;
+                        return Number.isFinite(first.values[idx]) ? fmtAxisPrice(first.values[idx]) : '—';
+                      })(),
+                      visible: emaCfg.visible,
                       colorClass: 'text-amber-300',
-                      onEye: () => setPoorHlCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setPoorHlCfg((p) => ({ ...p, enabled: false })),
+                      onEye: () => setEmaCfg((p) => ({ ...p, visible: !p.visible })),
+                      onRemove: () => setEmaCfg((p) => ({ ...p, enabled: false })),
                     }
-                  : null,
-                orbCfg.enabled
-                  ? {
-                      id: 'orb' as const,
-                      label: `ORB(${orbCfg.durationMins}m)`,
-                      value: `${computedOrbBoxes.length} box`,
-                      visible: orbCfg.visible,
-                      colorClass: 'text-sky-300',
-                      onEye: () => setOrbCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setOrbCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                sessionLevelsCfg.enabled
-                  ? {
-                      id: 'levels' as const,
-                      label: 'Key Levels',
-                      value: computedSessionLevels.summaryText,
-                      visible: sessionLevelsCfg.visible,
-                      colorClass: 'text-yellow-300',
-                      onEye: () => setSessionLevelsCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setSessionLevelsCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                gexVisible
-                  ? (() => {
-                      let legendVal: number | null = liveGexContext.netGex;
-                      if (hasButterflySync && activeButterflyPair) {
-                        const firstActive =
-                          activeButterflyPair.find((s) => s !== 'none' && s !== 'volume_delta') ?? null;
-                        if (!firstActive) {
-                          legendVal = null;
-                        } else if (firstActive === 'daily_gex') {
-                          legendVal = liveGexContext.allStaticWalls.cw !== null || liveGexContext.allStaticRows.length > 0
-                            ? (premarketStatic?.net_gex ?? liveGexContext.allStaticRows.reduce((s, r) => s + r.gex, 0))
-                            : null;
-                        } else if (firstActive === 'daily_dex') {
-                          legendVal = liveGexContext.allStaticRows.length > 0
-                            ? (premarketStatic?.net_dex ?? liveGexContext.allStaticRows.reduce((s, r) => s + r.dex, 0))
-                            : null;
-                        } else if (firstActive === '15m_dex') {
-                          legendVal = liveGexContext.allDelayedRows.length > 0
-                            ? liveGexContext.allDelayedRows.reduce((s, r) => s + r.dex, 0)
-                            : null;
-                        } else {
-                          legendVal = liveGexContext.allDelayedRows.length > 0
-                            ? liveGexContext.allDelayedRows.reduce((s, r) => s + r.gex, 0)
-                            : null;
-                        }
-                      }
-                      return {
-                        id: 'gex' as const,
-                        label: activeGexLegendMeta.shortLabel,
-                        value: legendVal !== null && Number.isFinite(legendVal) ? fmtCompactMoney(legendVal) : '—',
-                        visible: gexVisible,
-                        colorClass: legendVal !== null && legendVal < 0 ? 'text-rose-300' : 'text-emerald-300',
-                        onEye: () => setGexVisible((v) => !v),
-                        onRemove: () => setGexVisible(false),
-                      };
-                    })()
                   : null,
                 showDomCol && domCfg.enabled
                   ? {
@@ -14951,17 +13414,6 @@ export function OrderflowFootprintChart({
                       colorClass: 'text-violet-300',
                       onEye: () => setRsiCfg((p) => ({ ...p, visible: !p.visible })),
                       onRemove: () => setRsiCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                bubblesCfg.enabled
-                  ? {
-                      id: 'bubbles' as const,
-                      label: `Bubbles(≥${bubblesCfg.minLots})`,
-                      value: `${bubblesCfg.sizeScale.toFixed(1)}x`,
-                      visible: bubblesCfg.visible,
-                      colorClass: 'text-emerald-300',
-                      onEye: () => setBubblesCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setBubblesCfg((p) => ({ ...p, enabled: false })),
                     }
                   : null,
               ] as const;

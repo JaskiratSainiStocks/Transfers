@@ -12,7 +12,6 @@ import { formatZoneStamp } from './chart/chartTimeAndSession';
 import { CrossProxyBasisChart } from './CrossProxyBasisChart';
 import { GexHeatmap3D } from './GexHeatmap3D';
 import { GexProfileChart } from './GexProfileChart';
-import { GexMigrationTracker } from './GexAnalyticsPanels';
 import { HistoricalGexPanel } from './HistoricalGexPanel';
 import { OptionsChainMatrix } from './OptionsChainMatrix';
 import { VixCorrelationChart } from './VixCorrelationChart';
@@ -67,7 +66,6 @@ export function GreeksWorkspace({
   const [showGammaMatrix, setShowGammaMatrix] = useState<boolean>(true);
   const [showGreekProfile, setShowGreekProfile] = useState<boolean>(true);
   const [showHistGex, setShowHistGex] = useState<boolean>(false);
-  const [showMigration, setShowMigration] = useState<boolean>(true);
   const [showBasisTracker, setShowBasisTracker] = useState<boolean>(true);
   const [showVixCorr, setShowVixCorr] = useState<boolean>(false);
   const [showChain, setShowChain] = useState<boolean>(false);
@@ -343,7 +341,6 @@ export function GreeksWorkspace({
                 { label: '3D GEX Heatmap', active: show3dHeatmap, toggle: () => setShow3dHeatmap((v) => !v) },
                 { label: 'GEX · DEX Clouds', active: showGreekProfile, toggle: () => setShowGreekProfile((v) => !v) },
                 { label: 'Cross-Proxy Basis', active: showBasisTracker, toggle: () => setShowBasisTracker((v) => !v) },
-                { label: 'Wall Migration', active: showMigration, toggle: () => setShowMigration((v) => !v) },
                 { label: 'Historical GEX', active: showHistGex, toggle: () => setShowHistGex((v) => !v) },
                 { label: 'VIX Corr', active: showVixCorr, toggle: () => setShowVixCorr((v) => !v) },
                 { label: 'Options Chain', active: showChain, toggle: () => setShowChain((v) => !v) },
@@ -586,8 +583,6 @@ export function GreeksWorkspace({
           onCloudPrefsChange={onCloudPrefsChange}
         />
       )}
-
-      {showMigration && <GexMigrationTracker symbol={symbol} timezone={timezone} />}
 
       {showHistGex && (
         <HistoricalGexPanel
