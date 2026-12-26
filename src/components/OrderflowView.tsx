@@ -356,8 +356,13 @@ export function OrderflowView({
               }
             }
           } else if (incoming.length > 0) {
-            const prevTail = candlesRef.current[candlesRef.current.length - 1];
-            const nextMerged = mergeCandleSeries(candlesRef.current, incoming, 6000, timeframe, isDeepLoad);
+            const serverTailT = incoming[incoming.length - 1].t;
+            const pruneClosedTail = data.market_open === false && Number.isFinite(serverTailT);
+            const baseExisting = pruneClosedTail
+              ? candlesRef.current.filter((c) => c.t <= serverTailT)
+              : candlesRef.current;
+            const prevTail = baseExisting[baseExisting.length - 1];
+            const nextMerged = mergeCandleSeries(baseExisting, incoming, 6000, timeframe, isDeepLoad);
             // Re-apply latest live SSE spot ONLY while the market is open and spot is tightly aligned
             const curLiveSpot = liveSpotRef.current;
             if (isOpenNow && nextMerged.length > 0) {
@@ -366,8 +371,12 @@ export function OrderflowView({
                 timeframe === '1s' ? 2000 : timeframe === '5s' ? 3500 : timeframe === '15s' ? 5000 : 8000;
               const isTailActive = Date.now() <= tail.T + tfPadMs;
               const prevSameBar = prevTail && prevTail.t === tail.t ? prevTail : null;
-              let nextHi = isTailActive && prevSameBar ? Math.max(tail.h, prevSameBar.h) : tail.h;
-              let nextLo = isTailActive && prevSameBar ? Math.min(tail.l, prevSameBar.l) : tail.l;
+              const prevAligned =
+                Boolean(prevSameBar) &&
+                Math.abs(prevSameBar!.c - tail.c) / Math.max(tail.c, 1) < 0.0012;
+              const trustServerTail = tail.isExactFootprint && tail.v > 0;
+              let nextHi = isTailActive && prevAligned && !trustServerTail ? Math.max(tail.h, prevSameBar!.h) : tail.h;
+              let nextLo = isTailActive && prevAligned && !trustServerTail ? Math.min(tail.l, prevSameBar!.l) : tail.l;
               let nextClose = tail.c;
               if (
                 curLiveSpot > 0 &&
@@ -383,15 +392,21 @@ export function OrderflowView({
                 h: nextHi,
                 l: nextLo,
                 c: nextClose,
-                v: isTailActive && prevSameBar ? Math.max(tail.v, prevSameBar.v) : tail.v,
-                n: isTailActive && prevSameBar ? Math.max(tail.n || 0, prevSameBar.n || 0) : tail.n,
+                v: isTailActive && prevAligned && !trustServerTail ? Math.max(tail.v, prevSameBar!.v) : tail.v,
+                n: isTailActive && prevAligned && !trustServerTail ? Math.max(tail.n || 0, prevSameBar!.n || 0) : tail.n,
               };
             }
             setCandles(nextMerged);
             const nowMs = Date.now();
-            if (isDeepLoad || nowMs - lastIdbSaveRef.current > 1800) {
+            if (isDeepLoad || pruneClosedTail || nowMs - lastIdbSaveRef.current > 1800) {
               lastIdbSaveRef.current = nowMs;
-              const stored = await saveOrderflowCandlesToIdb(symbol, timeframe, incoming, isDeepLoad);
+              const stored = await saveOrderflowCandlesToIdb(
+                symbol,
+                timeframe,
+                incoming,
+                isDeepLoad,
+                pruneClosedTail ? serverTailT : undefined,
+              );
               if (activeKeyRef.current === reqKey) setLocalCachedCount(stored.length);
             }
           }
@@ -435,13 +450,15 @@ export function OrderflowView({
           const barsBack = Math.ceil((tailT - report.earliestGapEndTs) / stepMs) + 24;
           if (barsBack <= 240) {
             void fetchCandles(false, Math.max(64, barsBack));
-          } else if (!panUpgradeInFlightRef.current) {
-            // Repair older interior gap without hammering full history
+          } else if (!panUpgradeInFlightRef.current && !inFlightRef.current) {
+            // Repair older interior gap without hammering full history or polluting a switched symbol/timeframe
+            const reqKey = `${symbol}|${timeframe}|${bucketStep}|live`;
             panUpgradeInFlightRef.current = true;
             const repairUrl = `/api/orderflow/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&bucket=${bucketStep}&limit=64&focus=36&endTs=${report.earliestGapEndTs + stepMs * 4}`;
             void guardedFetch(repairUrl)
               .then((res) => (res && res.ok ? res.json() : null))
               .then((data) => {
+                if (activeKeyRef.current !== reqKey) return;
                 if (data && Array.isArray(data.candles) && data.candles.length > 0) {
                   setCandles((prev) => mergeCandleSeries(prev, data.candles, 6000, timeframe));
                 }
@@ -921,16 +938,6 @@ export function OrderflowView({
           const pwKey = effKeys.find((k) => k.kind === 'PUT_WALL');
           return (
             <div className="flex flex-wrap items-center gap-3.5 text-[11px] font-mono tabular-nums">
-              <span
-                title={correlatedGex.reasonSummary}
-                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border whitespace-nowrap ${
-                  correlatedGex.effectiveFeed === 'STATIC_PREMARKET'
-                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                    : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                }`}
-              >
-                {correlatedGex.feedBadge}
-              </span>
               <div className="flex items-center gap-1.5">
                 <span className="text-slate-500">Spot</span>
                 <span className="font-semibold text-sky-400">{fmtDynamicPrice(spotPrice)}</span>

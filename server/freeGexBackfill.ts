@@ -416,6 +416,97 @@ function finalizeDayFromStrikeBuckets(
   };
 }
 
+const remoteParquetCooldownMs = new Map<string, number>();
+let githubRawCooldownUntilMs = 0;
+
+function isTransientHttpError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(429|500|502|503|504|timeout|abort|econnreset|fetch failed|head failed)\b/i.test(msg);
+}
+
+function isGithubRawUrl(url: string): boolean {
+  return url.includes('raw.githubusercontent.com');
+}
+
+function isHostCoolingDown(url: string): boolean {
+  const now = Date.now();
+  if (isGithubRawUrl(url) && githubRawCooldownUntilMs > now) return true;
+  return (remoteParquetCooldownMs.get(url) ?? 0) > now;
+}
+
+function markRemoteCooldown(url: string, durationMs = 20 * 60_000) {
+  const until = Date.now() + durationMs;
+  remoteParquetCooldownMs.set(url, until);
+  if (isGithubRawUrl(url)) {
+    githubRawCooldownUntilMs = Math.max(githubRawCooldownUntilMs, until);
+  }
+}
+
+async function loadRemoteParquetBuffer(url: string, allowFullGetFallback = true) {
+  if (isHostCoolingDown(url)) return null;
+
+  const delays = [0, 600, 1500];
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt < delays.length; attempt++) {
+    if (delays[attempt] > 0) {
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+    try {
+      const rawFile = await asyncBufferFromUrl({ url });
+      remoteParquetCooldownMs.delete(url);
+      // Wrap per-chunk Range reads with retry + backoff so a single CDN 503 doesn't abort the entire year
+      return {
+        byteLength: rawFile.byteLength,
+        slice: async (start: number, end?: number) => {
+          const sliceDelays = [0, 500, 1200, 2400];
+          let sliceErr: unknown = null;
+          for (let sAttempt = 0; sAttempt < sliceDelays.length; sAttempt++) {
+            if (sliceDelays[sAttempt] > 0) {
+              await new Promise((r) => setTimeout(r, sliceDelays[sAttempt] + Math.floor(Math.random() * 200)));
+            }
+            try {
+              return await rawFile.slice(start, end);
+            } catch (err) {
+              sliceErr = err;
+              if (!isTransientHttpError(err)) throw err;
+            }
+          }
+          markRemoteCooldown(url);
+          throw sliceErr;
+        },
+      };
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientHttpError(err)) break;
+    }
+  }
+
+  if (allowFullGetFallback) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const ab = await res.arrayBuffer();
+        remoteParquetCooldownMs.delete(url);
+        return {
+          byteLength: ab.byteLength,
+          slice: (start: number, end?: number) => ab.slice(start, end),
+        };
+      }
+      lastErr = new Error(`GET ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  markRemoteCooldown(url);
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  throw new Error(msg);
+}
+
 /**
  * 1) anahatsingh-ui/options-dataset-hist (QQQ & SPY real daily option chain + OI parquet archive, 2008-2025)
  * Uses hyparquet HTTP Range reads picking ONLY the columns required to keep downloads fast & minimal.
@@ -429,11 +520,13 @@ async function backfillAnahatsinghParquetYear(
   fallbackRatio: number,
 ): Promise<number> {
   const manifestKey = `anahatsingh:${sym}:${year}`;
-  if (isSourceCompleted(manifestKey)) return 0;
+  if (isSourceCompleted(manifestKey) || etfCloseMap.size === 0) return 0;
 
   const url = `https://raw.githubusercontent.com/anahatsingh-ui/options-dataset-hist/main/${etfDir}/options_${year}.parquet`;
+  if (isHostCoolingDown(url)) return 0;
   try {
-    const file = await asyncBufferFromUrl({ url });
+    const file = await loadRemoteParquetBuffer(url, false);
+    if (!file) return 0;
     const rows = await parquetReadObjects({
       file,
       compressors,
@@ -507,7 +600,9 @@ async function backfillAnahatsinghParquetYear(
     console.log(`[FreeGexBackfill] ${sym} ${year} (${etfDir.toUpperCase()} parquet): stored ${built.length} trading days.`);
     return built.length;
   } catch (err) {
-    console.warn(`[FreeGexBackfill] Failed ${sym} ${year} parquet:`, err instanceof Error ? err.message : err);
+    if (!isTransientHttpError(err)) {
+      console.warn(`[FreeGexBackfill] Failed ${sym} ${year} parquet:`, err instanceof Error ? err.message : err);
+    }
     return 0;
   }
 }
@@ -515,8 +610,10 @@ async function backfillAnahatsinghParquetYear(
 async function fetchAnahatsinghUnderlyingCloseMap(etfDir: 'qqq' | 'spy'): Promise<Map<string, number>> {
   const map = new Map<string, number>();
   const url = `https://raw.githubusercontent.com/anahatsingh-ui/options-dataset-hist/main/${etfDir}/underlying_prices.parquet`;
+  if (isHostCoolingDown(url)) return map;
   try {
-    const file = await asyncBufferFromUrl({ url });
+    const file = await loadRemoteParquetBuffer(url, true);
+    if (!file) return map;
     const rows = await parquetReadObjects({
       file,
       compressors,
@@ -528,7 +625,9 @@ async function fetchAnahatsinghUnderlyingCloseMap(etfDir: 'qqq' | 'spy'): Promis
       if (d && Number.isFinite(c) && c > 0) map.set(d, c);
     }
   } catch (err) {
-    console.warn(`[FreeGexBackfill] Failed underlying_prices (${etfDir}):`, err instanceof Error ? err.message : err);
+    if (!isTransientHttpError(err)) {
+      console.warn(`[FreeGexBackfill] Failed underlying_prices (${etfDir}):`, err instanceof Error ? err.message : err);
+    }
   }
   return map;
 }
@@ -1200,9 +1299,13 @@ export function ensureHistoricalGexBackfill(
           backfillBullflowLatest('NQ', 'QQQ', futMap, fallbackRatio),
           backfillEunhoonSnapshots(futMap, new Map()),
         ]);
-        // Un-capped full QQQ real OI parquet archive: 2025 -> 2011 (15 years)
-        for (const yr of QQQ_PARQUET_YEARS) {
-          await backfillAnahatsinghParquetYear('NQ', 'qqq', yr, etfMap, futMap, fallbackRatio);
+        // Un-capped full QQQ real OI parquet archive: 2025 -> 2011 (15 years), paced to avoid GitHub CDN 503 throttling
+        if (etfMap.size > 0) {
+          for (const yr of QQQ_PARQUET_YEARS) {
+            if (githubRawCooldownUntilMs > Date.now()) break;
+            const added = await backfillAnahatsinghParquetYear('NQ', 'qqq', yr, etfMap, futMap, fallbackRatio);
+            if (added > 0) await new Promise((r) => setTimeout(r, 450));
+          }
         }
       } else if (sym === 'ES') {
         const [etfMap, futMap] = await Promise.all([
@@ -1217,9 +1320,13 @@ export function ensureHistoricalGexBackfill(
           backfillEunhoonSnapshots(new Map(), futMap),
           backfillDoltHubVolatilityAndGreeks('ES', 'SPY', futMap, fallbackRatio, '2026-01-01'),
         ]);
-        // Un-capped full SPY real OI parquet archive: 2025 -> 2008 (18 years)
-        for (const yr of SPY_PARQUET_YEARS) {
-          await backfillAnahatsinghParquetYear('ES', 'spy', yr, etfMap, futMap, fallbackRatio);
+        // Un-capped full SPY real OI parquet archive: 2025 -> 2008 (18 years), paced to avoid GitHub CDN 503 throttling
+        if (etfMap.size > 0) {
+          for (const yr of SPY_PARQUET_YEARS) {
+            if (githubRawCooldownUntilMs > Date.now()) break;
+            const added = await backfillAnahatsinghParquetYear('ES', 'spy', yr, etfMap, futMap, fallbackRatio);
+            if (added > 0) await new Promise((r) => setTimeout(r, 450));
+          }
         }
       } else if (sym === 'GC') {
         const futMap = await fetchYahooDailyCloseMap('GC=F');

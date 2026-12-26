@@ -476,15 +476,28 @@ export function GexProfileChart({
   );
 
   const panel0Items = useMemo(() => {
-    if (!activePair || activePair[0] === 'none') return [];
-    const meta = getButterflyCloudMeta(activePair[0]);
+    const id = activePair?.[0];
+    if (!id || id === 'none' || id === 'volume_delta') return [];
+    const meta = getButterflyCloudMeta(id);
+    if (meta.metric === 'vp_delta') return [];
     const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
     return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
   }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
 
   const panel1Items = useMemo(() => {
-    if (!activePair || activePair[1] === 'none') return [];
-    const meta = getButterflyCloudMeta(activePair[1]);
+    const id = activePair?.[1];
+    if (!id || id === 'none' || id === 'volume_delta') return [];
+    const meta = getButterflyCloudMeta(id);
+    if (meta.metric === 'vp_delta') return [];
+    const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
+    return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
+  }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
+
+  const panel2Items = useMemo(() => {
+    const id = activePair?.[2];
+    if (!id || id === 'none' || id === 'volume_delta') return [];
+    const meta = getButterflyCloudMeta(id);
+    if (meta.metric === 'vp_delta') return [];
     const feed = meta.feed === 'daily' ? resolvedStatic : resolvedDelayed;
     return buildButterflyItems(feed, meta.metric, maxRows, nqSpot, chain, underlyingSpot);
   }, [activePair, resolvedStatic, resolvedDelayed, maxRows, nqSpot, chain, underlyingSpot]);
@@ -498,15 +511,19 @@ export function GexProfileChart({
     );
   }
 
-  const slot0 = activePair && activePair[0] !== 'none' ? activePair[0] : null;
-  const slot1 = activePair && activePair[1] !== 'none' ? activePair[1] : null;
-  const meta0 = slot0 ? getButterflyCloudMeta(slot0) : null;
-  const meta1 = slot1 ? getButterflyCloudMeta(slot1) : null;
+  const slot0 = activePair && activePair[0] !== 'none' && activePair[0] !== 'volume_delta' ? activePair[0] : null;
+  const slot1 = activePair && activePair[1] !== 'none' && activePair[1] !== 'volume_delta' ? activePair[1] : null;
+  const slot2 = activePair && activePair[2] !== 'none' && activePair[2] !== 'volume_delta' ? activePair[2] : null;
+  const activePanels = [
+    slot0 ? { slot: slot0, meta: getButterflyCloudMeta(slot0), items: panel0Items } : null,
+    slot1 ? { slot: slot1, meta: getButterflyCloudMeta(slot1), items: panel1Items } : null,
+    slot2 ? { slot: slot2, meta: getButterflyCloudMeta(slot2), items: panel2Items } : null,
+  ].filter((x): x is NonNullable<typeof x> => Boolean(x));
   const hasSurface = (delayedData?.surface?.length || staticData?.surface?.length || surface.length) > 0;
 
   return (
     <div className="dc-panel overflow-hidden">
-      {/* Top Toolbar: always displays exactly 2 selected clouds */}
+      {/* Top Toolbar: always displays user-selected butterfly clouds */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[var(--dc-border)] bg-slate-50/70 dark:bg-[#10141c]">
         <div className="flex flex-wrap items-center gap-3">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -562,38 +579,37 @@ export function GexProfileChart({
         </div>
       </div>
 
-      {/* Butterfly Clouds (0, 1, or 2 active slots — or inline setup when unset) */}
+      {/* Butterfly Clouds (GEX/DEX panels — Volume/Delta lives on the footprint chart) */}
       <div className="p-3 bg-[#0c1018]">
         {!activePair ? (
           <div className="py-6">
             <ButterflyCloudInlineSetup onConfirm={handlePairChange} />
           </div>
-        ) : !slot0 && !slot1 ? (
+        ) : activePanels.length === 0 ? (
           <div className="py-10 text-center text-xs font-mono text-slate-400">
-            Both butterfly slots are set to Empty. Pick a cloud in the dropdowns above to display it.
+            No GEX/DEX butterfly cloud selected. Pick a Greek cloud above to display it here.
           </div>
         ) : (
-          <div className={`grid grid-cols-1 gap-3 ${slot0 && slot1 ? 'xl:grid-cols-2' : ''}`}>
-            {slot0 && meta0 && (
+          <div
+            className={`grid grid-cols-1 gap-3 ${
+              activePanels.length >= 3
+                ? 'xl:grid-cols-3'
+                : activePanels.length === 2
+                  ? 'xl:grid-cols-2'
+                  : ''
+            }`}
+          >
+            {activePanels.map(({ slot, meta, items }, idx) => (
               <ExposureButterflyPanel
-                cloudId={slot0}
+                key={`${slot}-${idx}`}
+                cloudId={slot}
                 symbolLabel={symbolLabel}
-                putLabel={meta0.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
-                callLabel={meta0.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
-                netLabel={meta0.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
-                items={panel0Items}
+                putLabel={meta.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
+                callLabel={meta.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
+                netLabel={meta.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
+                items={items}
               />
-            )}
-            {slot1 && meta1 && (
-              <ExposureButterflyPanel
-                cloudId={slot1}
-                symbolLabel={symbolLabel}
-                putLabel={meta1.metric === 'gex' ? 'Put Gamma' : '- Delta (Put)'}
-                callLabel={meta1.metric === 'gex' ? 'Call Gamma' : '+ Delta (Call)'}
-                netLabel={meta1.metric === 'gex' ? 'Net Gamma' : 'Net Delta'}
-                items={panel1Items}
-              />
-            )}
+            ))}
           </div>
         )}
       </div>

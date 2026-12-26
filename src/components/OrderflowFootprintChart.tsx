@@ -37,11 +37,21 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  VP_DURATION_OPTIONS,
+  VP_UNIT_OPTIONS,
+  formatVpButterflyTf,
   getButterflyCloudMeta,
+  readLocalVpButterflyTfs,
   readSavedButterflyPair,
+  sanitizeVpButterflyTfTuple,
+  vpTimeframeToMs,
   writeLocalButterflyPair,
+  writeLocalVpButterflyTfs,
   type ButterflyCloudId,
   type ButterflyCloudPair,
+  type VpButterflyTfTuple,
+  type VpButterflyTimeframe,
+  type VpButterflyUnit,
 } from '../lib/butterflyCloudPrefs';
 import { ButterflyCloudInlineSetup, ButterflyCloudSelectorInline } from './ButterflyCloudPicker';
 import {
@@ -116,6 +126,7 @@ import {
   getEtSessionBoundsMs,
   getFuturesSessionDayKey,
   getTimezoneSuffix,
+  getZoneParts,
   timeframeDurationMs,
 } from './chart/chartTimeAndSession';
 import {
@@ -1009,7 +1020,7 @@ export function OrderflowFootprintChart({
     typeof savedPrefs.showFootprint === 'boolean' ? savedPrefs.showFootprint : true,
   );
   const [exactTicksOnly, setExactTicksOnly] = useState<boolean>(() =>
-    typeof savedPrefs.exactTicksOnly === 'boolean' ? savedPrefs.exactTicksOnly : true,
+    typeof savedPrefs.exactTicksOnly === 'boolean' ? savedPrefs.exactTicksOnly : false,
   );
   const effectiveShowFootprint = showFootprintProp !== undefined ? showFootprintProp : internalShowFootprint;
   const handleToggleFootprint = useCallback(
@@ -1028,16 +1039,66 @@ export function OrderflowFootprintChart({
     () => (cloudPrefs?.butterflyClouds ? readSavedButterflyPair(cloudPrefs) : localButterflyPair),
     [cloudPrefs, localButterflyPair],
   );
-  const handleButterflyPairChange = useCallback((next: ButterflyCloudPair) => {
-    setLocalButterflyPair(next);
-    writeLocalButterflyPair(next);
-    onCloudPrefsChangeRef.current?.({ butterflyClouds: next });
-  }, []);
+  const [localVpButterflyTfs, setLocalVpButterflyTfs] = useState<VpButterflyTfTuple>(() =>
+    readLocalVpButterflyTfs(),
+  );
+  const vpButterflyTfs = useMemo<VpButterflyTfTuple>(() => {
+    if (cloudPrefs?.vpButterflyTfs) {
+      return sanitizeVpButterflyTfTuple(cloudPrefs.vpButterflyTfs);
+    }
+    return localVpButterflyTfs;
+  }, [cloudPrefs, localVpButterflyTfs]);
+  const [vpPickerState, setVpPickerState] = useState<
+    Record<0 | 1 | 2, { step: 'unit' | 'amount' | 'done'; unit: VpButterflyUnit | null }>
+  >(() => {
+    const pair = readSavedButterflyPair(cloudPrefs);
+    const tfs = cloudPrefs?.vpButterflyTfs
+      ? sanitizeVpButterflyTfTuple(cloudPrefs.vpButterflyTfs)
+      : readLocalVpButterflyTfs();
+    const init = (slot: 0 | 1 | 2) => ({
+      step: (pair?.[slot] === 'volume_delta' && !tfs[slot] ? 'unit' : 'done') as 'unit' | 'amount' | 'done',
+      unit: null as VpButterflyUnit | null,
+    });
+    return { 0: init(0), 1: init(1), 2: init(2) };
+  });
+  const [vpLiveTick, setVpLiveTick] = useState<number>(0);
+  const vpLastLiveSigRef = useRef<string>('');
+  const handleButterflyPairChange = useCallback(
+    (next: ButterflyCloudPair) => {
+      const prev = activeButterflyPair;
+      setVpPickerState((cur) => {
+        const updated = { ...cur };
+        ([0, 1, 2] as const).forEach((s) => {
+          if (next[s] === 'volume_delta' && prev?.[s] !== 'volume_delta') {
+            updated[s] = { step: 'unit', unit: null };
+          } else if (next[s] !== 'volume_delta') {
+            updated[s] = { step: 'done', unit: null };
+          }
+        });
+        return updated;
+      });
+      setLocalButterflyPair(next);
+      writeLocalButterflyPair(next);
+      onCloudPrefsChangeRef.current?.({ butterflyClouds: next });
+    },
+    [activeButterflyPair],
+  );
+  const handleVpButterflyTfSelect = useCallback(
+    (slot: 0 | 1 | 2, tf: VpButterflyTimeframe) => {
+      const next: VpButterflyTfTuple = [vpButterflyTfs[0], vpButterflyTfs[1], vpButterflyTfs[2]];
+      next[slot] = tf;
+      setLocalVpButterflyTfs(next);
+      writeLocalVpButterflyTfs(next);
+      onCloudPrefsChangeRef.current?.({ vpButterflyTfs: next });
+      setVpPickerState((cur) => ({ ...cur, [slot]: { step: 'done', unit: tf.unit } }));
+    },
+    [vpButterflyTfs],
+  );
   const [wingHover, setWingHover] = useState<{
     cloudId: ButterflyCloudId;
     strikeKey: number;
     label: string;
-    metric: 'gex' | 'dex';
+    metric: 'gex' | 'dex' | 'vp_delta';
     strike: number;
     nqStrike: number;
     putVal: number | null;
@@ -1052,6 +1113,15 @@ export function OrderflowFootprintChart({
     isPeakPosDex?: boolean;
     isPeakNegDex?: boolean;
     isSpot?: boolean;
+    vpVol?: number;
+    vpDelta?: number;
+    vpPosDelta?: number;
+    vpNegDelta?: number;
+    vpSide?: 'delta' | 'volume';
+    vpIsPoc?: boolean;
+    vpInVa?: boolean;
+    vpTfLabel?: string;
+    vpCandles?: number;
     x: number;
     y: number;
   } | null>(null);
@@ -1609,6 +1679,7 @@ export function OrderflowFootprintChart({
     const labels: string[] = [];
     if (activeButterflyPair[0] !== 'none') labels.push(getButterflyCloudMeta(activeButterflyPair[0]).shortLabel);
     if (activeButterflyPair[1] !== 'none') labels.push(getButterflyCloudMeta(activeButterflyPair[1]).shortLabel);
+    if (activeButterflyPair[2] !== 'none') labels.push(getButterflyCloudMeta(activeButterflyPair[2]).shortLabel);
     if (labels.length === 0) {
       return {
         shortLabel: 'GEX/DEX(Empty)',
@@ -3511,8 +3582,8 @@ export function OrderflowFootprintChart({
     [indicatorSlice, vwapCfg],
   );
   const computedDevelopingVa = useMemo(
-    () => (anchoredVpCfg.enabled && anchoredVpCfg.showDevelopingVa ? computeDevelopingVaCurves(indicatorSlice, anchoredVpCfg.vaPct) : []),
-    [indicatorSlice, anchoredVpCfg.enabled, anchoredVpCfg.showDevelopingVa, anchoredVpCfg.vaPct],
+    () => [],
+    [],
   );
   const computedCompositeVp = useMemo(
     () => computeCompositeMultiDayVp(indicatorSlice, compositeVpCfg),
@@ -4102,6 +4173,37 @@ export function OrderflowFootprintChart({
   ]);
 
   // Independent price-aligned butterfly clouds (each wing owns its own rows, medianStrikeStep, and maxAbs so one cloud can never squash or misalign the other)
+  const activeCandlesRef = useRef<OrderflowCandle[]>(activeCandles);
+  activeCandlesRef.current = activeCandles;
+  const hasCurrentDayVpSlot = useMemo(
+    () =>
+      Boolean(
+        showGexDeltaCol &&
+          gexVisible &&
+          activeButterflyPair &&
+          ([0, 1, 2] as const).some(
+            (s) =>
+              activeButterflyPair[s] === 'volume_delta' &&
+              vpButterflyTfs[s]?.unit === 'current_day' &&
+              vpPickerState[s]?.step === 'done',
+          ),
+      ),
+    [showGexDeltaCol, gexVisible, activeButterflyPair, vpButterflyTfs, vpPickerState],
+  );
+  useEffect(() => {
+    if (!hasCurrentDayVpSlot || replayActive) return;
+    const id = window.setInterval(() => {
+      const list = activeCandlesRef.current;
+      const tail = list.length > 0 ? list[list.length - 1] : null;
+      const sig = `${list.length}|${tail?.t ?? 0}|${tail?.h ?? 0}|${tail?.l ?? 0}|${tail?.c ?? 0}|${tail?.v ?? 0}|${tail?.delta ?? 0}|${tail?.levels?.length ?? 0}|${liveSpotRef.current}`;
+      if (sig !== vpLastLiveSigRef.current) {
+        vpLastLiveSigRef.current = sig;
+        setVpLiveTick((v) => (v + 1) & 0xffffff);
+      }
+    }, 1);
+    return () => window.clearInterval(id);
+  }, [hasCurrentDayVpSlot, replayActive]);
+
   const chartButterflyGrid = useMemo(() => {
     if (!activeButterflyPair) return null;
     const SCALE_WINDOW_ROWS = 45;
@@ -4113,12 +4215,12 @@ export function OrderflowFootprintChart({
           : activeCandles[activeCandles.length - 1]?.c || 0;
     const wallTol = sideProfiles.wallTol;
 
-    const buildWing = (id: ButterflyCloudId | null) => {
-      if (!id) return null;
+    const buildGreekWing = (id: ButterflyCloudId | null) => {
+      if (!id || id === 'volume_delta') return null;
       const meta = getButterflyCloudMeta(id);
       const rawRows = meta.feed === 'daily' ? liveGexContext.allStaticRows : liveGexContext.allDelayedRows;
       const walls = meta.feed === 'daily' ? liveGexContext.allStaticWalls : liveGexContext.allDelayedWalls;
-      const metric = meta.metric;
+      const metric = meta.metric as 'gex' | 'dex';
       const byStrikeKey = new Map<number, { strikeKey: number; strike: number; nqStrike: number; row: GexStrikeRow; isKey: boolean }>();
       for (const r of rawRows) {
         if (!Number.isFinite(r.strike) || !Number.isFinite(r.nq_strike)) continue;
@@ -4216,6 +4318,7 @@ export function OrderflowFootprintChart({
       }
 
       return {
+        kind: 'greek' as const,
         id,
         meta,
         walls,
@@ -4229,22 +4332,277 @@ export function OrderflowFootprintChart({
       };
     };
 
-    const slot0 = activeButterflyPair[0] !== 'none' ? activeButterflyPair[0] : null;
-    const slot1 = activeButterflyPair[1] !== 'none' ? activeButterflyPair[1] : null;
-    if (!slot0 && !slot1) return null;
+    const buildVpWing = (slotIdx: 0 | 1 | 2) => {
+      const tf = vpButterflyTfs[slotIdx];
+      const picker = vpPickerState[slotIdx];
+      const meta = getButterflyCloudMeta('volume_delta');
+      if (!tf || (picker && picker.step !== 'done') || activeCandles.length === 0) {
+        return {
+          kind: 'vp' as const,
+          id: 'volume_delta' as const,
+          meta,
+          ready: false as const,
+          tf,
+          tfLabel: formatVpButterflyTf(tf),
+          rows: [] as Array<{ price: number; vol: number; delta: number; posDelta: number; negDelta: number; isPoc: boolean; inVa: boolean; binIdx: number }>,
+          maxVol: 1,
+          maxAbsDelta: 1,
+          maxSideDelta: 1,
+          binStep: 1,
+          minP: 0,
+          maxP: 0,
+          startTs: 0,
+          endTs: 0,
+          candleCount: 0,
+        };
+      }
+      let slice: OrderflowCandle[];
+      let resolvedDayLabel = formatVpButterflyTf(tf);
+      let needsOlderForDay = false;
+      const calKeyOf = (ts: number) => {
+        const zp = getZoneParts(ts, activeTz);
+        return `${zp.year}-${String(zp.monthIdx + 1).padStart(2, '0')}-${String(zp.day).padStart(2, '0')}`;
+      };
+      const fmtUtcKey = (d: Date) =>
+        `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const shortLabelOfKey = (key: string) => {
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const [, mStr, dStr] = key.split('-');
+        const m = Number(mStr) - 1;
+        const d = Number(dStr);
+        return `${months[m] ?? ''} ${d}`;
+      };
 
-    const w0 = buildWing(slot0);
-    const w1 = buildWing(slot1);
-    if (!w0 && !w1) return null;
+      const refTs = activeCandles[activeCandles.length - 1].t;
+      const refParts = getZoneParts(refTs, activeTz);
+      const refKey = `${refParts.year}-${String(refParts.monthIdx + 1).padStart(2, '0')}-${String(refParts.day).padStart(2, '0')}`;
+      const oldestKey = calKeyOf(activeCandles[0].t);
+
+      if (tf.unit === 'current_day') {
+        slice = activeCandles.filter((c) => calKeyOf(c.t) === refKey);
+        resolvedDayLabel = shortLabelOfKey(refKey);
+        if (oldestKey >= refKey) needsOlderForDay = true;
+      } else if (tf.unit === 'previous_day') {
+        const prevKey = fmtUtcKey(new Date(Date.UTC(refParts.year, refParts.monthIdx, refParts.day - 1)));
+        const exactPrev = activeCandles.filter((c) => calKeyOf(c.t) === prevKey);
+        if (exactPrev.length > 0) {
+          slice = exactPrev;
+          resolvedDayLabel = shortLabelOfKey(prevKey);
+          if (oldestKey >= prevKey) needsOlderForDay = true;
+        } else if (oldestKey >= prevKey) {
+          slice = [];
+          resolvedDayLabel = shortLabelOfKey(prevKey);
+          needsOlderForDay = true;
+        } else {
+          // Weekend/holiday fallback only after archive extends past prevKey
+          let fallbackKey: string | null = null;
+          for (let i = activeCandles.length - 1; i >= 0; i--) {
+            const k = calKeyOf(activeCandles[i].t);
+            if (k < refKey) {
+              fallbackKey = k;
+              break;
+            }
+          }
+          slice = fallbackKey ? activeCandles.filter((c) => calKeyOf(c.t) === fallbackKey) : [];
+          resolvedDayLabel = fallbackKey ? shortLabelOfKey(fallbackKey) : shortLabelOfKey(prevKey);
+        }
+      } else if (tf.unit === 'daily' || tf.unit === 'weekly' || tf.unit === 'monthly') {
+        // Exact inclusive calendar window ending on refKey (e.g. 2 days on Dec 24 = Dec 23 + Dec 24 only, never Dec 22)
+        const startDateUtc =
+          tf.unit === 'daily'
+            ? new Date(Date.UTC(refParts.year, refParts.monthIdx, refParts.day - (tf.value - 1)))
+            : tf.unit === 'weekly'
+              ? new Date(Date.UTC(refParts.year, refParts.monthIdx, refParts.day - (tf.value * 7 - 1)))
+              : new Date(Date.UTC(refParts.year, refParts.monthIdx - tf.value, refParts.day + 1));
+        const startKey = fmtUtcKey(startDateUtc);
+        slice = activeCandles.filter((c) => {
+          const k = calKeyOf(c.t);
+          return k >= startKey && k <= refKey;
+        });
+        if (oldestKey >= startKey) needsOlderForDay = true;
+        resolvedDayLabel =
+          tf.unit === 'daily' && tf.value === 1
+            ? shortLabelOfKey(refKey)
+            : `${formatVpButterflyTf(tf)} (${shortLabelOfKey(startKey)}–${shortLabelOfKey(refKey)})`;
+      } else {
+        // Exact rolling N-hour window strictly (refTs - N*1h, refTs]
+        const winStart = refTs - vpTimeframeToMs(tf);
+        slice = activeCandles.filter((c) => c.t > winStart && c.t <= refTs);
+        if (activeCandles[0].t > winStart) needsOlderForDay = true;
+        resolvedDayLabel = formatVpButterflyTf(tf);
+      }
+      if (slice.length === 0) {
+        return {
+          kind: 'vp' as const,
+          id: 'volume_delta' as const,
+          meta,
+          ready: false as const,
+          needsOlderForDay,
+          tf,
+          tfLabel: resolvedDayLabel,
+          rows: [] as Array<{ price: number; vol: number; delta: number; posDelta: number; negDelta: number; isPoc: boolean; inVa: boolean; binIdx: number }>,
+          maxVol: 1,
+          maxAbsDelta: 1,
+          maxSideDelta: 1,
+          binStep: 1,
+          minP: 0,
+          maxP: 0,
+          startTs: 0,
+          endTs: 0,
+          candleCount: 0,
+        };
+      }
+      let minP = Number.POSITIVE_INFINITY;
+      let maxP = Number.NEGATIVE_INFINITY;
+      for (const c of slice) {
+        if (Number.isFinite(c.l) && c.l < minP) minP = c.l;
+        if (Number.isFinite(c.h) && c.h > maxP) maxP = c.h;
+      }
+      if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) {
+        minP = slice[slice.length - 1].c - 1;
+        maxP = slice[slice.length - 1].c + 1;
+      }
+      const numBins = Math.min(68, Math.max(28, Math.round(Math.sqrt(slice.length) * 4)));
+      const span = Math.max(maxP - minP, 1e-6);
+      const binStep = span / numBins;
+      const volArr = new Float64Array(numBins);
+      const deltaArr = new Float64Array(numBins);
+      const posDeltaArr = new Float64Array(numBins);
+      const negDeltaArr = new Float64Array(numBins);
+
+      for (const c of slice) {
+        const div = getUnitDivisor(c);
+        if (c.levels && c.levels.length > 0) {
+          for (const lv of c.levels) {
+            if (!Number.isFinite(lv.price)) continue;
+            const bi = Math.max(0, Math.min(numBins - 1, Math.floor((lv.price - minP) / binStep)));
+            const lvVolRaw = Number.isFinite(lv.totalVol)
+              ? Math.max(0, lv.totalVol)
+              : Math.max(0, (lv.bidVol || 0) + (lv.askVol || 0));
+            const lvDeltaRaw = Number.isFinite(lv.delta) ? lv.delta : (lv.askVol || 0) - (lv.bidVol || 0);
+            const rawAsk = Number.isFinite(lv.askVol) ? Math.max(0, lv.askVol) : 0;
+            const rawBid = Number.isFinite(lv.bidVol) ? Math.max(0, lv.bidVol) : 0;
+            const hasSides = rawAsk > 0 || rawBid > 0;
+            const lvPos = (hasSides ? rawAsk : Math.max(0, (lvVolRaw + lvDeltaRaw) * 0.5)) / div;
+            const lvNeg = (hasSides ? rawBid : Math.max(0, (lvVolRaw - lvDeltaRaw) * 0.5)) / div;
+            const lvVol = hasSides ? lvPos + lvNeg : lvVolRaw / div;
+            volArr[bi] += lvVol;
+            deltaArr[bi] += lvPos - lvNeg;
+            posDeltaArr[bi] += lvPos;
+            negDeltaArr[bi] += lvNeg;
+          }
+        } else {
+          const loB = Math.max(0, Math.min(numBins - 1, Math.floor((c.l - minP) / binStep)));
+          const hiB = Math.max(loB, Math.min(numBins - 1, Math.floor((c.h - minP) / binStep)));
+          const count = hiB - loB + 1;
+          const vTotal = Math.max(0, c.v || 0) / div;
+          const dTotal = (Number.isFinite(c.delta) ? c.delta : c.c >= c.o ? c.v || 0 : -(c.v || 0)) / div;
+          const vPart = vTotal / count;
+          const posPart = Math.max(0, Math.min(vTotal, (vTotal + dTotal) * 0.5)) / count;
+          const negPart = Math.max(0, Math.min(vTotal, (vTotal - dTotal) * 0.5)) / count;
+          const dPart = posPart - negPart;
+          for (let bi = loB; bi <= hiB; bi++) {
+            volArr[bi] += vPart;
+            deltaArr[bi] += dPart;
+            posDeltaArr[bi] += posPart;
+            negDeltaArr[bi] += negPart;
+          }
+        }
+      }
+
+      let totalVol = 0;
+      let maxVol = 0;
+      let maxAbsDelta = 0;
+      let maxSideDelta = 0;
+      let pocIdx = 0;
+      for (let bi = 0; bi < numBins; bi++) {
+        totalVol += volArr[bi];
+        if (volArr[bi] > maxVol) {
+          maxVol = volArr[bi];
+          pocIdx = bi;
+        }
+        const ad = Math.abs(deltaArr[bi]);
+        if (ad > maxAbsDelta) maxAbsDelta = ad;
+        const sideSum = posDeltaArr[bi] + negDeltaArr[bi];
+        if (sideSum > maxSideDelta) maxSideDelta = sideSum;
+      }
+
+      // 70% value area expanding outward from POC
+      let vaLo = pocIdx;
+      let vaHi = pocIdx;
+      let accVol = volArr[pocIdx];
+      const vaTarget = totalVol * 0.7;
+      while (accVol < vaTarget && (vaLo > 0 || vaHi < numBins - 1)) {
+        const up = vaHi < numBins - 1 ? volArr[vaHi + 1] : -1;
+        const dn = vaLo > 0 ? volArr[vaLo - 1] : -1;
+        if (up >= dn && vaHi < numBins - 1) {
+          vaHi++;
+          accVol += volArr[vaHi];
+        } else if (vaLo > 0) {
+          vaLo--;
+          accVol += volArr[vaLo];
+        } else {
+          break;
+        }
+      }
+
+      const rows = Array.from({ length: numBins }, (_, bi) => ({
+        binIdx: bi,
+        price: minP + (bi + 0.5) * binStep,
+        vol: volArr[bi],
+        delta: deltaArr[bi],
+        posDelta: posDeltaArr[bi],
+        negDelta: negDeltaArr[bi],
+        isPoc: bi === pocIdx,
+        inVa: bi >= vaLo && bi <= vaHi,
+      }));
+
+      return {
+        kind: 'vp' as const,
+        id: 'volume_delta' as const,
+        meta,
+        ready: true as const,
+        needsOlderForDay,
+        tf,
+        tfLabel: resolvedDayLabel,
+        rows,
+        maxVol: Math.max(maxVol, 1e-6),
+        maxAbsDelta: Math.max(maxAbsDelta, 1e-6),
+        maxSideDelta: Math.max(maxSideDelta, 1e-6),
+        binStep,
+        minP,
+        maxP,
+        startTs: slice[0].t,
+        endTs: slice[slice.length - 1].t,
+        candleCount: slice.length,
+      };
+    };
+
+    const buildSlot = (slotIdx: 0 | 1 | 2) => {
+      const id = activeButterflyPair[slotIdx];
+      if (!id || id === 'none') return null;
+      return id === 'volume_delta' ? buildVpWing(slotIdx) : buildGreekWing(id);
+    };
+
+    const w0 = buildSlot(0);
+    const w1 = buildSlot(1);
+    const w2 = buildSlot(2);
+    if (!w0 && !w1 && !w2) return null;
 
     return {
       spotRef,
       wallTol,
       w0,
       w1,
+      w2,
+      wings: [w0, w1, w2] as const,
     };
   }, [
     activeButterflyPair,
+    vpButterflyTfs,
+    vpPickerState,
+    vpLiveTick,
+    activeTz,
     liveGexContext.curSpot,
     liveGexContext.allDelayedRows,
     liveGexContext.allStaticRows,
@@ -4256,6 +4614,40 @@ export function OrderflowFootprintChart({
     sideProfiles.gexStrikeStep,
     sideProfiles.wallTol,
   ]);
+
+  // Auto-fetch older candles when Previous Day (or full Current Day) isn't covered yet by activeCandles
+  const vpOlderFetchCountRef = useRef<{ key: string; count: number; lastOldest: number; lastAt: number }>({
+    key: '',
+    count: 0,
+    lastOldest: 0,
+    lastAt: 0,
+  });
+  useEffect(() => {
+    if (!showGexDeltaCol || !gexVisible || !chartButterflyGrid || activeCandles.length === 0) return;
+    if (isLoadingOlder || !onNeedOlderHistoryRef.current) return;
+    const needWing = ([0, 1, 2] as const)
+      .map((s) => chartButterflyGrid.wings[s])
+      .find((w) => w && w.kind === 'vp' && (w as { needsOlderForDay?: boolean }).needsOlderForDay);
+    if (!needWing) return;
+    const tfKey = vpButterflyTfs.map((t) => (t ? `${t.unit}:${t.value}` : 'none')).join(',');
+    const fetchKey = `${symbol}:${timeframe}:${activeTz}:${activeButterflyPair?.join(',')}:${tfKey}`;
+    const oldestTs = activeCandles[0].t;
+    const now = Date.now();
+    const st = vpOlderFetchCountRef.current;
+    if (st.key !== fetchKey) {
+      st.key = fetchKey;
+      st.count = 0;
+      st.lastOldest = 0;
+      st.lastAt = 0;
+    }
+    if (st.count >= 6) return;
+    if (st.lastOldest === oldestTs && now - st.lastAt < 4000) return;
+    if (now - st.lastAt < 1200) return;
+    st.count += 1;
+    st.lastOldest = oldestTs;
+    st.lastAt = now;
+    onNeedOlderHistoryRef.current(oldestTs);
+  }, [showGexDeltaCol, gexVisible, chartButterflyGrid, activeCandles, isLoadingOlder, symbol, timeframe, activeTz, activeButterflyPair, vpButterflyTfs]);
 
   // Smooth zoom intensity [0..1] based on candle zoom + visible GEX strikes
   const zoomBoost = useMemo(() => {
@@ -4292,40 +4684,64 @@ export function OrderflowFootprintChart({
       const vpWingW = 0;
       const vpOfZeroX = padLeft + 4;
 
-      // Right-Edge Resting Orders flush next to Price Axis (right beside price labels), then optional TPO & GEX|DEX Butterfly
+      // Right-Edge Resting Orders flush next to Price Axis (right beside price labels), then optional TPO & up to 3 Butterfly Clouds
       const domEdgeW = effectiveDomActive && plotW > 360 ? domCfg.maxWidthPx : 0;
       const domRight = priceAxisX;
       const domLeft = domRight - domEdgeW;
       const tpoInnerMaxW = showTpoCol && plotW > 540 ? Math.min(64, Math.round(plotW * 0.075)) : 0;
-      // 0, 1, or 2 user-selected Butterfly Clouds flush left of TPO/DOM
+
       const canShowWings = showGexDeltaCol && gexVisible && plotW > 380 && Boolean(activeButterflyPair);
-      const slot0Active = canShowWings && activeButterflyPair![0] !== 'none';
-      const slot1Active = canShowWings && activeButterflyPair![1] !== 'none';
-      const activeWingCount = (slot0Active ? 1 : 0) + (slot1Active ? 1 : 0);
-      const wingGap =
-        activeWingCount === 2 ? (plotW >= 920 ? 114 : plotW >= 700 ? 84 : 18) : 0;
+      const activeSlots: Array<0 | 1 | 2> = canShowWings
+        ? ([0, 1, 2] as const).filter((i) => activeButterflyPair![i] !== 'none')
+        : [];
+      const activeWingCount = activeSlots.length;
+
+      // Compact butterfly cluster: tight spacing and slimmer wings to keep candles roomy
+      const gapBeforeSlot = (slotIdx: 0 | 1 | 2) => {
+        const isVp = activeButterflyPair?.[slotIdx] === 'volume_delta';
+        if (isVp) return plotW >= 820 ? 10 : 6;
+        if (activeWingCount >= 3) return plotW >= 1080 ? 28 : plotW >= 820 ? 20 : 10;
+        return plotW >= 920 ? 32 : plotW >= 700 ? 22 : 10;
+      };
+      let totalGapW = 0;
+      for (let i = 1; i < activeSlots.length; i++) {
+        totalGapW += gapBeforeSlot(activeSlots[i]);
+      }
+
+      const budgetRatio = activeWingCount >= 3 ? 0.44 : activeWingCount === 2 ? 0.36 : 0.24;
       const maxSingleWingW =
-        activeWingCount === 2
-          ? Math.min(320, Math.floor((plotW * 0.62 - wingGap) * 0.5))
-          : activeWingCount === 1
-            ? Math.min(360, Math.floor(plotW * 0.42))
-            : 0;
-      const minSingleWingW = Math.min(72, maxSingleWingW);
-      const baseTargetW = Math.round(plotW * (0.175 + zoomBoost * 0.045));
+        activeWingCount > 0
+          ? Math.min(
+              activeWingCount >= 3 ? 148 : 185,
+              Math.floor((plotW * budgetRatio - totalGapW) / activeWingCount),
+            )
+          : 0;
+      const minSingleWingW = Math.min(activeWingCount >= 3 ? 52 : 60, Math.max(0, maxSingleWingW));
+      const baseTargetW = Math.round(plotW * ((activeWingCount >= 3 ? 0.1 : 0.118) + zoomBoost * 0.02));
       const wingTargetW =
         activeWingCount > 0 ? Math.max(minSingleWingW, Math.min(maxSingleWingW, baseTargetW)) : 0;
-      const gexWingW = slot0Active ? wingTargetW : 0;
-      const dexWingW = slot1Active ? wingTargetW : 0;
-      // Wing 0 center = gexZeroX, Wing 1 center = dexZeroX (when only 1 wing is active, tuck it flush left of TPO/DOM)
-      const rightAnchorEdge = domLeft - tpoInnerMaxW - 8;
-      const dexZeroX = dexWingW > 0 ? rightAnchorEdge - dexWingW * 0.5 : rightAnchorEdge;
-      const gexZeroX =
-        gexWingW > 0
-          ? dexWingW > 0
-            ? dexZeroX - dexWingW * 0.5 - wingGap - gexWingW * 0.5
-            : rightAnchorEdge - gexWingW * 0.5
-          : rightAnchorEdge;
-      const gexDexZeroX = gexWingW > 0 ? gexZeroX : dexZeroX;
+
+      const rightAnchorEdge = domLeft - tpoInnerMaxW - 6;
+      const wingWidths: [number, number, number] = [0, 0, 0];
+      const wingZeros: [number, number, number] = [rightAnchorEdge, rightAnchorEdge, rightAnchorEdge];
+      let cursorRight = rightAnchorEdge;
+      for (let i = activeSlots.length - 1; i >= 0; i--) {
+        const s = activeSlots[i];
+        wingWidths[s] = wingTargetW;
+        wingZeros[s] = cursorRight - wingTargetW * 0.5;
+        cursorRight = wingZeros[s] - wingTargetW * 0.5;
+        if (i > 0) {
+          cursorRight -= gapBeforeSlot(s);
+        }
+      }
+
+      const gexWingW = wingWidths[0];
+      const dexWingW = wingWidths[1];
+      const vpCloudWingW = wingWidths[2];
+      const gexZeroX = wingZeros[0];
+      const dexZeroX = wingZeros[1];
+      const vpCloudZeroX = wingZeros[2];
+      const gexDexZeroX = gexWingW > 0 ? gexZeroX : dexWingW > 0 ? dexZeroX : vpCloudZeroX;
 
       return {
         padLeft,
@@ -4348,8 +4764,12 @@ export function OrderflowFootprintChart({
         domRight,
         gexWingW,
         dexWingW,
+        vpCloudWingW,
         gexZeroX,
         dexZeroX,
+        vpCloudZeroX,
+        wingWidths,
+        wingZeros,
         gexDexZeroX,
         candleLeft,
         candleRight,
@@ -4947,18 +5367,7 @@ export function OrderflowFootprintChart({
     }
 
     // 2. Subtle Fixed Range Value-Area Band (drawn strictly inside user-placed Fixed Range VP)
-    if (showLeftVp && vpSourceInfo.startTs !== null && vpSourceInfo.endTs !== null && sideProfiles.vpMax > 1e-6) {
-      const fx0 = Math.max(candleLeft, Math.min(candleRight, tsToX(vpSourceInfo.startTs) - colW * 0.5));
-      const fx1 = Math.max(candleLeft, Math.min(candleRight, tsToX(vpSourceInfo.endTs) + colW * 0.5));
-      if (fx1 > fx0 + 4) {
-        const vaTopY = Math.max(padTop, Math.min(padTop + plotH, priceToY(sideProfiles.vpVahPrice + sideProfiles.binStep * 0.5)));
-        const vaBotY = Math.max(padTop, Math.min(padTop + plotH, priceToY(sideProfiles.vpValPrice - sideProfiles.binStep * 0.5)));
-        if (vaBotY > vaTopY) {
-          ctx.fillStyle = isLight ? 'rgba(14, 165, 233, 0.055)' : 'rgba(56, 189, 248, 0.045)';
-          ctx.fillRect(fx0, vaTopY, fx1 - fx0, vaBotY - vaTopY);
-        }
-      }
-    }
+    // Fixed Range VP bounding box & butterfly cloud are rendered together in section 6 below so the area stays a clean, super see-through light white box.
 
     // 2c. EMBEDDED OPPOSITE RIGHT INSIDE-PLOT TPO PROFILE (flush against priceAxisX, expanding left!)
     if (showTpoCol && tpoInnerMaxW > 0) {
@@ -4996,225 +5405,7 @@ export function OrderflowFootprintChart({
       }
     }
 
-    // 2d. Session Anchored Volume Profile (hourly, daily, weekly, monthly · 2-500 bars)
-    if (anchoredVpCfg.enabled && anchoredVpCfg.visible && computedAnchoredVp.sessions.length > 0) {
-      const anchorBadge =
-        anchoredVpCfg.anchor === 'hourly'
-          ? '1H'
-          : anchoredVpCfg.anchor === 'weekly'
-            ? '1W'
-            : anchoredVpCfg.anchor === 'monthly'
-              ? '1M'
-              : '1D';
-      for (const sess of computedAnchoredVp.sessions) {
-        const sx0 = tsToX(sess.startTs) - colW * 0.5;
-        const sx1 = tsToX(sess.endTs) + colW * 0.5;
-        if (sx1 < candleLeft || sx0 > candleRight) continue;
-        const bxStart = Math.max(candleLeft, sx0);
-        const bxEnd = Math.min(candleRight, sx1);
-        const profMaxW = Math.min(
-          Math.max(24, candleRight - bxStart - 4),
-          Math.max(36, (sx1 - sx0) * (anchoredVpCfg.widthPct / 100)),
-        );
-
-        ctx.save();
-        // Session anchor vertical line
-        if (sx0 >= candleLeft && sx0 <= candleRight) {
-          ctx.strokeStyle = hexToRgba(anchoredVpCfg.vaColor, 0.35);
-          ctx.lineWidth = 1;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          ctx.moveTo(Math.round(sx0) + 0.5, padTop);
-          ctx.lineTo(Math.round(sx0) + 0.5, padTop + plotH);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-          ctx.fillStyle = hexToRgba(anchoredVpCfg.vaColor, 0.8);
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'top';
-          ctx.fillText(`SVP ${anchorBadge} (${sess.rows}b)`, sx0 + 3, padTop + 4);
-        }
-
-        // #57 Histogram rows (Total / Bid vs Ask / Delta Coloring)
-        for (let bi = 0; bi < sess.rows; bi++) {
-          const v = sess.totVol[bi];
-          if (v <= 0) continue;
-          const pBot = sess.minP + bi * sess.binStep;
-          const pTop = sess.minP + (bi + 1) * sess.binStep;
-          const ryTop = priceToY(pTop);
-          const ryBot = priceToY(pBot);
-          if (ryBot < padTop || ryTop > padTop + plotH) continue;
-          const barH = Math.max(ryBot - ryTop - 0.5, 1);
-          const barW = Math.max((v / Math.max(sess.maxRowVol, 1e-6)) * profMaxW, 1.5);
-          const isPoc = bi === sess.pocIdx;
-          const inVa = bi >= sess.vaLo && bi <= sess.vaHi;
-          const upV = sess.upVol[bi] || 0;
-          const dnV = sess.downVol[bi] || 0;
-          const netD = upV - dnV;
-
-          if (anchoredVpCfg.nodeColorMode === 'bid_ask') {
-            const bidW = (dnV / Math.max(v, 1e-6)) * barW;
-            const askW = barW - bidW;
-            ctx.fillStyle = inVa ? 'rgba(244, 63, 94, 0.52)' : 'rgba(244, 63, 94, 0.25)';
-            ctx.fillRect(bxStart, ryTop, bidW, barH);
-            ctx.fillStyle = inVa ? 'rgba(16, 185, 129, 0.55)' : 'rgba(16, 185, 129, 0.28)';
-            ctx.fillRect(bxStart + bidW, ryTop, askW, barH);
-          } else if (anchoredVpCfg.nodeColorMode === 'delta') {
-            ctx.fillStyle =
-              netD >= 0
-                ? inVa ? 'rgba(16, 185, 129, 0.62)' : 'rgba(16, 185, 129, 0.30)'
-                : inVa ? 'rgba(244, 63, 94, 0.62)' : 'rgba(244, 63, 94, 0.30)';
-            ctx.fillRect(bxStart, ryTop, barW, barH);
-          } else {
-            ctx.fillStyle = isPoc
-              ? hexToRgba(anchoredVpCfg.pocColor, 0.72)
-              : inVa
-                ? hexToRgba(anchoredVpCfg.vaColor, 0.36)
-                : hexToRgba(anchoredVpCfg.vaColor, 0.16);
-            ctx.fillRect(bxStart, ryTop, barW, barH);
-          }
-          if (isPoc) {
-            ctx.strokeStyle = hexToRgba(anchoredVpCfg.pocColor, 0.85);
-            ctx.lineWidth = 1;
-            ctx.strokeRect(bxStart, ryTop, barW, barH);
-          }
-        }
-
-        // POC & Value Area Lines
-        if (anchoredVpCfg.showPoc && bxEnd > bxStart + 4) {
-          const py = Math.round(priceToY(sess.pocPrice)) + 0.5;
-          if (py >= padTop && py <= padTop + plotH) {
-            ctx.strokeStyle = hexToRgba(anchoredVpCfg.pocColor, 0.85);
-            ctx.lineWidth = 1.25;
-            ctx.beginPath();
-            ctx.moveTo(bxStart, py);
-            ctx.lineTo(bxEnd, py);
-            ctx.stroke();
-          }
-        }
-        if (anchoredVpCfg.showVaLines && bxEnd > bxStart + 4) {
-          ctx.strokeStyle = hexToRgba(anchoredVpCfg.vaColor, 0.52);
-          ctx.lineWidth = 1;
-          ctx.setLineDash([3, 3]);
-          for (const vpP of [sess.vahPrice, sess.valPrice]) {
-            const vy = Math.round(priceToY(vpP)) + 0.5;
-            if (vy >= padTop && vy <= padTop + plotH) {
-              ctx.beginPath();
-              ctx.moveTo(bxStart, vy);
-              ctx.lineTo(bxEnd, vy);
-              ctx.stroke();
-            }
-          }
-          ctx.setLineDash([]);
-        }
-        ctx.restore();
-      }
-
-      // #47 Developing Value Area live curves (dPOC / dVAH / dVAL)
-      if (anchoredVpCfg.showDevelopingVa && computedDevelopingVa.length > 1) {
-        const visDev = computedDevelopingVa.filter((pt) => pt.ts >= vis[0].t - barStepMs);
-        if (visDev.length > 1) {
-          ctx.save();
-          ctx.strokeStyle = hexToRgba(anchoredVpCfg.pocColor, 0.9);
-          ctx.lineWidth = 1.35;
-          ctx.beginPath();
-          visDev.forEach((pt, idx) => {
-            const px = tsToX(pt.ts);
-            const py = priceToY(pt.dpoc);
-            if (idx === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          });
-          ctx.stroke();
-
-          ctx.strokeStyle = hexToRgba(anchoredVpCfg.vaColor, 0.65);
-          ctx.lineWidth = 1;
-          ctx.setLineDash([3, 3]);
-          for (const key of ['dvah', 'dval'] as const) {
-            ctx.beginPath();
-            visDev.forEach((pt, idx) => {
-              const px = tsToX(pt.ts);
-              const py = priceToY(pt[key]);
-              if (idx === 0) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
-            });
-            ctx.stroke();
-          }
-          ctx.restore();
-        }
-      }
-    }
-
-    // 2d2. #46 Composite Multi-Day Volume Profile (Left-docked inside plot)
-    if (compositeVpCfg.enabled && compositeVpCfg.visible && computedCompositeVp) {
-      const comp = computedCompositeVp;
-      const profW = Math.min(180, Math.max(40, compositeVpCfg.widthPx));
-      ctx.save();
-      for (let bi = 0; bi < comp.rows; bi++) {
-        const v = comp.totVol[bi];
-        if (v <= 0) continue;
-        const pBot = comp.minP + bi * comp.binStep;
-        const pTop = comp.minP + (bi + 1) * comp.binStep;
-        const ryTop = priceToY(pTop);
-        const ryBot = priceToY(pBot);
-        if (ryBot < padTop || ryTop > padTop + plotH) continue;
-        const barH = Math.max(ryBot - ryTop - 0.5, 1);
-        const barW = Math.max((v / Math.max(comp.maxRowVol, 1e-6)) * profW, 1.5);
-        const isPoc = bi === comp.pocIdx;
-        const inVa = bi >= comp.vaLo && bi <= comp.vaHi;
-        const upV = comp.upVol[bi] || 0;
-        const dnV = comp.downVol[bi] || 0;
-        if (compositeVpCfg.nodeColorMode === 'bid_ask') {
-          const bidW = (dnV / Math.max(v, 1e-6)) * barW;
-          ctx.fillStyle = inVa ? 'rgba(244, 63, 94, 0.44)' : 'rgba(244, 63, 94, 0.2)';
-          ctx.fillRect(candleLeft + 2, ryTop, bidW, barH);
-          ctx.fillStyle = inVa ? 'rgba(16, 185, 129, 0.44)' : 'rgba(16, 185, 129, 0.2)';
-          ctx.fillRect(candleLeft + 2 + bidW, ryTop, barW - bidW, barH);
-        } else if (compositeVpCfg.nodeColorMode === 'delta') {
-          ctx.fillStyle = upV >= dnV
-            ? inVa ? 'rgba(16, 185, 129, 0.52)' : 'rgba(16, 185, 129, 0.24)'
-            : inVa ? 'rgba(244, 63, 94, 0.52)' : 'rgba(244, 63, 94, 0.24)';
-          ctx.fillRect(candleLeft + 2, ryTop, barW, barH);
-        } else {
-          ctx.fillStyle = isPoc
-            ? hexToRgba(compositeVpCfg.pocColor, 0.72)
-            : inVa
-              ? hexToRgba(compositeVpCfg.vaColor, 0.34)
-              : hexToRgba(compositeVpCfg.vaColor, 0.14);
-          ctx.fillRect(candleLeft + 2, ryTop, barW, barH);
-        }
-      }
-      if (compositeVpCfg.showPoc) {
-        const py = Math.round(priceToY(comp.pocPrice)) + 0.5;
-        if (py >= padTop && py <= padTop + plotH) {
-          ctx.strokeStyle = compositeVpCfg.pocColor;
-          ctx.lineWidth = 1.4;
-          ctx.beginPath();
-          ctx.moveTo(candleLeft + 2, py);
-          ctx.lineTo(rayRightX, py);
-          ctx.stroke();
-          ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-          ctx.fillStyle = compositeVpCfg.pocColor;
-          ctx.textAlign = 'left';
-          ctx.fillText(`COMP ${compositeVpCfg.lookbackDays}D POC`, candleLeft + 6, py - 5);
-        }
-      }
-      if (compositeVpCfg.showVaLines) {
-        ctx.strokeStyle = hexToRgba(compositeVpCfg.vaColor, 0.55);
-        ctx.setLineDash([4, 3]);
-        ctx.lineWidth = 1;
-        for (const p of [comp.vahPrice, comp.valPrice]) {
-          const vy = Math.round(priceToY(p)) + 0.5;
-          if (vy >= padTop && vy <= padTop + plotH) {
-            ctx.beginPath();
-            ctx.moveTo(candleLeft + 2, vy);
-            ctx.lineTo(candleLeft + profW + 24, vy);
-            ctx.stroke();
-          }
-        }
-      }
-      ctx.restore();
-    }
+    // 2d & 2d2. Session Anchored VP and Composite Multi-Day VP moved into the 3rd Butterfly Cloud slot.
 
     // 2d3. #49 Simple Market Profile (TPO Indicator — clean blocks & letters per session)
     if (simpleTpoCfg.enabled && simpleTpoCfg.visible && computedSimpleTpo.length > 0) {
@@ -5366,7 +5557,7 @@ export function OrderflowFootprintChart({
       ctx.restore();
     }
 
-    // 2d6. #58 Named Saved Fixed Range VP Snapshots
+    // 2d6. #58 Named Saved Fixed Range VP Snapshots (Butterfly Cloud: Delta ← | → Volume Gold)
     if (vpSnapshots.length > 0) {
       for (const snap of vpSnapshots) {
         if (!snap.visible) continue;
@@ -5374,48 +5565,94 @@ export function OrderflowFootprintChart({
         const hiT = Math.max(snap.t1, snap.t2);
         const sx0 = Math.max(candleLeft, tsToX(loT) - colW * 0.45);
         const sx1 = Math.min(candleRight, tsToX(hiT) + colW * 0.45);
-        if (sx1 <= candleLeft || sx0 >= candleRight || sx1 <= sx0 + 6) continue;
+        if (sx1 <= candleLeft || sx0 >= candleRight || sx1 <= sx0 + 10) continue;
         const sub = sliceCandlesByTime(activeCandles, loT, hiT);
         if (sub.length < 1) continue;
         let minS = Infinity;
         let maxS = -Infinity;
         for (const c of sub) { if (c.l < minS) minS = c.l; if (c.h > maxS) maxS = c.h; }
+        if (!Number.isFinite(minS) || maxS <= minS) continue;
         const sRows = 32;
         const sStep = Math.max((maxS - minS) / sRows, 1e-6);
         const sBins = new Float64Array(sRows);
+        const sDelta = new Float64Array(sRows);
         let sMax = 1e-6;
+        let sMaxAbsD = 1e-6;
         let sPoc = 0;
         for (const c of sub) {
           const divS = getUnitDivisor(c);
-          const lIdx = Math.max(0, Math.floor((c.l - minS) / sStep));
-          const hIdx = Math.min(sRows - 1, Math.floor((c.h - minS) / sStep));
-          const perR = (c.v / divS) / Math.max(1, hIdx - lIdx + 1);
-          for (let bi = lIdx; bi <= hIdx; bi++) {
-            sBins[bi] += perR;
-            if (sBins[bi] > sMax) { sMax = sBins[bi]; sPoc = bi; }
+          if (c.levels.length > 0 && (c.isExactFootprint || c.hasSubBarProfile)) {
+            for (const lv of c.levels) {
+              const bi = Math.max(0, Math.min(sRows - 1, Math.floor((lv.price - minS) / sStep)));
+              const v = (lv.totalVol || lv.askVol + lv.bidVol) / divS;
+              const d = (lv.askVol - lv.bidVol) / divS;
+              sBins[bi] += v;
+              sDelta[bi] += d;
+              if (sBins[bi] > sMax) { sMax = sBins[bi]; sPoc = bi; }
+            }
+          } else {
+            const lIdx = Math.max(0, Math.floor((c.l - minS) / sStep));
+            const hIdx = Math.min(sRows - 1, Math.floor((c.h - minS) / sStep));
+            const touched = Math.max(1, hIdx - lIdx + 1);
+            const perR = (c.v / divS) / touched;
+            const signD = c.c >= c.o ? 1 : -1;
+            for (let bi = lIdx; bi <= hIdx; bi++) {
+              sBins[bi] += perR;
+              sDelta[bi] += perR * signD;
+              if (sBins[bi] > sMax) { sMax = sBins[bi]; sPoc = bi; }
+            }
           }
         }
-        const profW = Math.min(130, Math.max(28, (sx1 - sx0) * 0.55));
+        for (let bi = 0; bi < sRows; bi++) {
+          const ad = Math.abs(sDelta[bi]);
+          if (ad > sMaxAbsD) sMaxAbsD = ad;
+        }
+        const spanW = sx1 - sx0;
+        const halfW = Math.max(12, Math.min(spanW * 0.44, 130));
+        const zeroX = sx0 + spanW * 0.5;
+        const boxTop = Math.max(padTop, Math.min(priceToY(maxS), priceToY(minS)));
+        const boxBot = Math.min(padTop + plotH, Math.max(priceToY(maxS), priceToY(minS)));
+        if (boxBot <= boxTop + 2) continue;
+
         ctx.save();
-        ctx.fillStyle = hexToRgba(snap.color, 0.05);
-        ctx.fillRect(sx0, padTop, sx1 - sx0, plotH);
-        ctx.strokeStyle = hexToRgba(snap.color, 0.5);
-        ctx.setLineDash([3, 3]);
-        ctx.strokeRect(sx0 + 0.5, padTop + 0.5, sx1 - sx0 - 1, plotH - 1);
-        ctx.setLineDash([]);
+        ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.028)' : 'rgba(255, 255, 255, 0.045)';
+        ctx.fillRect(sx0, boxTop, spanW, boxBot - boxTop);
+        ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.16)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx0 + 0.5, boxTop + 0.5, spanW - 1, boxBot - boxTop - 1);
+
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.30)' : 'rgba(255, 255, 255, 0.28)';
+        ctx.beginPath();
+        ctx.moveTo(Math.round(zeroX) + 0.5, boxTop);
+        ctx.lineTo(Math.round(zeroX) + 0.5, boxBot);
+        ctx.stroke();
+
         for (let bi = 0; bi < sRows; bi++) {
           if (sBins[bi] <= 0) continue;
           const ryT = priceToY(minS + (bi + 1) * sStep);
           const ryB = priceToY(minS + bi * sStep);
-          const bh = Math.max(ryB - ryT - 0.5, 1);
-          const bw = (sBins[bi] / sMax) * profW;
-          ctx.fillStyle = hexToRgba(snap.color, bi === sPoc ? 0.72 : 0.28);
-          ctx.fillRect(sx0 + 1, ryT, bw, bh);
+          const midY = (ryT + ryB) * 0.5;
+          const bh = Math.max(1.5, Math.min(ryB - ryT - 0.6, 5.2));
+          const isPoc = bi === sPoc;
+
+          const dv = sDelta[bi];
+          if (Math.abs(dv) > sMaxAbsD * 0.002) {
+            const dw = Math.max(1.5, Math.min(halfW, (Math.abs(dv) / sMaxAbsD) * halfW));
+            ctx.globalAlpha = isPoc ? 1 : 0.78;
+            ctx.fillStyle = dv >= 0 ? gexPutBarCol : gexCallBarCol;
+            ctx.fillRect(zeroX - dw, midY - bh * 0.5, dw, bh);
+          }
+          const vw = Math.max(1.5, Math.min(halfW, (sBins[bi] / sMax) * halfW));
+          ctx.globalAlpha = isPoc ? 1 : 0.62;
+          ctx.fillStyle = gexNetFlipBarCol;
+          ctx.fillRect(zeroX, midY - bh * 0.5, vw, bh);
         }
-        ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-        ctx.fillStyle = snap.color;
+        ctx.globalAlpha = 1;
+        ctx.font = 'bold 8px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillStyle = gexNetFlipTextCol;
         ctx.textAlign = 'left';
-        ctx.fillText(`VP: ${snap.name}`, sx0 + 4, padTop + 16);
+        ctx.textBaseline = 'top';
+        ctx.fillText(`VP: ${snap.name}`, sx0 + 4, boxTop + 4);
         ctx.restore();
       }
     }
@@ -6637,15 +6874,23 @@ export function OrderflowFootprintChart({
         showGexDeltaCol &&
           gexVisible &&
           chartButterflyGrid &&
-          ((chartButterflyGrid.w0?.meta.feed === 'daily' && gexWingW > 0) ||
-            (chartButterflyGrid.w1?.meta.feed === 'daily' && dexWingW > 0)),
+          ([0, 1, 2] as const).some(
+            (si) =>
+              chartButterflyGrid.wings[si]?.kind === 'greek' &&
+              chartButterflyGrid.wings[si]?.meta.feed === 'daily' &&
+              layout.wingWidths[si] > 0,
+          ),
       );
       const has15mWing = Boolean(
         showGexDeltaCol &&
           gexVisible &&
           chartButterflyGrid &&
-          ((chartButterflyGrid.w0?.meta.feed === '15m' && gexWingW > 0) ||
-            (chartButterflyGrid.w1?.meta.feed === '15m' && dexWingW > 0)),
+          ([0, 1, 2] as const).some(
+            (si) =>
+              chartButterflyGrid.wings[si]?.kind === 'greek' &&
+              chartButterflyGrid.wings[si]?.meta.feed === '15m' &&
+              layout.wingWidths[si] > 0,
+          ),
       );
 
       if (renderLines && effectiveGexDaily) {
@@ -6889,7 +7134,8 @@ export function OrderflowFootprintChart({
       let localMaxTotal = 1e-6;
       let avgCandleCellVol = 1e-6;
       const candleIsExact = Boolean(c.isExactFootprint || c.hasExchangeDelta);
-      const candleAllowFootprint = !exactTicksOnly || candleIsExact;
+      const candleHasProfile = Boolean(c.hasSubBarProfile && levels.length > 0);
+      const candleAllowFootprint = !exactTicksOnly || candleIsExact || candleHasProfile;
       const isPureExactCandle = Boolean(c.isExactFootprint && !c.hasSubBarProfile && levels.length >= 4);
 
       if (needDisplayRows && candleAllowFootprint && levels.length > 0) {
@@ -8282,49 +8528,70 @@ export function OrderflowFootprintChart({
       ctx.restore();
     }
 
-    // 6. FIXED RANGE VOLUME PROFILE ONLY + GREEN (+Δ) / RED (−Δ) DELTA LEVELS
+    // 6. FIXED RANGE VOLUME PROFILE BUTTERFLY CLOUD (Left = Delta color-synced to GEX + / -, Right = Gold Volume Profile, wrapped in super see-through light white box)
     if (showLeftVp && vpSourceInfo.startTs !== null && vpSourceInfo.endTs !== null) {
       const rx0Raw = tsToX(vpSourceInfo.startTs) - colW * 0.5;
       const rx1Raw = tsToX(vpSourceInfo.endTs) + colW * 0.5;
       const rx0 = Math.max(candleLeft, Math.min(candleRight - 14, rx0Raw));
       const rx1 = Math.max(rx0 + 14, Math.min(candleRight, rx1Raw));
       const rangeW = rx1 - rx0;
-      const maxHistW = Math.min(Math.max(rangeW * 0.62, 48), 210);
       const slotH = plotH / Math.max(rowBins, 1);
-      const barH = Math.max(2.0, Math.min(slotH - 0.8, 5.2));
+      const barH = Math.max(1.8, Math.min(slotH - 0.7, 5.2));
+
+      // Tightly wrap the price range of the candles included in the Fixed Range VP
+      let rangeMinP = Infinity;
+      let rangeMaxP = -Infinity;
+      for (let i = 0; i < vpSourceInfo.slice.length; i++) {
+        const c = vpSourceInfo.slice[i];
+        if (c.l < rangeMinP) rangeMinP = c.l;
+        if (c.h > rangeMaxP) rangeMaxP = c.h;
+      }
+      const boxTop =
+        Number.isFinite(rangeMaxP) && rangeMaxP > rangeMinP
+          ? Math.max(padTop, Math.min(priceToY(rangeMaxP), priceToY(rangeMinP)))
+          : padTop;
+      const boxBot =
+        Number.isFinite(rangeMinP) && rangeMaxP > rangeMinP
+          ? Math.min(padTop + plotH, Math.max(priceToY(rangeMaxP), priceToY(rangeMinP)))
+          : padTop + plotH;
+      const boxH = Math.max(4, boxBot - boxTop);
+
+      const zeroX = rx0 + rangeW * 0.5;
+      const halfW = Math.max(14, Math.min(rangeW * 0.45, 190));
 
       ctx.save();
-      // Crisp Fixed Range vertical brackets & subtle frame
-      ctx.fillStyle = isLight ? 'rgba(56, 189, 248, 0.035)' : 'rgba(56, 189, 248, 0.035)';
-      ctx.fillRect(rx0, padTop, rangeW, plotH);
+      // Super see-through light white box framing the included Volume Profile area
+      ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.028)' : 'rgba(255, 255, 255, 0.045)';
+      ctx.fillRect(rx0, boxTop, rangeW, boxH);
+      ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.18)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rx0 + 0.5, boxTop + 0.5, Math.max(0, rangeW - 1), Math.max(0, boxH - 1));
 
-      ctx.strokeStyle = hoveredVpEdge === 'left' || dragStateRef.current.mode === 'drag_vp_left'
-        ? '#38bdf8'
-        : isLight
-          ? 'rgba(14, 165, 233, 0.55)'
-          : 'rgba(56, 189, 248, 0.55)';
-      ctx.lineWidth = hoveredVpEdge === 'left' ? 2.2 : 1.3;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(rx0) + 0.5, padTop);
-      ctx.lineTo(Math.round(rx0) + 0.5, padTop + plotH);
-      ctx.stroke();
-
-      ctx.strokeStyle = hoveredVpEdge === 'right' || dragStateRef.current.mode === 'drag_vp_right'
-        ? '#38bdf8'
-        : isLight
-          ? 'rgba(14, 165, 233, 0.55)'
-          : 'rgba(56, 189, 248, 0.55)';
-      ctx.lineWidth = hoveredVpEdge === 'right' ? 2.2 : 1.3;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(rx1) + 0.5, padTop);
-      ctx.lineTo(Math.round(rx1) + 0.5, padTop + plotH);
-      ctx.stroke();
+      // Subtle interactive left/right edge highlights on hover/drag
+      const isLeftAct = hoveredVpEdge === 'left' || dragStateRef.current.mode === 'drag_vp_left';
+      const isRightAct = hoveredVpEdge === 'right' || dragStateRef.current.mode === 'drag_vp_right';
+      if (isLeftAct) {
+        ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.55)' : 'rgba(255, 255, 255, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(rx0) + 0.5, boxTop);
+        ctx.lineTo(Math.round(rx0) + 0.5, boxBot);
+        ctx.stroke();
+      }
+      if (isRightAct) {
+        ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.55)' : 'rgba(255, 255, 255, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(rx1) + 0.5, boxTop);
+        ctx.lineTo(Math.round(rx1) + 0.5, boxBot);
+        ctx.stroke();
+      }
 
       // Subtle interactive grab handles centered vertically on the range borders
-      const handleY = padTop + plotH * 0.5;
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillRect(rx0 - 2, handleY - 12, 4, 24);
-      ctx.fillRect(rx1 - 2, handleY - 12, 4, 24);
+      const handleY = boxTop + boxH * 0.5;
+      ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(255, 255, 255, 0.36)';
+      ctx.fillRect(rx0 - 1.5, handleY - 12, 3, 24);
+      ctx.fillRect(rx1 - 1.5, handleY - 12, 3, 24);
 
       if (sideProfiles.vpMax > 1e-6) {
         let rangeNetDelta = 0;
@@ -8332,100 +8599,153 @@ export function OrderflowFootprintChart({
           rangeNetDelta += sideProfiles.ofDeltaByBin[i];
         }
 
-        // Fixed Range Header Badge inside range
-        const vpTag = `FIXED VP (${vpSourceInfo.slice.length}c) · Net Δ ${fmtSummarySigned(rangeNetDelta)}`;
-        ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
-        const tagW = Math.min(Math.max(ctx.measureText(vpTag).width + 12, 110), Math.max(rangeW, 130));
-        ctx.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(10,14,22,0.88)';
-        ctx.fillRect(rx0 + 4, padTop + 4, tagW, 15);
-        ctx.strokeStyle = isLight ? 'rgba(14,165,233,0.4)' : 'rgba(56,189,248,0.45)';
+        // Single faint center zero spine (Delta ← | → Volume)
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.34)' : 'rgba(255, 255, 255, 0.30)';
         ctx.lineWidth = 1;
-        ctx.strokeRect(rx0 + 4.5, padTop + 4.5, tagW - 1, 14);
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = rangeNetDelta >= 0 ? '#10b981' : '#f43f5e';
-        ctx.fillText(vpTag, rx0 + 10, padTop + 11.5);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(zeroX) + 0.5, boxTop);
+        ctx.lineTo(Math.round(zeroX) + 0.5, boxBot);
+        ctx.stroke();
+
+        // Compact header badge centered at top of the box
+        if (rangeW >= 96) {
+          const leftTxt = `Δ ${fmtSummarySigned(rangeNetDelta)}`;
+          const rightTxt = `VOL (${vpSourceInfo.slice.length}c)`;
+          ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, monospace';
+          const lw = ctx.measureText(leftTxt).width;
+          const rw = ctx.measureText(rightTxt).width;
+          const badgeW = lw + rw + 24;
+          const badgeX = Math.max(rx0 + 4, Math.min(rx1 - badgeW - 4, zeroX - badgeW * 0.5));
+          const badgeY = Math.max(padTop + 3, boxTop + 4);
+          ctx.fillStyle = isLight ? 'rgba(255,255,255,0.88)' : 'rgba(9,13,21,0.82)';
+          ctx.beginPath();
+          ctx.roundRect(badgeX, badgeY, badgeW, 15, 3);
+          ctx.fill();
+          ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.16)' : 'rgba(255,255,255,0.18)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          ctx.fillStyle = rangeNetDelta >= 0 ? gexPutTextCol : gexCallTextCol;
+          ctx.fillText(leftTxt, badgeX + 7, badgeY + 7.5);
+          ctx.fillStyle = isLight ? 'rgba(15,23,42,0.3)' : 'rgba(255,255,255,0.28)';
+          ctx.fillRect(badgeX + lw + 12, badgeY + 3, 1, 9);
+          ctx.fillStyle = gexNetFlipTextCol;
+          ctx.fillText(rightTxt, badgeX + lw + 17, badgeY + 7.5);
+        }
+
+        // Clip butterfly bars neatly inside the white box
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(rx0, boxTop, rangeW, boxH);
+        ctx.clip();
 
         for (let i = 0; i < rowBins; i++) {
           const tot = sideProfiles.vpTotals[i];
-          if (tot <= 1e-6) continue;
+          const dVal = sideProfiles.ofDeltaByBin[i];
+          if (tot <= 1e-6 && Math.abs(dVal) <= 1e-6) continue;
           const pMid = sideProfiles.baseMinP + (i + 0.5) * sideProfiles.binStep;
           const ry = priceToY(pMid);
+          if (ry < boxTop - barH - 2 || ry > boxBot + barH + 2) continue;
           const yTop = ry - barH * 0.5;
           const isPoc = i === sideProfiles.vpPocIdx;
           const inVa = i >= sideProfiles.vpVaLo && i <= sideProfiles.vpVaHi;
 
-          // 1) Volume Profile Histogram anchored inside Fixed Range (left-to-right)
-          const vpLen = Math.max((tot / sideProfiles.vpMax) * maxHistW, 3);
-          ctx.fillStyle = isPoc
-            ? isLight
-              ? 'rgba(217, 119, 6, 0.58)'
-              : 'rgba(245, 158, 11, 0.55)'
-            : inVa
-              ? isLight
-                ? 'rgba(14, 165, 233, 0.30)'
-                : 'rgba(56, 189, 248, 0.28)'
-              : isLight
-                ? 'rgba(100, 116, 139, 0.20)'
-                : 'rgba(100, 116, 139, 0.24)';
-          ctx.fillRect(rx0 + 1, yTop, vpLen, barH);
-
-          // 2) Green (+Δ) / Red (-Δ) Delta Level Bar overlaid inside VP row
-          const dVal = sideProfiles.ofDeltaByBin[i];
+          // Left wing: Delta Profile (+Δ = same color as +GEX, -Δ = same color as -GEX)
           if (Math.abs(dVal) > 1e-6) {
             const deltaRel = Math.min(1, Math.abs(dVal) / Math.max(sideProfiles.maxAbsOfDelta, 1e-6));
-            const deltaLen = Math.max(2.5, maxHistW * 0.68 * deltaRel);
+            const deltaLen = Math.max(1.8, halfW * deltaRel);
             const isPosD = dVal >= 0;
-            ctx.fillStyle = isPosD
-              ? isLight
-                ? 'rgba(5, 150, 105, 0.88)'
-                : 'rgba(16, 185, 129, 0.90)'
-              : isLight
-                ? 'rgba(220, 38, 38, 0.88)'
-                : 'rgba(244, 63, 94, 0.90)';
-            ctx.fillRect(rx0 + 1, yTop + barH * 0.14, deltaLen, Math.max(1.4, barH * 0.72));
+            ctx.globalAlpha = isPoc ? 1 : inVa ? 0.94 : 0.58;
+            ctx.fillStyle = isPosD ? gexPutBarCol : gexCallBarCol;
+            ctx.fillRect(zeroX - deltaLen, yTop, deltaLen, barH);
 
-            // Green/Red signed delta readout labels at prominent Delta levels
-            if (Math.abs(dVal) >= sideProfiles.maxAbsOfDelta * 0.42 && barH >= 3.2 && rangeW >= 95) {
+            // Signed delta readout at prominent levels
+            if (Math.abs(dVal) >= sideProfiles.maxAbsOfDelta * 0.45 && barH >= 3.2 && rangeW >= 140) {
               const dTxt = fmtSummarySigned(dVal, true);
-              const labelX = Math.min(rx1 - 4, rx0 + Math.max(vpLen, deltaLen) + 5);
-              if (labelX + 26 < rx1) {
+              const labelX = zeroX - deltaLen - 4;
+              if (labelX - 24 > rx0) {
+                ctx.globalAlpha = 1;
                 ctx.font = 'bold 8px ui-monospace, SFMono-Regular, monospace';
-                ctx.textAlign = 'left';
+                ctx.textAlign = 'right';
                 ctx.textBaseline = 'middle';
                 ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.85)' : 'rgba(10,13,20,0.88)';
                 ctx.lineWidth = 2.2;
                 ctx.strokeText(dTxt, labelX, ry);
-                ctx.fillStyle = isPosD ? (isLight ? '#047857' : '#34d399') : isLight ? '#b91c1c' : '#fb7185';
+                ctx.fillStyle = isPosD ? gexPutTextCol : gexCallTextCol;
                 ctx.fillText(dTxt, labelX, ry);
               }
             }
           }
 
-          if (isPoc) {
-            ctx.strokeStyle = pocBorderCol;
-            ctx.lineWidth = 1.1;
-            ctx.strokeRect(rx0 + 1, yTop, vpLen, barH);
+          // Right wing: Volume Profile (Gold, blue on white_gold colorway)
+          if (tot > 1e-6) {
+            const vpLen = Math.max(1.8, (tot / sideProfiles.vpMax) * halfW);
+            ctx.globalAlpha = isPoc ? 1 : inVa ? 0.88 : 0.44;
+            ctx.fillStyle = gexNetFlipBarCol;
+            ctx.fillRect(zeroX, yTop, vpLen, barH);
+
+            if (isPoc) {
+              ctx.globalAlpha = 1;
+              ctx.strokeStyle = gexNetFlipLineCol;
+              ctx.lineWidth = 1.1;
+              ctx.strokeRect(zeroX, yTop, vpLen, barH);
+            }
           }
+        }
+        ctx.restore();
+
+        // Clean POC hairline spanning the included box
+        const pocY = Math.round(priceToY(sideProfiles.vpPocPrice)) + 0.5;
+        if (pocY >= boxTop && pocY <= boxBot) {
+          ctx.globalAlpha = 0.85;
+          ctx.strokeStyle = gexNetFlipLineCol;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(rx0, pocY);
+          ctx.lineTo(rx1, pocY);
+          ctx.stroke();
         }
       }
       ctx.restore();
     }
 
-    // 6b. Static Chart-Anchored Butterfly Clouds (0, 1, or 2 user-selected clouds — pure sharp horizontal bars pinned directly to priceToY(strike) so panning/stretching/resizing moves & stretches them pixel-for-pixel with the chart)
+    // 6b. Static Chart-Anchored Butterfly Clouds (up to 3 user-selected clouds: GEX, DEX, and/or Volume/Delta)
     if (
       showGexDeltaCol &&
       gexVisible &&
       activeButterflyPair &&
       chartButterflyGrid &&
-      ((chartButterflyGrid.w0 && gexWingW > 0) || (chartButterflyGrid.w1 && dexWingW > 0))
+      ([0, 1, 2] as const).some((si) => chartButterflyGrid.wings[si] && layout.wingWidths[si] > 0)
     ) {
       const PUT_COL = gexPutBarCol; // Up-candle color (green normally)
       const CALL_COL = gexCallBarCol; // Down-candle color (red normally)
       const NET_COL = gexNetFlipBarCol; // Golden normally, blue on white_gold colorway
 
+      type GreekWing = Extract<NonNullable<(typeof chartButterflyGrid.wings)[number]>, { kind: 'greek' }>;
+      type VpWing = Extract<NonNullable<(typeof chartButterflyGrid.wings)[number]>, { kind: 'vp' }>;
+
+      // Super see-through light white box around included candles for any active ready VP/Δ wing
+      ([0, 1, 2] as const).forEach((si) => {
+        const w = chartButterflyGrid.wings[si];
+        if (!w || w.kind !== 'vp' || !w.ready || layout.wingWidths[si] <= 0) return;
+        const bx0 = Math.max(candleLeft, tsToX(w.startTs) - colW * 0.5);
+        const bx1 = Math.min(candleRight, tsToX(w.endTs) + colW * 0.5);
+        const byTop = Math.max(padTop, Math.min(priceToY(w.maxP), priceToY(w.minP)));
+        const byBot = Math.min(padTop + plotH, Math.max(priceToY(w.maxP), priceToY(w.minP)));
+        if (bx1 > bx0 + 2 && byBot > byTop + 2) {
+          ctx.save();
+          ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.028)' : 'rgba(255, 255, 255, 0.045)';
+          ctx.fillRect(bx0, byTop, bx1 - bx0, byBot - byTop);
+          ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.16)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(Math.round(bx0) + 0.5, Math.round(byTop) + 0.5, Math.max(1, Math.round(bx1 - bx0) - 1), Math.max(1, Math.round(byBot - byTop) - 1));
+          ctx.restore();
+        }
+      });
+
       const drawCleanButterflyWing = (
-        wingMeta: NonNullable<typeof chartButterflyGrid.w0>,
+        wingMeta: GreekWing,
         zeroX: number,
         wingW: number,
       ) => {
@@ -8503,8 +8823,104 @@ export function OrderflowFootprintChart({
         ctx.restore();
       };
 
+      const drawVpButterflyWing = (wingMeta: VpWing, zeroX: number, wingW: number) => {
+        const halfW = wingW * 0.49;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(zeroX - halfW - 2, padTop, halfW * 2 + 4, plotH);
+        ctx.clip();
+
+        // Single faint center zero spine (matching GEX butterfly)
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.32)' : 'rgba(148, 163, 184, 0.36)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(zeroX) + 0.5, padTop);
+        ctx.lineTo(Math.round(zeroX) + 0.5, padTop + plotH);
+        ctx.stroke();
+
+        if (!wingMeta.ready || wingMeta.rows.length === 0) {
+          ctx.restore();
+          return;
+        }
+
+        const binPitchPx = Math.max(
+          2,
+          Math.abs(priceToY(wingMeta.minP) - priceToY(wingMeta.minP + wingMeta.binStep)),
+        );
+        const barH = Math.max(1.5, Math.min(7, binPitchPx * 0.72));
+        const maxVol = Math.max(wingMeta.maxVol, 1e-6);
+        const maxSideD = Math.max(wingMeta.maxSideDelta, 1e-6);
+        const isHoveredVp = wingHover?.cloudId === 'volume_delta';
+
+        for (let i = 0; i < wingMeta.rows.length; i++) {
+          const item = wingMeta.rows[i];
+          const gy = priceToY(item.price);
+          if (gy < padTop - barH - 2 || gy > padTop + plotH + barH + 2) continue;
+
+          const isHovBar =
+            isHoveredVp && wingHover !== null && wingHover.strikeKey === item.binIdx;
+          const isHovDelta = isHovBar && wingHover?.vpSide === 'delta';
+          const isHovVol = isHovBar && wingHover?.vpSide === 'volume';
+
+          if (isHovDelta) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.09)' : 'rgba(255, 255, 255, 0.11)';
+            ctx.fillRect(zeroX - halfW, gy - Math.max(barH + 2, binPitchPx * 0.9) * 0.5, halfW, Math.max(barH + 2, binPitchPx * 0.9));
+          } else if (isHovVol) {
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.09)' : 'rgba(255, 255, 255, 0.11)';
+            ctx.fillRect(zeroX, gy - Math.max(barH + 2, binPitchPx * 0.9) * 0.5, halfW, Math.max(barH + 2, binPitchPx * 0.9));
+          }
+
+          // LEFT wing: Proportional +Δ (PUT_COL) and −Δ (CALL_COL) side-by-side
+          // Total width scales by (pos + neg); each color keeps its true share of the bar.
+          // Greater side renders first on the left; smaller side rests on the right against the spine.
+          const totalSide = item.posDelta + item.negDelta;
+          if (totalSide > maxSideD * 0.002) {
+            const totalW = Math.max(2, Math.min(halfW, (totalSide / maxSideD) * halfW));
+            const posW = (item.posDelta / totalSide) * totalW;
+            const negW = totalW - posW;
+            const barY = gy - barH * 0.5;
+            ctx.globalAlpha = isHovDelta ? 1 : item.inVa ? 0.96 : 0.72;
+            if (item.posDelta >= item.negDelta) {
+              if (posW > 0) {
+                ctx.fillStyle = PUT_COL;
+                ctx.fillRect(zeroX - totalW, barY, posW, barH);
+              }
+              if (negW > 0) {
+                ctx.fillStyle = CALL_COL;
+                ctx.fillRect(zeroX - negW, barY, negW, barH);
+              }
+            } else {
+              if (negW > 0) {
+                ctx.fillStyle = CALL_COL;
+                ctx.fillRect(zeroX - totalW, barY, negW, barH);
+              }
+              if (posW > 0) {
+                ctx.fillStyle = PUT_COL;
+                ctx.fillRect(zeroX - posW, barY, posW, barH);
+              }
+            }
+          }
+
+          // RIGHT wing: Volume Profile (Gold — blue on white_gold)
+          if (item.vol > maxVol * 0.002) {
+            const vw = Math.max(1.5, Math.min(halfW, (item.vol / maxVol) * halfW));
+            ctx.globalAlpha = isHovVol ? 1 : item.isPoc ? 1 : item.inVa ? 0.92 : 0.58;
+            ctx.fillStyle = NET_COL;
+            ctx.fillRect(zeroX, gy - barH * 0.5, vw, barH);
+            if (item.isPoc) {
+              ctx.strokeStyle = isLight ? '#0f172a' : '#ffffff';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(zeroX + 0.5, gy - barH * 0.5 + 0.5, Math.max(1, vw - 1), Math.max(1, barH - 1));
+            }
+          }
+        }
+        ctx.restore();
+      };
+
       const drawWingLevelLabels = (
-        wingMeta: NonNullable<typeof chartButterflyGrid.w0>,
+        wingMeta: GreekWing,
         zeroX: number,
         wingW: number,
         isRightWingWithLeftNeighbor: boolean,
@@ -8649,21 +9065,29 @@ export function OrderflowFootprintChart({
         ctx.restore();
       };
 
-      const hasW0 = Boolean(chartButterflyGrid.w0 && gexWingW > 0);
-      const hasW1 = Boolean(chartButterflyGrid.w1 && dexWingW > 0);
-      if (hasW0) {
-        drawCleanButterflyWing(chartButterflyGrid.w0!, layout.gexZeroX, gexWingW);
-      }
-      if (hasW1) {
-        drawCleanButterflyWing(chartButterflyGrid.w1!, layout.dexZeroX, dexWingW);
-      }
-      // Draw prominent CW / PW / FLIP badges after both wings so they are never covered by bars
-      if (hasW0) {
-        drawWingLevelLabels(chartButterflyGrid.w0!, layout.gexZeroX, gexWingW, false);
-      }
-      if (hasW1) {
-        drawWingLevelLabels(chartButterflyGrid.w1!, layout.dexZeroX, dexWingW, hasW0);
-      }
+      // Draw all active wings first
+      ([0, 1, 2] as const).forEach((si) => {
+        const w = chartButterflyGrid.wings[si];
+        const ww = layout.wingWidths[si];
+        const zx = layout.wingZeros[si];
+        if (!w || ww <= 0) return;
+        if (w.kind === 'greek') {
+          drawCleanButterflyWing(w, zx, ww);
+        } else {
+          drawVpButterflyWing(w, zx, ww);
+        }
+      });
+
+      // Draw prominent CW / PW / FLIP badges after all wings so they are never covered by bars
+      let seenLeftGreek = false;
+      ([0, 1, 2] as const).forEach((si) => {
+        const w = chartButterflyGrid.wings[si];
+        const ww = layout.wingWidths[si];
+        const zx = layout.wingZeros[si];
+        if (!w || ww <= 0 || w.kind !== 'greek') return;
+        drawWingLevelLabels(w, zx, ww, seenLeftGreek);
+        seenLeftGreek = true;
+      });
     }
 
     // 6c. Right-Edge Resting Orders (Green Buyers / Red Sellers flush left of Price Axis; read live from domBookRef to keep 1ms sweeps zero-overhead)
@@ -10417,6 +10841,17 @@ export function OrderflowFootprintChart({
         x <= _tsX(vpSourceInfo.endTs) + vpColW * 0.5,
     );
 
+    const hoveredWingSlot: 0 | 1 | 2 | null =
+      showGexDeltaCol && gexVisible && chartButterflyGrid
+        ? (([2, 1, 0] as const).find(
+            (si) =>
+              chartButterflyGrid.wings[si] &&
+              layout.wingWidths[si] > 0 &&
+              x >= layout.wingZeros[si] - layout.wingWidths[si] * 0.5 - 3 &&
+              x <= layout.wingZeros[si] + layout.wingWidths[si] * 0.5 + 3,
+          ) ?? null)
+        : null;
+
     const colZone: 'plot' | 'axis' | 'gex' | 'dex' | 'dom' | 'vp' | 'of_delta' | 'tpo' =
       x >= layout.priceAxisX
         ? 'axis'
@@ -10424,25 +10859,73 @@ export function OrderflowFootprintChart({
           ? 'tpo'
           : showDomCol && layout.domEdgeW > 0 && x >= layout.domLeft && x <= layout.domRight
             ? 'dom'
-            : showGexDeltaCol && gexVisible && chartButterflyGrid?.w1 && layout.dexWingW > 0 && x >= layout.dexZeroX - layout.dexWingW * 0.5 - 3 && x <= layout.dexZeroX + layout.dexWingW * 0.5 + 3
-              ? 'dex'
-              : showGexDeltaCol && gexVisible && chartButterflyGrid?.w0 && layout.gexWingW > 0 && x >= layout.gexZeroX - layout.gexWingW * 0.5 - 3 && x <= layout.gexZeroX + layout.gexWingW * 0.5 + 3
+            : hoveredWingSlot !== null
+              ? hoveredWingSlot === 0
                 ? 'gex'
-                : inFixedVp
-                  ? 'vp'
-                  : 'plot';
+                : 'dex'
+              : inFixedVp
+                ? 'vp'
+                : 'plot';
 
     const colW = layout.candleW / Math.max(visibleWindow.slotsCount, 1);
     const rawIdx = Math.floor((Math.min(x, layout.candleRight - 1) - layout.candleLeft) / Math.max(colW, 1) - visibleWindow.firstBarSlot);
     const candle = rawIdx >= 0 && rawIdx < vis.length ? vis[rawIdx] : null;
     const priceAtCursor = chartStats.maxP - ((y - layout.padTop) / plotH) * (chartStats.maxP - chartStats.minP);
 
-    // Exact priceToY-anchored hover lookup for active butterfly cloud(s) (matches drawCleanButterflyWing 1:1)
-    if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && (colZone === 'gex' || colZone === 'dex')) {
-      const slot = colZone === 'gex' ? 0 : 1;
-      const wingMeta = slot === 0 ? chartButterflyGrid.w0 : chartButterflyGrid.w1;
-      if (!wingMeta || wingMeta.rows.length === 0) {
+    // Exact priceToY-anchored hover lookup for active butterfly cloud(s) (GEX/DEX + Volume/Delta)
+    if (showGexDeltaCol && gexVisible && activeButterflyPair && chartButterflyGrid && hoveredWingSlot !== null) {
+      const wingMeta = chartButterflyGrid.wings[hoveredWingSlot];
+      if (!wingMeta || (wingMeta.kind === 'vp' && !wingMeta.ready) || wingMeta.rows.length === 0) {
         setWingHover(null);
+      } else if (wingMeta.kind === 'vp') {
+        const spanP = Math.max(chartStats.maxP - chartStats.minP, 1e-6);
+        const binPitchPx = (wingMeta.binStep / spanP) * plotH;
+        const maxSnap = Math.max(8, Math.min(28, binPitchPx * 0.65));
+        let bestRow: (typeof wingMeta.rows)[number] | null = null;
+        let bestDist = maxSnap + 1;
+        for (let i = 0; i < wingMeta.rows.length; i++) {
+          const item = wingMeta.rows[i];
+          const barY = layout.padTop + ((chartStats.maxP - item.price) / spanP) * plotH;
+          if (barY < layout.padTop - maxSnap || barY > layout.padTop + plotH + maxSnap) continue;
+          const d = Math.abs(barY - y);
+          if (d <= maxSnap && d < bestDist) {
+            bestDist = d;
+            bestRow = item;
+          }
+        }
+        if (bestRow) {
+          const vpSide: 'delta' | 'volume' = x < layout.wingZeros[hoveredWingSlot] ? 'delta' : 'volume';
+          setWingHover({
+            cloudId: 'volume_delta',
+            strikeKey: bestRow.binIdx,
+            label: vpSide === 'volume' ? `Volume · ${wingMeta.tfLabel}` : `Delta · ${wingMeta.tfLabel}`,
+            metric: 'vp_delta',
+            strike: bestRow.price,
+            nqStrike: bestRow.price,
+            putVal: null,
+            callVal: null,
+            netVal: bestRow.vol,
+            callOi: 0,
+            putOi: 0,
+            confPct: null,
+            isCw: false,
+            isPw: false,
+            isFlip: false,
+            vpVol: bestRow.vol,
+            vpDelta: bestRow.delta,
+            vpPosDelta: bestRow.posDelta,
+            vpNegDelta: bestRow.negDelta,
+            vpSide,
+            vpIsPoc: bestRow.isPoc,
+            vpInVa: bestRow.inVa,
+            vpTfLabel: wingMeta.tfLabel,
+            vpCandles: wingMeta.candleCount,
+            x: e.clientX,
+            y: e.clientY,
+          });
+        } else {
+          setWingHover(null);
+        }
       } else {
         const spanP = Math.max(chartStats.maxP - chartStats.minP, 1e-6);
         const strikePitchPx = (wingMeta.medianStrikeStep / spanP) * plotH;
@@ -10939,11 +11422,51 @@ export function OrderflowFootprintChart({
         {/* Clean Right Utility Controls (TradingView-Style: Clouds · Indicators · Drawings · Replay · Palette · Zoom · Live · Full) */}
         <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
           {showGexDeltaCol && gexVisible && activeButterflyPair && (
-            <ButterflyCloudSelectorInline
-              compact
-              value={activeButterflyPair}
-              onChange={handleButterflyPairChange}
-            />
+            <>
+              <ButterflyCloudSelectorInline
+                compact
+                value={activeButterflyPair}
+                onChange={handleButterflyPairChange}
+              />
+              {([0, 1, 2] as const).map((slotIdx) => {
+                if (activeButterflyPair[slotIdx] !== 'volume_delta') return null;
+                const savedTf = vpButterflyTfs[slotIdx];
+                const picker = vpPickerState[slotIdx];
+                const isOpen = picker && picker.step !== 'done';
+                const wingInfo = chartButterflyGrid?.wings[slotIdx];
+                const tfLabel =
+                  wingInfo && wingInfo.kind === 'vp' && wingInfo.ready && (savedTf?.unit === 'current_day' || savedTf?.unit === 'previous_day')
+                    ? wingInfo.tfLabel
+                    : formatVpButterflyTf(savedTf);
+                return (
+                  <button
+                    key={`vp-tf-btn-${slotIdx}`}
+                    type="button"
+                    onClick={() =>
+                      setVpPickerState((cur) => ({
+                        ...cur,
+                        [slotIdx]:
+                          isOpen && savedTf
+                            ? { step: 'done', unit: savedTf.unit }
+                            : { step: 'unit', unit: null },
+                      }))
+                    }
+                    title={`Change Volume / Delta Profile timeframe (Wing ${slotIdx + 1})`}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      isOpen
+                        ? 'border-yellow-400 bg-yellow-400/20 text-yellow-100'
+                        : 'border-yellow-400/50 bg-[#0b0f17] text-yellow-200 hover:border-yellow-300 hover:bg-yellow-400/10'
+                    }`}
+                  >
+                    {savedTf?.unit === 'current_day' && (
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    )}
+                    <span>VP TF: {tfLabel}</span>
+                    <ChevronDown className={`w-3 h-3 opacity-80 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                  </button>
+                );
+              })}
+            </>
           )}
           {/* Indicators Tab / Modal */}
           <div className="relative" ref={settingsRef}>
@@ -10951,8 +11474,6 @@ export function OrderflowFootprintChart({
               const activeIndCount =
                 (vwapCfg.enabled && vwapCfg.visible ? 1 : 0) +
                 (hvnCfg.enabled && hvnCfg.visible ? 1 : 0) +
-                (anchoredVpCfg.enabled && anchoredVpCfg.visible ? 1 : 0) +
-                (compositeVpCfg.enabled && compositeVpCfg.visible ? 1 : 0) +
                 (simpleTpoCfg.enabled && simpleTpoCfg.visible ? 1 : 0) +
                 (deltaFlipCfg.enabled && deltaFlipCfg.visible ? 1 : 0) +
                 (poorHlCfg.enabled && poorHlCfg.visible ? 1 : 0) +
@@ -11078,26 +11599,6 @@ export function OrderflowFootprintChart({
                             accent: 'text-emerald-300',
                             onToggle: (v: boolean) => setHvnCfg((p) => ({ ...p, enabled: v })),
                             onVis: () => setHvnCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'svp' as const,
-                            title: 'Session & Fixed Volume Profile',
-                            subtitle: `${anchoredVpCfg.anchor.toUpperCase()} · ${anchoredVpCfg.nodeColorMode.toUpperCase()} · ${anchoredVpCfg.vaPct}% VA`,
-                            enabled: anchoredVpCfg.enabled,
-                            visible: anchoredVpCfg.visible,
-                            accent: 'text-amber-300',
-                            onToggle: (v: boolean) => setAnchoredVpCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setAnchoredVpCfg((p) => ({ ...p, visible: !p.visible })),
-                          },
-                          {
-                            id: 'composite_vp' as const,
-                            title: 'Composite Multi-Day VP',
-                            subtitle: `${compositeVpCfg.lookbackDays}D Composite · ${compositeVpCfg.vaPct}% VA`,
-                            enabled: compositeVpCfg.enabled,
-                            visible: compositeVpCfg.visible,
-                            accent: 'text-indigo-300',
-                            onToggle: (v: boolean) => setCompositeVpCfg((p) => ({ ...p, enabled: v })),
-                            onVis: () => setCompositeVpCfg((p) => ({ ...p, visible: !p.visible })),
                           },
                           {
                             id: 'tpo' as const,
@@ -12508,7 +13009,12 @@ export function OrderflowFootprintChart({
                   const dlDexNeg = effectiveDex15m ? findPeakDex(liveGexContext.allDelayedRows, -1) : null;
                   const activeDailyCard = effectiveGexDaily || effectiveDexDaily;
                   const active15mCard = effectiveGex15m || effectiveDex15m;
-                  const bothEmpty = Boolean(activeButterflyPair && activeButterflyPair[0] === 'none' && activeButterflyPair[1] === 'none');
+                  const bothEmpty = Boolean(
+                    activeButterflyPair &&
+                      activeButterflyPair[0] === 'none' &&
+                      activeButterflyPair[1] === 'none' &&
+                      activeButterflyPair[2] === 'none',
+                  );
                   return (
                     <div className="space-y-3 font-mono text-[11px]">
                       <div className="flex items-center justify-between">
@@ -13155,7 +13661,7 @@ export function OrderflowFootprintChart({
                               ranks: [1, 2, 3, 4, 5, 6, 7],
                               hiddenStrikes: [],
                             });
-                            handleButterflyPairChange(['15m_gex', '15m_dex']);
+                            handleButterflyPairChange(['15m_gex', '15m_dex', 'volume_delta']);
                           }}
                           className="px-2.5 py-1 rounded border border-[#1e2736] bg-[#111621] text-[10px] text-slate-300 hover:text-white hover:border-slate-500 transition-colors"
                         >
@@ -14183,68 +14689,17 @@ export function OrderflowFootprintChart({
         </div>
       )}
 
-      {/* Live Candle / Level / Indicators HUD Readout Bar (strict fixed height to eliminate non-fullscreen twitching) */}
-      <div className="h-8 min-h-[32px] max-h-[32px] px-3.5 border-b border-[#1e2736] bg-[#080b11] flex flex-nowrap items-center justify-between gap-3 text-[11px] font-mono tabular-nums overflow-hidden whitespace-nowrap">
+      {/* Clean Slim Timestamp & Contextual Hover Readout Bar */}
+      <div className="h-7 min-h-[28px] max-h-[28px] px-3 border-b border-[#1e2736]/80 bg-[#080b11] flex flex-nowrap items-center justify-between gap-3 text-[11px] font-mono tabular-nums overflow-hidden whitespace-nowrap">
         {activeCandle ? (
-          <div className="flex flex-nowrap items-center gap-3 text-slate-300 min-w-0 flex-1 overflow-hidden">
-            <span className="text-sky-400 font-semibold">{formatChartCandleTime(activeCandle.t, timeframe, activeTz, true)} {getTimezoneSuffix(activeTz)}</span>
-            <span>
-              O {fmtAxisPrice(activeCandle.o)} · H {fmtAxisPrice(activeCandle.h)} · L {fmtAxisPrice(activeCandle.l)} · C {fmtAxisPrice(activeCandle.c)}
+          <div className="flex flex-nowrap items-center gap-2.5 text-slate-300 min-w-0 flex-1 overflow-hidden">
+            <span className="text-sky-400 font-semibold">
+              {formatChartCandleTime(activeCandle.t, timeframe, activeTz, true)} {getTimezoneSuffix(activeTz)}
             </span>
-            {(() => {
-              const div = getUnitDivisor(activeCandle);
-              const isExact = Boolean(activeCandle.isExactFootprint || activeCandle.hasExchangeDelta);
-              const dVal = activeCandle.delta / div;
-              const vVal = activeCandle.v / div;
-              const showDelta = activeCandle.v > 0 && (!exactTicksOnly || isExact);
-              return (
-                <>
-                  <span className={showDelta ? (dVal >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold') : 'text-slate-500 font-semibold'}>
-                    {isExact || exactTicksOnly ? 'Δ' : 'Bias'}{' '}
-                    {showDelta ? fmtSummarySigned(dVal) : '—'}
-                  </span>
-                  <span>
-                    Vol {activeCandle.v > 0 ? fmtSummaryUnsigned(vVal) : '—'}
-                  </span>
-                </>
-              );
-            })()}
-            {activeCandle.levels.length > 0 && (!exactTicksOnly || activeCandle.isExactFootprint || activeCandle.hasExchangeDelta) && (
-              <span className="text-amber-400">POC {activeCandle.pocPrice.toFixed(2)}</span>
-            )}
-            {sideProfiles.activeSpotWallLabel && (
-              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold">
-                IN {sideProfiles.activeSpotWallLabel}
-              </span>
-            )}
-            {bubblesCfg.enabled && bubblesCfg.visible && bubblesCfg.showAbsorption && activeCandle.levels.length > 0 && (() => {
-              const div = getUnitDivisor(activeCandle);
-              const rows: DisplayClusterRow[] = activeCandle.levels.map((lv) => ({
-                price: lv.price,
-                bidVol: lv.bidVol / div,
-                askVol: lv.askVol / div,
-                totalVol: lv.totalVol / div,
-                delta: lv.delta / div,
-                isPoc: Math.abs(lv.price - activeCandle.pocPrice) < 1e-6,
-                imbalance: lv.imbalance,
-                absorption: lv.absorption,
-                absorptionVol: (lv.absorptionVol ?? 0) / div,
-              }));
-              const boxes = detectCandleAbsorptionBoxes(activeCandle, rows, div, chartStats.baseStep, timeframe, baseDrawSym).filter(
-                (ab) => ab.absLots >= Math.max(1, bubblesCfg.minLots),
-              );
-              if (boxes.length === 0) return null;
-              const topBox = [...boxes].sort((a, b) => b.normLots - a.normLots)[0];
-              return (
-                <span className={topBox.side === 'BID_ABSORPTION' ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                  {topBox.side === 'BID_ABSORPTION' ? 'Bid Abs' : 'Ask Abs'} {fmtCellQty(Math.round(topBox.absLots))} ({topBox.normLots.toFixed(0)}x)
-                </span>
-              );
-            })()}
             {minCellVol > 0 && <span className="text-amber-300">Min {fmtCellQty(minCellVol)}</span>}
           </div>
         ) : (
-          <span className="text-slate-500">Drag chart to pan · Scroll to zoom · Drag price axis to scale</span>
+          <span className="text-slate-500 text-[10.5px]">Drag to pan · Scroll to zoom</span>
         )}
 
         <div className="flex flex-nowrap items-center gap-3 shrink-0">
@@ -14367,28 +14822,6 @@ export function OrderflowFootprintChart({
                       onRemove: () => setHvnCfg((p) => ({ ...p, enabled: false })),
                     }
                   : null,
-                anchoredVpCfg.enabled
-                  ? {
-                      id: 'svp' as const,
-                      label: `Session VP(${anchoredVpCfg.anchor},${anchoredVpCfg.bars}b)`,
-                      value: computedAnchoredVp.latestPoc !== null ? `POC ${fmtAxisPrice(computedAnchoredVp.latestPoc)}` : '—',
-                      visible: anchoredVpCfg.visible,
-                      colorClass: 'text-amber-300',
-                      onEye: () => setAnchoredVpCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setAnchoredVpCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
-                compositeVpCfg.enabled
-                  ? {
-                      id: 'composite_vp' as const,
-                      label: `Comp VP(${compositeVpCfg.lookbackDays}d)`,
-                      value: computedCompositeVp ? `POC ${fmtAxisPrice(computedCompositeVp.pocPrice)}` : '—',
-                      visible: compositeVpCfg.visible,
-                      colorClass: 'text-indigo-300',
-                      onEye: () => setCompositeVpCfg((p) => ({ ...p, visible: !p.visible })),
-                      onRemove: () => setCompositeVpCfg((p) => ({ ...p, enabled: false })),
-                    }
-                  : null,
                 simpleTpoCfg.enabled
                   ? {
                       id: 'tpo' as const,
@@ -14452,11 +14885,7 @@ export function OrderflowFootprintChart({
                       let legendVal: number | null = liveGexContext.netGex;
                       if (hasButterflySync && activeButterflyPair) {
                         const firstActive =
-                          activeButterflyPair[0] !== 'none'
-                            ? activeButterflyPair[0]
-                            : activeButterflyPair[1] !== 'none'
-                              ? activeButterflyPair[1]
-                              : null;
+                          activeButterflyPair.find((s) => s !== 'none' && s !== 'volume_delta') ?? null;
                         if (!firstActive) {
                           legendVal = null;
                         } else if (firstActive === 'daily_gex') {
@@ -14931,12 +15360,153 @@ export function OrderflowFootprintChart({
           />
           {showGexDeltaCol && gexVisible && !activeButterflyPair && (
             <div
-              className="absolute z-20 top-1/2 -translate-y-1/2 w-[256px]"
+              className="absolute z-20 top-1/2 -translate-y-1/2 w-[276px]"
               style={{ right: `${(effectiveDomActive ? domCfg.maxWidthPx : 0) + (showTpoCol ? 64 : 0) + 84}px` }}
             >
               <ButterflyCloudInlineSetup compact onConfirm={handleButterflyPairChange} />
             </div>
           )}
+          {/* Per-wing 2-step timeframe selector covering ONLY wing(s) set to Volume / Delta Profile */}
+          {showGexDeltaCol && gexVisible && activeButterflyPair && (() => {
+            const ovLayout = getLayout(containerWidth);
+            const ovPlotH = Math.max(
+              180,
+              canvasTotalH - ovLayout.padTop - ovLayout.footerH - ovLayout.cvdPaneH - ovLayout.rsiPaneH - ovLayout.overlaySubPaneH,
+            );
+            return ([0, 1, 2] as const).map((slotIdx) => {
+              if (activeButterflyPair[slotIdx] !== 'volume_delta') return null;
+              const ww = ovLayout.wingWidths[slotIdx];
+              const zx = ovLayout.wingZeros[slotIdx];
+              if (ww <= 0) return null;
+              const picker = vpPickerState[slotIdx] || { step: 'unit', unit: null };
+              const savedTf = vpButterflyTfs[slotIdx];
+              const leftPx = Math.max(0, Math.round(zx - ww * 0.5));
+              if (picker.step === 'done' && savedTf) {
+                const isLiveToday = savedTf.unit === 'current_day';
+                const wingInfo = chartButterflyGrid?.wings[slotIdx];
+                const wingLabel =
+                  wingInfo && wingInfo.kind === 'vp'
+                    ? !wingInfo.ready && (wingInfo as { needsOlderForDay?: boolean }).needsOlderForDay
+                      ? `Loading ${wingInfo.tfLabel}…`
+                      : wingInfo.tfLabel
+                    : formatVpButterflyTf(savedTf);
+                return (
+                  <button
+                    key={`vp-badge-${slotIdx}`}
+                    type="button"
+                    onClick={() =>
+                      setVpPickerState((cur) => ({ ...cur, [slotIdx]: { step: 'unit', unit: null } }))
+                    }
+                    title={
+                      isLiveToday
+                        ? `Current Day (${wingLabel} ${activeTz}, live updating) — click to change`
+                        : savedTf.unit === 'previous_day'
+                          ? `Previous Day (${wingLabel} ${activeTz}) — click to change`
+                          : 'Change Volume / Delta Profile timeframe'
+                    }
+                    className="absolute z-20 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-yellow-400/50 bg-[#0b0f17]/88 hover:bg-[#141b29] text-yellow-200 text-[9.5px] font-mono font-semibold shadow-md transition-colors -translate-x-1/2 whitespace-nowrap"
+                    style={{
+                      left: `${Math.round(zx)}px`,
+                      top: `${ovLayout.padTop + 6}px`,
+                    }}
+                  >
+                    {isLiveToday && (
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    )}
+                    <span>VP/Δ · {wingLabel}</span>
+                    <ChevronDown className="w-2.5 h-2.5 opacity-80" />
+                  </button>
+                );
+              }
+              return (
+                <div
+                  key={`vp-picker-${slotIdx}`}
+                  className="absolute z-20 flex flex-col items-center justify-center px-1.5 py-2 rounded border border-white/15 bg-[#0b0f17]/82 backdrop-blur-[3px] shadow-xl"
+                  style={{
+                    left: `${leftPx}px`,
+                    top: `${ovLayout.padTop + 2}px`,
+                    width: `${Math.round(ww)}px`,
+                    height: `${Math.max(120, ovPlotH - 4)}px`,
+                  }}
+                >
+                  {picker.step === 'unit' || !picker.unit ? (
+                    <div className="w-full max-w-[136px] flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono text-slate-300 pb-0.5">
+                        <span className="truncate">Timeframe</span>
+                        {savedTf && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVpPickerState((cur) => ({
+                                ...cur,
+                                [slotIdx]: { step: 'done', unit: savedTf.unit },
+                              }))
+                            }
+                            aria-label="Close timeframe picker"
+                            className="p-0.5 rounded text-slate-400 hover:text-white"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      {VP_UNIT_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            if (opt.id === 'current_day' || opt.id === 'previous_day') {
+                              handleVpButterflyTfSelect(slotIdx, { unit: opt.id, value: 1 });
+                            } else {
+                              setVpPickerState((cur) => ({
+                                ...cur,
+                                [slotIdx]: { step: 'amount', unit: opt.id },
+                              }));
+                            }
+                          }}
+                          className={`w-full py-1.5 px-2 rounded border bg-[#131a27]/95 text-[10.5px] font-mono font-semibold transition-colors ${
+                            opt.id === 'current_day'
+                              ? 'border-emerald-500/60 hover:border-emerald-400 text-emerald-200 hover:text-emerald-100'
+                              : opt.id === 'previous_day'
+                                ? 'border-sky-500/50 hover:border-sky-400 text-sky-200 hover:text-sky-100'
+                                : 'border-slate-600/70 hover:border-yellow-400/80 hover:text-yellow-200 text-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="w-full max-w-[136px] flex flex-col gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVpPickerState((cur) => ({
+                            ...cur,
+                            [slotIdx]: { step: 'unit', unit: null },
+                          }))
+                        }
+                        className="self-start text-[9.5px] font-mono text-slate-400 hover:text-slate-100 mb-0.5"
+                      >
+                        ← {picker.unit.charAt(0).toUpperCase() + picker.unit.slice(1)}
+                      </button>
+                      {VP_DURATION_OPTIONS[picker.unit].map((dur) => (
+                        <button
+                          key={dur.value}
+                          type="button"
+                          onClick={() =>
+                            handleVpButterflyTfSelect(slotIdx, { unit: picker.unit!, value: dur.value })
+                          }
+                          className="w-full py-1.5 px-2 rounded border border-slate-600/70 bg-[#131a27]/95 hover:border-yellow-400/80 hover:text-yellow-200 text-slate-100 text-[10.5px] font-mono font-semibold transition-colors"
+                        >
+                          {dur.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            });
+          })()}
         </div>
       </div>
       {wingHover && (
@@ -14951,7 +15521,9 @@ export function OrderflowFootprintChart({
             <span className="font-semibold text-slate-100">{wingHover.label}</span>
             <span className="text-slate-300">
               {fmtAxisPrice(wingHover.nqStrike)}
-              <span className="text-slate-500 ml-1">({wingHover.strike})</span>
+              {wingHover.metric !== 'vp_delta' && (
+                <span className="text-slate-500 ml-1">({wingHover.strike})</span>
+              )}
             </span>
           </div>
           {(() => {
@@ -14960,6 +15532,71 @@ export function OrderflowFootprintChart({
             const hovPutCol = candleColorway === 'white_black' ? '#f8fafc' : hovCw.bullFill;
             const hovCallCol = candleColorway === 'white_black' ? '#e2e8f0' : hovCw.bearFill;
             const hovNetCol = hovIsGoldWhite ? '#38bdf8' : '#fbbf24';
+            if (wingHover.metric === 'vp_delta') {
+              const fmtContracts = (v: number) => {
+                const abs = Math.abs(v);
+                if (abs >= 10) return Math.round(abs).toLocaleString();
+                if (abs === 0) return '0';
+                return abs.toFixed(abs >= 1 ? 1 : 2);
+              };
+              const dVal = wingHover.vpDelta ?? 0;
+              const pVal = wingHover.vpPosDelta ?? 0;
+              const nVal = wingHover.vpNegDelta ?? 0;
+              if (wingHover.vpSide === 'volume') {
+                return (
+                  <div className="space-y-0.5">
+                    {wingHover.vpIsPoc && (
+                      <div className="text-[9.5px] font-semibold" style={{ color: hovNetCol }}>POC (Point of Control)</div>
+                    )}
+                    {!wingHover.vpIsPoc && wingHover.vpInVa && (
+                      <div className="text-[9.5px] text-slate-300 font-semibold">Value Area (70%)</div>
+                    )}
+                    <div className="flex justify-between gap-3">
+                      <span style={{ color: hovNetCol }}>Contracts Traded</span>
+                      <span className="text-slate-100 font-semibold">
+                        {fmtContracts(wingHover.vpVol ?? 0)}
+                      </span>
+                    </div>
+                    {typeof wingHover.vpCandles === 'number' && (
+                      <div className="pt-1 mt-1 border-t border-slate-800 text-[9.5px] text-slate-400">
+                        Window: {wingHover.vpTfLabel} · {wingHover.vpCandles} bars
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div className="space-y-0.5">
+                  {wingHover.vpInVa && (
+                    <div className="text-[9.5px] text-slate-300 font-semibold">Value Area (70%)</div>
+                  )}
+                  <div className="flex justify-between gap-3">
+                    <span style={{ color: hovPutCol }}>+Δ (Positive)</span>
+                    <span className="text-slate-100 font-semibold">
+                      +{fmtContracts(pVal)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span style={{ color: hovCallCol }}>−Δ (Negative)</span>
+                    <span className="text-slate-100 font-semibold">
+                      −{fmtContracts(nVal)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span style={{ color: dVal >= 0 ? hovPutCol : hovCallCol }}>Net Δ</span>
+                    <span className="text-slate-100 font-semibold">
+                      {dVal >= 0 ? '+' : '−'}
+                      {fmtContracts(dVal)}
+                    </span>
+                  </div>
+                  {typeof wingHover.vpCandles === 'number' && (
+                    <div className="pt-1 mt-1 border-t border-slate-800 text-[9.5px] text-slate-400">
+                      Window: {wingHover.vpTfLabel} · {wingHover.vpCandles} bars
+                    </div>
+                  )}
+                </div>
+              );
+            }
             return (
               <div className="space-y-0.5">
                 {wingHover.isCw && <div className="text-[9.5px] font-semibold" style={{ color: hovCallCol }}>Call Wall</div>}

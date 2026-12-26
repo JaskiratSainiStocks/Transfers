@@ -217,6 +217,7 @@ export class HyperliquidInstrumentFeed {
   private histTickCache = new Map<string, RawTradeTick[]>();
   private lastYahooDayVol = 0;
   public authoritativeYahooSpot = 0;
+  private lastYahooMetaTimeMs = 0;
   private cmeBasisOffset = 0;
   private lastCmeBasisUpdateMs = 0;
   private hlBridgeLastMsgMs = 0;
@@ -276,11 +277,15 @@ export class HyperliquidInstrumentFeed {
     try {
       const parts = new Intl.DateTimeFormat('en-US', {
         timeZone: 'America/New_York',
+        month: 'numeric',
+        day: 'numeric',
         weekday: 'short',
         hour: 'numeric',
         minute: 'numeric',
         hour12: false,
       }).formatToParts(new Date(tsMs));
+      const month = Number(parts.find((p) => p.type === 'month')?.value || 0);
+      const day = Number(parts.find((p) => p.type === 'day')?.value || 0);
       const wd = parts.find((p) => p.type === 'weekday')?.value || '';
       const hr = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24;
       const mn = Number(parts.find((p) => p.type === 'minute')?.value || 0);
@@ -289,10 +294,27 @@ export class HyperliquidInstrumentFeed {
       if (wd === 'Fri' && mins >= 17 * 60) return false;
       if (wd === 'Sun' && mins < 18 * 60) return false;
       if (mins >= 17 * 60 && mins < 18 * 60) return false;
+
+      // Major CME holiday full closures & 13:00 ET early closes (keeps final 13:00 ET / 18:00 UTC bar)
+      if (month === 12 && day === 24 && mins > 13 * 60) return false; // Christmas Eve early close
+      if (month === 12 && day === 25 && mins < 18 * 60) return false; // Christmas Day
+      if (month === 1 && day === 1 && mins < 18 * 60) return false; // New Year's Day
+      if (month === 7 && day === 3 && wd !== 'Sat' && wd !== 'Sun' && mins > 13 * 60) return false; // July 3 early close
+      if (month === 7 && day === 4 && mins < 18 * 60) return false; // Independence Day
+      // US Thanksgiving (4th Thursday of November) & Black Friday early close
+      if (month === 11 && wd === 'Thu' && day >= 22 && day <= 28 && mins > 13 * 60) return false;
+      if (month === 11 && wd === 'Fri' && day >= 23 && day <= 29 && mins > 13 * 60 + 15) return false;
+
       return true;
     } catch {
       return true;
     }
+  }
+
+  private isYahooSessionFresh(nowMs: number = Date.now()): boolean {
+    if (!this.isCmePrimary) return true;
+    if (this.lastYahooMetaTimeMs <= 0) return true;
+    return nowMs - this.lastYahooMetaTimeMs <= 45 * 60_000;
   }
 
   private hasActiveExternalCmeBridge(nowMs: number = Date.now()): boolean {
@@ -304,6 +326,7 @@ export class HyperliquidInstrumentFeed {
       this.isCmePrimary &&
       !this.hasActiveExternalCmeBridge(nowMs) &&
       this.isCmeGlobexOpen(nowMs) &&
+      this.isYahooSessionFresh(nowMs) &&
       Math.abs(this.cmeBasisOffset) > 0 &&
       nowMs - this.hlBridgeLastMsgMs < 20_000
     );
@@ -1792,6 +1815,11 @@ export class HyperliquidInstrumentFeed {
       const regPxRaw = Number(result?.meta?.regularMarketPrice || 0);
       const regPx = regPxRaw > 0 ? this.snapPrice(regPxRaw) : 0;
       if (regPx > 0) this.authoritativeYahooSpot = regPx;
+      const regTimeRaw = Number(result?.meta?.regularMarketTime || 0);
+      if (Number.isFinite(regTimeRaw) && regTimeRaw > 1_000_000_000) {
+        const regMs = regTimeRaw * 1000;
+        if (regMs > this.lastYahooMetaTimeMs) this.lastYahooMetaTimeMs = regMs;
+      }
       const coalesced = new Map<number, RawBar>();
       for (let i = 0; i < tsArr.length; i++) {
         const oRaw = Number(q.open?.[i]);
@@ -2381,14 +2409,25 @@ export class HyperliquidInstrumentFeed {
         }
       }
 
-      if (!isHistorical && this.isCmeGlobexOpen(now) && !this.hasActiveExternalCmeBridge(now)) {
+      if (!isHistorical && this.isCmeGlobexOpen(now) && this.isYahooSessionFresh(now) && !this.hasActiveExternalCmeBridge(now)) {
+        const y1mMapPre = this.getLocalBarsMap('1m');
+        let lastY1mPre = 0;
+        for (const yb of y1mMapPre.values()) {
+          if (yb.v > 0 && yb.t > lastY1mPre) lastY1mPre = yb.t;
+        }
+        const staleGapMin = lastY1mPre > 0 ? Math.max(90, Math.ceil((now - lastY1mPre) / 60_000) + 30) : 90;
+        const neededHlLimit = Math.min(1440, staleGapMin);
+        const hlOldestT = this.hlBridge1mBars.length > 0 ? this.hlBridge1mBars[0].t : Infinity;
+        const hlMissingOverlap = lastY1mPre > 0 && now - lastY1mPre <= 24 * 3_600_000 && hlOldestT > lastY1mPre;
+
         // Ensure hlBridge1mBars and basis offset are fresh when bridging the delay window
-        if (now - this.lastHl1mPollMs >= 10_000 || this.hlBridge1mBars.length === 0) {
+        if (now - this.lastHl1mPollMs >= 10_000 || this.hlBridge1mBars.length === 0 || hlMissingOverlap) {
+          const yLookbackMs = Math.max(3 * 3_600_000, Math.min(26 * 3_600_000, staleGapMin * 60_000));
           const [y1m, hl1m] = await Promise.all([
             restTf === '1m' && freshBars.length > 0
               ? Promise.resolve(freshBars)
-              : this.fetchYahooBars(yahooSymbol, '1m', now - 3 * 3_600_000, now + 60_000, false),
-            this.fetchHyperliquidBars('1m', 90, now),
+              : this.fetchYahooBars(yahooSymbol, '1m', now - yLookbackMs, now + 60_000, false),
+            this.fetchHyperliquidBars('1m', neededHlLimit, now),
           ]);
           if (hl1m.length > 0) {
             this.hlBridge1mBars = hl1m;
@@ -2411,8 +2450,10 @@ export class HyperliquidInstrumentFeed {
                 ? combined[combined.length - 1].t
                 : 0;
 
-          if (lastSettled1mT > 0 && now - lastSettled1mT <= 45 * 60_000) {
-            const bridge1m = this.getRebasedHlBars(this.hlBridge1mBars, lastSettled1mT);
+          if (lastSettled1mT > 0 && now - lastSettled1mT <= 24 * 3_600_000) {
+            const bridge1m = this.getRebasedHlBars(this.hlBridge1mBars, lastSettled1mT).filter((b) =>
+              this.isCmeGlobexOpen(b.t),
+            );
             if (bridge1m.length > 0) {
               if (restTf === '1m') {
                 const baseFiltered = combined.filter((b) => b.t <= lastSettled1mT);
@@ -2856,7 +2897,6 @@ export class HyperliquidInstrumentFeed {
       const lastRestT = baseBars.length > 0 ? baseBars[baseBars.length - 1].t : 0;
       const cmeClosedGap =
         this.isCmePrimary &&
-        !this.isCmeHlBridgeActive(now) &&
         lastRestT > 0 &&
         currentOpenBucketStart - lastRestT > tfMs * 6;
       const sortedBucketStarts = [...groupedNewTicks.keys()].sort((a, b) => a - b);

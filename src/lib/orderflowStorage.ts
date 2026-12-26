@@ -344,9 +344,14 @@ export async function saveOrderflowCandlesToIdb(
   tf: OrderflowTimeframe,
   incoming: OrderflowCandle[],
   replaceCoveredRange = false,
+  maxKeepTs?: number,
 ): Promise<OrderflowCandle[]> {
   const existing = await loadOrderflowCandlesFromIdb(symbol, tf);
-  const merged = mergeCandleSeries(existing, incoming, MAX_IDB_CANDLES, tf, replaceCoveredRange);
+  const prunedExisting =
+    typeof maxKeepTs === 'number' && Number.isFinite(maxKeepTs)
+      ? existing.filter((c) => c.t <= maxKeepTs)
+      : existing;
+  const merged = mergeCandleSeries(prunedExisting, incoming, MAX_IDB_CANDLES, tf, replaceCoveredRange);
   const db = await openDb();
   if (!db) return merged;
   return new Promise((resolve) => {
